@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { migrateAuth } from './migrate-auth.ts';
 import { migratePoc } from './migrate.ts';
 
 if (process.env.NX_LOAD_DOT_ENV_FILES !== 'false') {
@@ -31,17 +32,25 @@ const binding = postgres?.ports?.find(({ target, protocol }) => target === 5432 
 const port = Number(binding?.published);
 // Compose escapes dollars in its rendered model so it can be loaded again.
 const password = postgres?.environment?.CONGELATOR_DB_MIGRATOR_PASSWORD?.replaceAll('$$', () => '$');
+const auth = process.argv[2] === 'auth';
+const bootstrapPassword = postgres?.environment?.POSTGRES_PASSWORD?.replaceAll('$$', () => '$');
 if (binding?.host_ip !== '127.0.0.1' || !/^[0-9]+$/.test(binding.published ?? '') ||
     port < 1 || port > 65535 || !password?.trim()) {
   throw new Error('The Compose PostgreSQL service must publish a fixed loopback port and have a nonblank migrator password');
 }
+if (auth && !bootstrapPassword?.trim()) {
+  throw new Error('The Compose PostgreSQL service must have a nonblank bootstrap password for the auth migration');
+}
 
 try {
-  const applied = await migratePoc({ host: binding.host_ip, port, password });
-  console.log(`Applied ${applied.length} PostgreSQL POC migration(s).`);
+  const connection = { host: binding.host_ip, port };
+  const applied = auth && bootstrapPassword
+    ? await migrateAuth({ ...connection, bootstrapPassword, migratorPassword: password })
+    : await migratePoc({ ...connection, password });
+  console.log(`Applied ${applied.length} PostgreSQL ${auth ? 'auth' : 'POC'} migration(s).`);
 } catch (error) {
   const code = (error as { code?: unknown } | undefined)?.code;
   const diagnostic = typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? ` (SQLSTATE ${code})` : '';
-  console.error(`PostgreSQL POC migration failed${diagnostic}. Check Compose readiness and the migrator connection settings.`);
+  console.error(`PostgreSQL ${auth ? 'auth' : 'POC'} migration failed${diagnostic}. Check Compose readiness and the migration connection settings.`);
   process.exitCode = 1;
 }

@@ -39,6 +39,23 @@ Validation on Compose 5.7.0 and Node 24.22.3 passed for both a single-quoted pas
 
 The POC uses the minimal `app.tenant_probe` table and `app.household_id` transaction-local setting. That custom PostgreSQL setting is not an authenticated tenant identity. This POC does not verify authentication or membership and does not integrate a connection pool. Only trusted server-side code may select the transaction context after it verifies identity and household membership in the later BOOT-003 work.
 
+### Authentication and local email
+
+For local development, copy the authentication settings from [the example](../.env.example) into the ignored `.env`. Generate the authentication secret with a cryptographically secure generator and percent-encode the runtime password in the database URL. Set the approved addresses explicitly. An empty list denies enrollment. To configure Google, supply both credentials and register the exact same-origin `/api/auth/callback/google` redirect URI.
+
+```sh
+docker compose --profile mail up -d --wait postgres mailpit
+NX_LOAD_DOT_ENV_FILES=false pnpm exec nx run @congelator/api:db-migrate-auth
+pnpm exec nx run @congelator/api:build
+node --env-file=.env apps/api/dist/main.js
+```
+
+Mailpit listens on loopback only. Its default SMTP and web UI ports are 1025 and 8025. The auth migration creates the schema with the local bootstrap login, then applies the versioned tables and grants with the migration login. Existing PostgreSQL volumes can apply it in place. The normal API uses the runtime login and never applies migrations at startup. With no authentication settings the existing base API starts without auth routes. A partial authentication configuration fails at startup.
+
+For private enrollment, call `/api/auth/sign-up/email` with the approved email, a display name and a disposable placeholder that satisfies the password field. The server discards the placeholder. Follow the verification email and request a password setup link through `/api/auth/request-password-reset`, with the same-origin `redirectTo` for the reset screen. The mailbox owner chooses the first usable password through `/api/auth/reset-password`. The user-facing screen belongs to UI-001.
+
+Production auth requires an HTTPS origin and TLS-protected SMTP. Only enable `CONGELATOR_AUTH_TRUST_LOOPBACK_PROXY=true` when the loopback proxy is the sole ingress and overwrites `X-Forwarded-For` with the verified client address. Otherwise rate limiting uses the directly connected peer. Exclude auth headers, bodies, and token-bearing auth URLs from proxy and application logs. Select and validate the external mail provider before the first deployment that requires external mail.
+
 ## CI/CD
 
 GitHub Actions : PR (contrôles TESTING), merge, build Docker multi-stage reproductible, images non-root, scan, GHCR avec SHA/version/digest, SBOM si disponible. Build once deploy many ; staging si disponible puis production approuvée ; si staging absent, tests éphémères et validation explicite. Secrets distincts et tokens minimaux ; pas d’exposition SSH additionnelle non nécessaire. Ansible progressivement pour config Linux ; OpenTofu seulement pour ressources provisionnées, état protégé. Traefik facultatif après migration. Pas de Kubernetes par défaut.

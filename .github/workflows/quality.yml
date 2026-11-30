@@ -38,5 +38,7 @@ jobs:
         run: pnpm exec nx run @congelator/api:test-integration
       - name: Verify authenticated PostgreSQL context and client generation
         run: pnpm exec nx run @congelator/api:test-auth-poc
+      - name: Verify account and session flows
+        run: pnpm exec nx run @congelator/api:test-auth
       - name: Verify local PostgreSQL startup and migration credentials
         run: node --test apps/api/test/database-compose.mjs
