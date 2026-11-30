@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
 import type { HouseholdMembership, HouseholdStore } from '../application/households.js';
+import type { InvitationStore } from '../application/invitations.js';
 
 interface MembershipRow {
   id: string;
@@ -19,7 +20,7 @@ function project(row: MembershipRow): HouseholdMembership {
   return { id: row.id, name: row.name, createdAt: row.created_at.toISOString(), role: row.role };
 }
 
-export class PostgresHouseholdStore implements HouseholdStore {
+export class PostgresHouseholdStore implements HouseholdStore, InvitationStore {
   constructor(private readonly pool: Pool) {}
 
   create(actorId: string, name: string) {
@@ -51,6 +52,32 @@ export class PostgresHouseholdStore implements HouseholdStore {
       ]);
       return row ? project(row) : null;
     });
+  }
+
+  async issue(actorId: string, householdId: string, email: string, codeHash: string) {
+    try {
+      return await this.withActor(actorId, async (client) => {
+        const { rows: [{ expires_at }] } = await client.query<{ expires_at: Date | null }>(
+          'SELECT app.issue_invitation($1, $2, $3) AS expires_at', [householdId, email, codeHash],
+        );
+        return expires_at?.toISOString() ?? null;
+      });
+    } catch {
+      throw new Error('Could not issue household invitation');
+    }
+  }
+
+  async accept(actorId: string, codeHash: string) {
+    try {
+      return await this.withActor(actorId, async (client) => {
+        const { rows: [{ household_id }] } = await client.query<{ household_id: string | null }>(
+          'SELECT app.accept_invitation($1) AS household_id', [codeHash],
+        );
+        return household_id;
+      });
+    } catch {
+      throw new Error('Could not accept household invitation');
+    }
   }
 
   private async withActor<T>(actorId: string, work: (client: PoolClient) => Promise<T>): Promise<T> {
