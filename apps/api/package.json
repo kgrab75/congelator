@@ -8,5 +8,13 @@
     "@nestjs/platform-express": "12.6.3",
     "reflect-metadata": "0.2.2",
     "rxjs": "7.8.2"
+  },
+  "devDependencies": {
+    "@mikro-orm/core": "7.2.13",
+    "@mikro-orm/migrations": "7.2.13",
+    "@mikro-orm/postgresql": "7.2.13",
+    "@testcontainers/postgresql": "12.2.2",
+    "@types/pg": "8.23.1",
+    "pg": "8.23.1"
   }
 }

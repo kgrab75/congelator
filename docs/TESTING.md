@@ -14,6 +14,8 @@ TDD sur invariants et use cases complexes : red vérifié, green, refactor, lint
 | IA | tools et orchestrateur fake en CI ; dataset réel versionné, budget et résultats métier |
 | Avancé | StrykerJS progressif sur Inventory ; k6 avant ouverture publique |
 
+BOOT-002 runs its PostgreSQL integration suite in a disposable Testcontainers container using the same pinned PostgreSQL image as Compose. The suite applies migrations as the migration login, seeds and exercises tenant rows as the runtime login, and checks actual errors and affected-row counts. Nx caching is disabled for this suite and for local migration execution. The suite never connects to the developer's persistent database.
+
 ## Cas critiques minimum
 
 ```typescript

@@ -76,6 +76,6 @@ The relay uses locking and supports recovery. Delivery is at least once, and con
 
 ## Foundation POCs and open decisions
 
-Follow the [V0.1 backlog](ROADMAP.md#v01-backlog) for the division between the database and authenticated RLS POCs. Verify compatibility of stable Node, pnpm, Nx, NestJS, React, Vite, and Vitest releases in `BOOT-001`. Verify MikroORM, SWC, Better Auth, and OpenAPI generation in the relevant follow-up tickets, and verify PWA installability in V0.1. Pin versions and images after verification.
+Follow the [V0.1 backlog](ROADMAP.md#v01-backlog) for the division between the database and authenticated RLS POCs. `BOOT-002` pins PostgreSQL, MikroORM, and Testcontainers for its database POC. Verify compatibility of stable Node, pnpm, Nx, NestJS, React, Vite, and Vitest releases in `BOOT-001`. Verify SWC, Better Auth, and OpenAPI generation in the relevant follow-up tickets, and verify PWA installability in V0.1.
 
 See the [open data model questions](DATA_MODEL.md#open-data-model-questions) for schema and decimal decisions. Before V0.4, validate how the worker obtains its restricted tenant context, including pooled connections, and select an email provider. The [roadmap](ROADMAP.md#outstanding-decisions-and-target-milestones) indexes open decisions by milestone. A substantial architecture change requires an ADR and human approval.
