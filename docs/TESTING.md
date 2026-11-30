@@ -28,6 +28,8 @@ Run `pnpm exec nx run @congelator/api:test-auth` for [AUTH-001](https://github.c
 
 Run `pnpm exec nx run @congelator/api:test-households` for [HH-001](https://github.com/kgrab75/congelator/issues/8). Quality CI applies the auth and household migrations to disposable PostgreSQL and starts the compiled API. Two synthetic users sign in through Better Auth. The suite exercises household creation, membership-scoped reads, forbidden origins and unauthenticated requests. Direct tests under the runtime role verify forced RLS, reuse of a connection without residual actor context, and rollback of household creation when the owner insert fails.
 
+The same suite exercises [HH-002](https://github.com/kgrab75/congelator/issues/9) through the compiled API. It verifies owner-only issuance, digest-only storage, verified identity, expiry, replacement, replay and cross-household isolation. It checks the persisted acceptance timestamp after success and forces that database update to fail to verify membership rollback. A competing acceptance runs through HTTP while another runtime transaction holds the invitation lock. The test observes the database lock wait before committing the first acceptance and checks that only one membership exists.
+
 ## Cas critiques minimum
 
 ```typescript

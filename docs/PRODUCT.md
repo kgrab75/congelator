@@ -79,6 +79,8 @@ Chaque foyer possède exactement un propriétaire. Le créateur devient proprié
 
 Critères d'acceptation : un membre ne peut ni exclure un autre membre ni supprimer le foyer ; un utilisateur sans appartenance ne peut consulter ou modifier aucun stock du foyer ; le transfert de propriété ne laisse jamais un foyer actif sans propriétaire.
 
+In V0.1, the owner issues a single-use invitation for an email address and shares the code privately with the recipient. The code expires after 48 hours. A new invitation for the same household and address replaces the previous code. The recipient signs in with a verified email that matches the invitation after trimming whitespace and ignoring case. Recipients who need an account follow the existing private enrollment flow.
+
 ## 5. Congélateurs et emplacements
 
 ### FR-03 — Équipements et structure
@@ -306,7 +308,7 @@ Moteurs de dictée backend OpenAI et Whisper, conversation vocale temps réel, s
 
 ### Product and operational questions
 
-- **V0.1** — Decide visual identity and the invitation flow, including invitation lifetime.
+- **V0.1** — Decide visual identity.
 - **V0.2** — Define global catalog governance, including who can create, validate, correct, or deduplicate entries and what provenance to record. Define how to break down previously untracked packaging while preserving quantity and history, how to handle ambiguous multi-lot consumption, and what minimal thaw tracking includes. FEFO remains a proposal when the user asks for a selection and the lot actually used can be identified. Define the undo window, conditions for undo, and who can correct another member's movements.
 - **V0.3** — Define sensitive and bulk-action thresholds, rules for learning and retaining conversation history, and handling of conversation state when users switch households. Establish the supported dictation platforms and release test matrix.
 - **V0.4** — Approve preservation sources, coverage, calculation and partial-date handling, and how rules account for temperature and storage conditions. Decide notification thresholds, frequency, digest time, and handling of imprecise dates for reminders.
