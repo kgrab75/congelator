@@ -1,0 +1,39 @@
+import { expect, it, vi } from 'vitest';
+import type { HouseholdStore } from '../src/households/application/households.js';
+
+const { normalizeHouseholdName } = await import(
+  new URL('../dist/households/domain/household-name.js', import.meta.url).href
+) as typeof import('../src/households/domain/household-name.js');
+const { Households } = await import(
+  new URL('../dist/households/application/households.js', import.meta.url).href
+) as typeof import('../src/households/application/households.js');
+
+it('trims a household name and rejects blank or non-string values', () => {
+  expect(normalizeHouseholdName('  Maison de Lyon  ')).toBe('Maison de Lyon');
+  for (const value of ['', ' \t\n ', '\u00a0', 'a\0b', '\ud800', undefined, 7]) {
+    expect(() => normalizeHouseholdName(value)).toThrow('Household name must be a nonempty string');
+  }
+});
+
+it('uses the verified opaque actor for creation and checks the name before writing', async () => {
+  const membership = {
+    id: '01993c9c-15c7-74df-9b9d-22d7720828ad', name: 'Maison',
+    role: 'OWNER' as const, createdAt: '2026-11-30T00:00:00.000Z',
+  };
+  const store = {
+    create: vi.fn().mockResolvedValue(membership),
+    list: vi.fn().mockResolvedValue([membership]),
+    find: vi.fn().mockResolvedValue(null),
+  } satisfies HouseholdStore;
+  const households = new Households(store);
+  const actor = 'opaque-auth-user';
+
+  await expect(households.create(actor, ' \t')).rejects.toThrow('Household name must be a nonempty string');
+  expect(store.create).not.toHaveBeenCalled();
+  await expect(households.create(actor, ' Maison ')).resolves.toEqual(membership);
+  expect(store.create).toHaveBeenCalledWith(actor, 'Maison');
+  await expect(households.list(actor)).resolves.toEqual([membership]);
+  expect(store.list).toHaveBeenCalledWith(actor);
+  await expect(households.find(actor, membership.id)).resolves.toBeNull();
+  expect(store.find).toHaveBeenCalledWith(actor, membership.id);
+});

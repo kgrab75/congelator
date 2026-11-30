@@ -55,6 +55,12 @@
       "cache": false,
       "options": { "cwd": "apps/api", "command": "vitest run --config vitest.auth.config.ts" }
     },
+    "test-households": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": ["build"],
+      "options": { "cwd": "apps/api", "command": "vitest run --config vitest.households.config.ts" }
+    },
     "db-migrate": {
       "executor": "nx:run-commands",
       "cache": false,
@@ -64,6 +70,11 @@
       "executor": "nx:run-commands",
       "cache": false,
       "options": { "command": "node apps/api/database/migrate-local.ts auth" }
+    },
+    "db-migrate-households": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": { "command": "node apps/api/database/migrate-local.ts households" }
     },
     "build": {
       "executor": "nx:run-commands",

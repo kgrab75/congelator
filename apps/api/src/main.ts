@@ -1,4 +1,4 @@
-import { toNodeHandler } from 'better-auth/node';
+import { fromNodeHeaders, toNodeHandler } from 'better-auth/node';
 import { Pool } from 'pg';
 import { createApp } from './app.js';
 import { readAuthSettings } from './auth/auth-settings.js';
@@ -21,6 +21,16 @@ try {
       handler: toNodeHandler(auth),
       trustLoopbackProxy: settings.trustLoopbackProxy,
       close: () => database.end(),
+      households: {
+        pool: database,
+        origin: settings.origin,
+        async resolveActor(headers) {
+          const session = await auth.api.getSession({
+            headers: fromNodeHeaders(headers), query: { disableCookieCache: true, disableRefresh: true },
+          });
+          return session?.user.emailVerified ? session.user.id : null;
+        },
+      },
     });
   } else {
     app = await createApp();

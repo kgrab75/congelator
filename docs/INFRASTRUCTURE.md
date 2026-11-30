@@ -46,11 +46,14 @@ For local development, copy the authentication settings from [the example](../.e
 ```sh
 docker compose --profile mail up -d --wait postgres mailpit
 NX_LOAD_DOT_ENV_FILES=false pnpm exec nx run @congelator/api:db-migrate-auth
+NX_LOAD_DOT_ENV_FILES=false pnpm exec nx run @congelator/api:db-migrate-households
 pnpm exec nx run @congelator/api:build
 node --env-file=.env apps/api/dist/main.js
 ```
 
 Mailpit listens on loopback only. Its default SMTP and web UI ports are 1025 and 8025. The auth migration creates the schema with the local bootstrap login, then applies the versioned tables and grants with the migration login. Existing PostgreSQL volumes can apply it in place. The normal API uses the runtime login and never applies migrations at startup. With no authentication settings the existing base API starts without auth routes. A partial authentication configuration fails at startup.
+
+Run the household migration after the auth migration because memberships reference Better Auth users. The household migration uses the migration login and keeps a separate migration history.
 
 For private enrollment, call `/api/auth/sign-up/email` with the approved email, a display name and a disposable placeholder that satisfies the password field. The server discards the placeholder. Follow the verification email and request a password setup link through `/api/auth/request-password-reset`, with the same-origin `redirectTo` for the reset screen. The mailbox owner chooses the first usable password through `/api/auth/reset-password`. The user-facing screen belongs to UI-001.
 

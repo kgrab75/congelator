@@ -6,11 +6,14 @@ import express from 'express';
 import type { RequestHandler } from 'express';
 import { AppModule } from './app.module.js';
 import { authClientIpHeader } from './auth/infrastructure/better-auth.js';
+import { HouseholdsModule } from './households/feature/households.module.js';
+import type { HouseholdFeatureOptions } from './households/feature/households.module.js';
 
 interface AuthRuntime {
   handler: RequestHandler;
   trustLoopbackProxy: boolean;
   close?: () => Promise<void>;
+  households?: HouseholdFeatureOptions;
 }
 
 export function createApp(options?: NestApplicationOptions, auth?: AuthRuntime) {
@@ -30,6 +33,7 @@ export function createApp(options?: NestApplicationOptions, auth?: AuthRuntime) 
   });
   const module = {
     module: AppModule,
+    imports: auth.households ? [HouseholdsModule.register(auth.households)] : [],
     providers: [{
       provide: 'AUTH_SHUTDOWN',
       useValue: { onApplicationShutdown: () => auth.close?.() },
