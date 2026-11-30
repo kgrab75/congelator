@@ -26,6 +26,8 @@ The fixture disables account linking and uses no OAuth provider. Better Auth sup
 
 Run `pnpm exec nx run @congelator/api:test-auth` for [AUTH-001](https://github.com/kgrab75/congelator/issues/7). Quality CI applies the dedicated auth migration to a disposable PostgreSQL instance and exercises the normal Nest app factory with fake mail delivery and synthetic signed responses from the configured Google provider. The suite covers private enrollment, verification, cookie attributes, origin refusal, expiry and revocation, password reset and replay, rate limiting, and explicit linking. Real Google credentials and a production email provider are independent deployment checks.
 
+Run `pnpm exec nx run @congelator/api:test-households` for [HH-001](https://github.com/kgrab75/congelator/issues/8). Quality CI applies the auth and household migrations to disposable PostgreSQL and starts the compiled API. Two synthetic users sign in through Better Auth. The suite exercises household creation, membership-scoped reads, forbidden origins and unauthenticated requests. Direct tests under the runtime role verify forced RLS, reuse of a connection without residual actor context, and rollback of household creation when the owner insert fails.
+
 ## Cas critiques minimum
 
 ```typescript
