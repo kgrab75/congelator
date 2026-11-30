@@ -1,0 +1,101 @@
+{
+  "type": "object",
+  "properties": {
+    "issue_number": {
+      "type": ["integer", "null"]
+    },
+    "merge_base": {
+      "type": "string"
+    },
+    "candidate_tree": {
+      "type": "string"
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "favorable",
+        "changes_required",
+        "provisional"
+      ]
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "BLOCKER",
+              "MAJOR",
+              "MINOR",
+              "SUGGESTION"
+            ]
+          },
+          "location": {
+            "type": "string"
+          },
+          "impact": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "severity",
+          "location",
+          "impact",
+          "evidence"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "resolved_findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "evidence"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "issue_number",
+    "merge_base",
+    "candidate_tree",
+    "verdict",
+    "checks",
+    "limitations",
+    "findings",
+    "resolved_findings"
+  ],
+  "additionalProperties": false
+}

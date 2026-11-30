@@ -23,6 +23,7 @@ The roadmap records milestone objectives, exit criteria, and open decisions. The
 | [REPO-001](https://github.com/kgrab75/congelator/issues/3) | Establish repository governance and publish the backlog. |
 | [BOOT-001](https://github.com/kgrab75/congelator/issues/4) | Bootstrap and verify the Nx workspace and baseline CI. |
 | [DEVX-001](https://github.com/kgrab75/congelator/issues/18) | Add repository-scoped Codex skills for planning, implementation, independent review, and pull request preparation. |
+| [DEVX-002](https://github.com/kgrab75/congelator/issues/21) | Coordinate the four Codex ticket skills through an interactive controller and an independent read-only review session. |
 | [BOOT-002](https://github.com/kgrab75/congelator/issues/5) | Verify PostgreSQL roles, migrations, and row-level security. |
 | [BOOT-003](https://github.com/kgrab75/congelator/issues/6) | Verify Better Auth integration and pooled tenant context. |
 | [AUTH-001](https://github.com/kgrab75/congelator/issues/7) | Deliver production-ready authentication for V0.1. |
