@@ -4,7 +4,7 @@ AI-powered freezer management assistant for households.
 
 Congelator aims to make freezer inventory easier to maintain, reduce food waste, and help households plan meals using what they already have. Users will be able to manage stock manually or through natural-language conversations.
 
-**Status:** Product and architecture design complete; implementation has not started. The features and technologies below describe the intended architecture, not functionality already delivered.
+**Status:** The foundation includes a NestJS API, a React web app, and workspace quality checks. The capabilities below are planned.
 
 ## Planned capabilities
 
@@ -46,7 +46,42 @@ The initial design documents were written in French. New public documentation is
 
 ## Development
 
-`BOOT-001` is the first implementation ticket and covers initializing and verifying the monorepo. Setup commands will be documented after verification. See the [contribution guide](CONTRIBUTING.md) for the development workflow, [AGENTS.md](AGENTS.md) for coding-agent rules, and the [bootstrap prompt](docs/PROMPT_BOOTSTRAP.md) for the ticket scope.
+From the repository root, use nvm and install the package manager pinned in `package.json`.
+
+```sh
+nvm install
+nvm use
+pnpm_version=$(node -p 'require("./package.json").packageManager.split("@")[1]')
+npm install --global --ignore-scripts "pnpm@$pnpm_version"
+test "$(node --version)" = "v$(cat .nvmrc)" &&
+  test "$(pnpm --version)" = "$pnpm_version" &&
+  pnpm install --frozen-lockfile
+```
+
+Run either application from the repository root. Use separate terminals with `nvm use` to run both at once.
+
+```sh
+pnpm exec nx serve @congelator/api
+```
+
+```sh
+pnpm exec nx serve @congelator/web
+```
+
+- `http://127.0.0.1:3000/api` returns `{"service":"congelator"}`. The API compiles into `apps/api/dist-dev` before starting and recompiles and restarts when its source changes.
+- `http://127.0.0.1:5173/` shows the Congelator heading and can run independently.
+
+Run the same quality checks as CI.
+
+```sh
+pnpm exec nx run-many -t lint typecheck test build --skip-nx-cache
+```
+
+The API build emits `apps/api/dist/main.js`, which you can run with `node apps/api/dist/main.js` from the repository root. Set `CONGELATOR_API_PORT` to override the default loopback port of 3000. The web build emits static files in `dist/apps/web` in production mode. Nx caches both builds locally. Lint, type checking and tests run on every invocation.
+
+See the [BOOT-001 validation report](docs/BOOT-001.md) for the cold installation and runtime checks.
+
+See the [contribution guide](CONTRIBUTING.md) for the development workflow, [AGENTS.md](AGENTS.md) for coding-agent rules, and the [bootstrap prompt](docs/PROMPT_BOOTSTRAP.md) for the ticket scope.
 
 This project uses AI-assisted development with human review, explicit architectural decisions and automated verification.
 

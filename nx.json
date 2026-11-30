@@ -1,0 +1,33 @@
+{
+  "$schema": "./node_modules/nx/schemas/nx-schema.json",
+  "neverConnectToCloud": true,
+  "plugins": ["./tools/check-build-output.mjs"],
+  "namedInputs": {
+    "default": ["{projectRoot}/**/*", "workspaceConfig"],
+    "workspaceConfig": [
+      "{workspaceRoot}/.nvmrc",
+      "{workspaceRoot}/.gitignore",
+      "{workspaceRoot}/package.json",
+      "{workspaceRoot}/pnpm-workspace.yaml",
+      "{workspaceRoot}/pnpm-lock.yaml",
+      "{workspaceRoot}/nx.json",
+      "{workspaceRoot}/eslint.config.mjs",
+      "{workspaceRoot}/tsconfig.base.json",
+      { "runtime": "node -p \"[process.version, process.platform, process.arch].join(' ')\"" }
+    ]
+  },
+  "targetDefaults": {
+    "serve": { "cache": false, "continuous": true },
+    "lint": { "cache": false },
+    "typecheck": { "cache": false },
+    "test": { "cache": false },
+    "build": {
+      "cache": true,
+      "inputs": ["default", "^default", "{workspaceRoot}/tools/build.mjs", "{workspaceRoot}/tools/check-build-output.mjs", { "fileset": "{projectRoot}/src/**/*", "includeIgnored": true }],
+      "options": {
+        "env": { "NODE_OPTIONS": "", "NODE_PATH": "" },
+        "forwardAllArgs": false
+      }
+    }
+  }
+}

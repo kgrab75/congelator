@@ -1,0 +1,30 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "@congelator/web",
+  "projectType": "application",
+  "sourceRoot": "apps/web/src",
+  "tags": ["platform:frontend", "scope:bootstrap", "type:app"],
+  "targets": {
+    "serve": {
+      "executor": "nx:run-commands",
+      "options": { "cwd": "apps/web", "command": "vite" }
+    },
+    "lint": {
+      "executor": "nx:run-commands",
+      "options": { "cwd": "apps/web", "command": "eslint . && node ../../tools/check-boundaries.mjs" }
+    },
+    "typecheck": {
+      "executor": "nx:run-commands",
+      "options": { "cwd": "apps/web", "command": "tsc --noEmit" }
+    },
+    "test": {
+      "executor": "nx:run-commands",
+      "options": { "cwd": "apps/web", "command": "vitest run" }
+    },
+    "build": {
+      "executor": "nx:run-commands",
+      "outputs": ["{workspaceRoot}/dist/apps/web"],
+      "options": { "command": "node tools/build.mjs web" }
+    }
+  }
+}

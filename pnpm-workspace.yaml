@@ -1,0 +1,8 @@
+packages:
+  - 'apps/*'
+
+nodeLinker: isolated
+strictPeerDependencies: true
+strictDepBuilds: true
+allowBuilds:
+  'nx@24.1.0': false

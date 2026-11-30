@@ -1,0 +1,49 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "@congelator/api",
+  "projectType": "application",
+  "sourceRoot": "apps/api/src",
+  "tags": ["platform:backend", "scope:bootstrap", "type:app"],
+  "targets": {
+    "serve": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build-dev"],
+      "options": {
+        "cwd": "apps/api",
+        "commands": [
+          "node ../../tools/check-build-output.mjs api-dev && tsc -p tsconfig.dev.json --watch --preserveWatchOutput",
+          "node --watch dist-dev/main.js"
+        ],
+        "forwardAllArgs": false
+      }
+    },
+    "build-dev": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": {
+        "cwd": "apps/api",
+        "command": "node ../../tools/check-build-output.mjs api-dev && tsc -p tsconfig.dev.json",
+        "forwardAllArgs": false
+      }
+    },
+    "lint": {
+      "executor": "nx:run-commands",
+      "options": { "cwd": "apps/api", "command": "eslint ." }
+    },
+    "typecheck": {
+      "executor": "nx:run-commands",
+      "options": { "cwd": "apps/api", "command": "tsc --noEmit -p tsconfig.check.json" }
+    },
+    "test": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build"],
+      "inputs": ["default", { "dependentTasksOutputFiles": "apps/api/dist/**/*.js" }],
+      "options": { "cwd": "apps/api", "command": "vitest run" }
+    },
+    "build": {
+      "executor": "nx:run-commands",
+      "outputs": ["{projectRoot}/dist"],
+      "options": { "command": "node tools/build.mjs api" }
+    }
+  }
+}
