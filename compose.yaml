@@ -1,0 +1,31 @@
+name: congelator
+services:
+  postgres:
+    image: postgres:18.7-bookworm
+    environment:
+      POSTGRES_DB: congelator
+      POSTGRES_USER: congelator_bootstrap
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+      POSTGRES_PASSWORD: ${CONGELATOR_DB_BOOTSTRAP_PASSWORD:?Set CONGELATOR_DB_BOOTSTRAP_PASSWORD}
+      CONGELATOR_DB_MIGRATOR_PASSWORD: ${CONGELATOR_DB_MIGRATOR_PASSWORD:?Set CONGELATOR_DB_MIGRATOR_PASSWORD}
+      CONGELATOR_DB_RUNTIME_PASSWORD: ${CONGELATOR_DB_RUNTIME_PASSWORD:?Set CONGELATOR_DB_RUNTIME_PASSWORD}
+    ports:
+      - host_ip: 127.0.0.1
+        published: "${CONGELATOR_DB_PORT-5432}"
+        target: 5432
+    entrypoint: ["bash", "/usr/local/bin/congelator-entrypoint"]
+    command: ["postgres"]
+    healthcheck:
+      test: ["CMD", "bash", "/usr/local/bin/congelator-healthcheck"]
+      interval: 2s
+      timeout: 10s
+      retries: 15
+      start_period: 10s
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./infrastructure/postgres/10-poc-roles.sql:/docker-entrypoint-initdb.d/10-poc-roles.sql:ro
+      - ./infrastructure/postgres/entrypoint.sh:/usr/local/bin/congelator-entrypoint:ro
+      - ./infrastructure/postgres/healthcheck.sh:/usr/local/bin/congelator-healthcheck:ro
+
+volumes:
+  postgres-data:

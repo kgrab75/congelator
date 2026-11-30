@@ -5,4 +5,7 @@ nodeLinker: isolated
 strictPeerDependencies: true
 strictDepBuilds: true
 allowBuilds:
+  'cpu-features@0.0.10': false
   'nx@24.1.0': false
+  'protobufjs@7.6.6': false
+  'ssh2@1.17.0': false

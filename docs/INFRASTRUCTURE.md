@@ -14,6 +14,31 @@ See [product questions](PRODUCT.md#product-and-operational-questions) for public
 
 Local : Node/pnpm/Nx et hot reload ; Compose pour PostgreSQL, Redis quand requis, Mailpit ; monitoring optionnel. Mode full Compose reproductible. Prod : web statique Nginx, API, worker, PostgreSQL, Redis ; réseaux/volumes/secrets propres à l’application, quotas ressources, log rotation, redémarrage contrôlé, healthchecks. Nginx existant route `/`, `/api`, `/api/auth` sur même origine HTTPS ; SSE sans buffering et timeouts adaptés. Ne publier aucun port DB/Redis ; accès web via réseau privé ou port loopback selon topologie réelle. Vérifier pare-feu Docker et accès depuis Internet. Administration via réseau de confiance/VPN, SSH clés ; isolation LAN et aucun socket Docker monté dans les apps.
 
+### PostgreSQL proof of concept
+
+The repository pins PostgreSQL `18.7-bookworm` in [Compose](../compose.yaml) and Testcontainers. PostgreSQL 18.7 is a supported maintenance release. The POC pins MikroORM `7.2.13`, `@mikro-orm/migrations` `7.2.13`, Testcontainers PostgreSQL `12.2.2`, and node-postgres `8.23.1`. The underlying `testcontainers` package requires Node `>=22.22.0`, and MikroORM requires `>=22.17.0`. Both run with the pinned Node `24.22.3`. pnpm keeps strict peer checks, minimum release age, isolated linking, and explicit dependency build-script approvals. [PostgreSQL version policy](https://www.postgresql.org/support/versioning/) · [MikroORM migrations](https://mikro-orm.io/docs/migrations) · [Testcontainers PostgreSQL](https://node.testcontainers.org/modules/postgresql/)
+
+From the repository root, copy `.env.example` to the ignored `.env` and replace the three example passwords with distinct values. Use Compose single quotes to preserve literal dollar signs, spaces, and comment characters in the file. Compose gives exported shell values precedence over file values. For a different file, export `COMPOSE_ENV_FILES` before running both commands. Use the same Compose settings and shell overrides for startup and migration.
+
+```sh
+docker compose up -d --wait
+NX_LOAD_DOT_ENV_FILES=false pnpm exec nx run @congelator/api:db-migrate
+```
+
+Setting `NX_LOAD_DOT_ENV_FILES=false` before Nx starts leaves Compose in charge of environment resolution. The migration runner captures the rendered Compose configuration privately, decodes its dollar escaping, and supplies the resolved password and port directly to MikroORM. [Compose interpolation and precedence](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/)
+
+Compose validates passwords before PostgreSQL initialization. Its healthcheck uses SCRAM authentication over TCP for both restricted roles and checks the bootstrap marker written in the same transaction as role and schema setup. This check succeeds on a complete bootstrap before any application migration runs.
+
+If PostgreSQL exits during initialization or stays unhealthy after a restart, stop the service with `docker compose stop postgres`. Use `docker compose logs postgres` to identify the initialization or authentication error and verify the Compose project, volume, and environment settings. Correct configuration errors and retry. For incomplete initialization, preserve any needed data and start the POC on a fresh volume, for example with a new `COMPOSE_PROJECT_NAME`. If the old volume is confirmed disposable and you want to remove it, identify its exact name with `docker compose volumes`, detach the service with `docker compose down`, and explicitly remove only that named volume. The bootstrap script runs on empty data directories. Recovery for a volume containing needed data requires a separate restore decision.
+
+Run `node --test apps/api/test/database-compose.mjs` to exercise the local workflow and restart failures on disposable named volumes.
+
+Validation on Compose 5.7.0 and Node 24.22.3 passed for both a single-quoted password in the environment file and an exported shell override. Each fresh database became healthy before migration. The migrator applied one migration on the first run and zero on the second. When an injected initialization error left roles missing or left valid roles without the marker, both restarted databases accepted TCP connections but stayed unhealthy on the original volumes. Incorrect passwords for either role also kept the initialized service unhealthy. The wrong migration password returned SQLSTATE `28P01` without revealing the password.
+
+`pnpm exec nx run @congelator/api:test-integration` always starts a disposable PostgreSQL Testcontainer, seeds both tenant rows using the runtime login, applies the migration separately using the migrator login, and removes the container and volume at completion. Nx caching is disabled for integration tests and migration execution. Tests do not read the developer's database URL or Compose port.
+
+The POC uses the minimal `app.tenant_probe` table and `app.household_id` transaction-local setting. That custom PostgreSQL setting is not an authenticated tenant identity. This POC does not verify authentication or membership and does not integrate a connection pool. Only trusted server-side code may select the transaction context after it verifies identity and household membership in the later BOOT-003 work.
+
 ## CI/CD
 
 GitHub Actions : PR (contrôles TESTING), merge, build Docker multi-stage reproductible, images non-root, scan, GHCR avec SHA/version/digest, SBOM si disponible. Build once deploy many ; staging si disponible puis production approuvée ; si staging absent, tests éphémères et validation explicite. Secrets distincts et tokens minimaux ; pas d’exposition SSH additionnelle non nécessaire. Ansible progressivement pour config Linux ; OpenTofu seulement pour ressources provisionnées, état protégé. Traefik facultatif après migration. Pas de Kubernetes par défaut.

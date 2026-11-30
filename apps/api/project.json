@@ -40,6 +40,16 @@
       "inputs": ["default", { "dependentTasksOutputFiles": "apps/api/dist/**/*.js" }],
       "options": { "cwd": "apps/api", "command": "vitest run" }
     },
+    "test-integration": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": { "cwd": "apps/api", "command": "vitest run --config vitest.integration.config.ts" }
+    },
+    "db-migrate": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": { "command": "node apps/api/database/migrate-local.ts" }
+    },
     "build": {
       "executor": "nx:run-commands",
       "outputs": ["{projectRoot}/dist"],
