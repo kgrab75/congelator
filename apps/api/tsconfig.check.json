@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "rootDir": ".", "allowImportingTsExtensions": true, "skipLibCheck": true },
-  "include": ["src/**/*.ts", "database/**/*.ts", "test/**/*.ts", "vitest*.config.ts"]
+  "include": ["src/**/*.ts", "database/**/*.ts", "poc/**/*.ts", "test/**/*.ts", "vitest*.config.ts"]
 }

@@ -16,6 +16,14 @@ TDD sur invariants et use cases complexes : red vérifié, green, refactor, lint
 
 BOOT-002 runs its PostgreSQL integration suite in a disposable Testcontainers container using the same pinned PostgreSQL image as Compose. The suite applies migrations as the migration login, seeds and exercises tenant rows as the runtime login, and checks actual errors and affected-row counts. Nx caching is disabled for this suite and for local migration execution. The suite never connects to the developer's persistent database.
 
+Run `pnpm exec nx run @congelator/api:test-auth-poc` to reproduce [BOOT-003](https://github.com/kgrab75/congelator/issues/6). The uncached suite runs in Quality CI with Node 24.22.3 and pnpm 12.23.0. It uses Better Auth 1.7.29, NestJS 12.6.3, Vitest 5.1.2 with SWC 1.16.22 and unplugin-swc 2.0.0, NestJS Swagger 12.1.3, Orval 8.50.0, and the BOOT-002 PostgreSQL image and roles.
+
+The POC runs in the test entry point. It uses a loopback HTTP listener with one trusted origin and a disposable database. Auth tables are initialized in a separate schema under the migration role. Two synthetic users sign in through the Better Auth handler, which is mounted before Nest's JSON parser. The suite verifies the session cookie's `Secure`, `HttpOnly`, and `SameSite=Lax` attributes and forwards it explicitly as an HTTP test client. Browser cookie handling over HTTPS remains outside this check. Origin checks are enabled explicitly because Better Auth skips them by default under test.
+
+The server maps opaque session user IDs to fixture households before setting a transaction-local tenant context under `congelator_runtime`. HTTP requests alternate between two households with a one-connection pool, and tests confirm the PostgreSQL backend PID is reused across commit and rollback with no residual context. A synchronized test holds the connection while the other household waits and verifies both results after the connection is released. The same Nest application emits an OpenAPI document for the protected probe. A generated Orval Fetch client is type-checked in a temporary directory.
+
+The fixture disables account linking and uses no OAuth provider. Better Auth supports implicit matching on verified provider email and explicit linking from an authenticated session. Enrollment, verified-email matching, and the production linking flow remain decisions for [AUTH-001](https://github.com/kgrab75/congelator/issues/7). The fixture map demonstrates the session-to-tenant boundary ahead of the persisted membership policy in [HH-001](https://github.com/kgrab75/congelator/issues/8).
+
 ## Cas critiques minimum
 
 ```typescript
