@@ -36,5 +36,7 @@ jobs:
         run: pnpm exec nx run-many -t lint typecheck test build --skip-nx-cache
       - name: Verify PostgreSQL migrations and tenant isolation
         run: pnpm exec nx run @congelator/api:test-integration
+      - name: Verify authenticated PostgreSQL context and client generation
+        run: pnpm exec nx run @congelator/api:test-auth-poc
       - name: Verify local PostgreSQL startup and migration credentials
         run: node --test apps/api/test/database-compose.mjs

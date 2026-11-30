@@ -45,6 +45,11 @@
       "cache": false,
       "options": { "cwd": "apps/api", "command": "vitest run --config vitest.integration.config.ts" }
     },
+    "test-auth-poc": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": { "cwd": "apps/api", "command": "vitest run --config vitest.auth-poc.config.ts" }
+    },
     "db-migrate": {
       "executor": "nx:run-commands",
       "cache": false,

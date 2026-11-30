@@ -5,7 +5,10 @@ nodeLinker: isolated
 strictPeerDependencies: true
 strictDepBuilds: true
 allowBuilds:
+  '@scarf/scarf@1.4.0': false
+  '@swc/core@1.16.22': false
   'cpu-features@0.0.10': false
+  'esbuild@0.28.2': false
   'nx@24.1.0': false
   'protobufjs@7.6.6': false
   'ssh2@1.17.0': false
