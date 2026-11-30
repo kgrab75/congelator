@@ -24,6 +24,8 @@ The server maps opaque session user IDs to fixture households before setting a t
 
 The fixture disables account linking and uses no OAuth provider. Better Auth supports implicit matching on verified provider email and explicit linking from an authenticated session. Enrollment, verified-email matching, and the production linking flow remain decisions for [AUTH-001](https://github.com/kgrab75/congelator/issues/7). The fixture map demonstrates the session-to-tenant boundary ahead of the persisted membership policy in [HH-001](https://github.com/kgrab75/congelator/issues/8).
 
+Run `pnpm exec nx run @congelator/api:test-auth` for [AUTH-001](https://github.com/kgrab75/congelator/issues/7). Quality CI applies the dedicated auth migration to a disposable PostgreSQL instance and exercises the normal Nest app factory with fake mail delivery and synthetic signed responses from the configured Google provider. The suite covers private enrollment, verification, cookie attributes, origin refusal, expiry and revocation, password reset and replay, rate limiting, and explicit linking. Real Google credentials and a production email provider are independent deployment checks.
+
 ## Cas critiques minimum
 
 ```typescript

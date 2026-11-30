@@ -1,5 +1,11 @@
 name: congelator
 services:
+  mailpit:
+    image: axllent/mailpit:v1.34.0
+    profiles: [mail]
+    ports:
+      - '127.0.0.1:${CONGELATOR_MAILPIT_SMTP_PORT-1025}:1025'
+      - '127.0.0.1:${CONGELATOR_MAILPIT_UI_PORT-8025}:8025'
   postgres:
     image: postgres:18.7-bookworm
     environment:

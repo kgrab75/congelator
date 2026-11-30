@@ -50,10 +50,20 @@
       "cache": false,
       "options": { "cwd": "apps/api", "command": "vitest run --config vitest.auth-poc.config.ts" }
     },
+    "test-auth": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": { "cwd": "apps/api", "command": "vitest run --config vitest.auth.config.ts" }
+    },
     "db-migrate": {
       "executor": "nx:run-commands",
       "cache": false,
       "options": { "command": "node apps/api/database/migrate-local.ts" }
+    },
+    "db-migrate-auth": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": { "command": "node apps/api/database/migrate-local.ts auth" }
     },
     "build": {
       "executor": "nx:run-commands",
