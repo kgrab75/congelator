@@ -1,7 +1,9 @@
 export const units = ['g', 'kg', 'ml', 'cl', 'l', 'piece', 'unit', 'portion', 'packet', 'box', 'bag', 'jar'] as const;
 export type Unit = typeof units[number];
-export type Quantity = { kind: 'UNKNOWN' } | { kind: 'EXACT' | 'ESTIMATED'; value: string; unit: Unit };
+export type KnownQuantity = { kind: 'EXACT' | 'ESTIMATED'; value: string; unit: Unit };
+export type Quantity = { kind: 'UNKNOWN' } | KnownQuantity;
 export class InvalidStock extends Error {}
+const indivisible: readonly Unit[] = ['piece', 'unit', 'packet', 'box', 'bag', 'jar'];
 
 export function quantity(input: unknown): Quantity {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new InvalidStock('Invalid quantity');
@@ -16,7 +18,7 @@ export function quantity(input: unknown): Quantity {
   const digits = fraction.replace(/0+$/, '');
   if (whole === '0' && !digits) throw new InvalidStock('Quantity must be positive');
   const unit = object.unit as Unit;
-  if (['piece', 'unit', 'packet', 'box', 'bag', 'jar'].includes(unit) && digits) {
+  if (indivisible.includes(unit) && digits) {
     throw new InvalidStock('Indivisible units must be whole');
   }
   return { kind: object.kind, value: whole + (digits ? `.${digits}` : ''), unit };
@@ -43,15 +45,28 @@ export function addStock(productId: string, freezerId: string, locationId: strin
 }
 
 export const withdrawalOperations = ['CONSUME', 'DISCARD', 'THAW'] as const;
+export const fractionBases = ['INITIAL', 'REMAINING'] as const;
 type WithdrawalOperation = typeof withdrawalOperations[number];
 export type WithdrawalAmount = { kind: 'ALL' } | { kind: 'UNMEASURED' }
+  | { kind: 'FRACTION'; basis: typeof fractionBases[number]; numerator: number; denominator: number }
   | { kind: 'MEASURED'; value: string; unit: Unit };
+
+function gcd(left: number, right: number): number {
+  return right === 0 ? left : gcd(right, left % right);
+}
 
 export function withdrawalAmount(input: unknown): WithdrawalAmount {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new InvalidStock('Invalid withdrawal amount');
   const amount = input as Record<string, unknown>;
   if ((amount.kind === 'ALL' || amount.kind === 'UNMEASURED') && Object.keys(amount).length === 1) {
     return { kind: amount.kind };
+  }
+  if (amount.kind === 'FRACTION' && Object.keys(amount).sort().join(',') === 'basis,denominator,kind,numerator'
+    && (amount.basis === 'INITIAL' || amount.basis === 'REMAINING')
+    && typeof amount.numerator === 'number' && typeof amount.denominator === 'number'
+    && validFraction(amount.numerator, amount.denominator)) {
+    const divisor = gcd(amount.numerator, amount.denominator);
+    return { kind: 'FRACTION', basis: amount.basis, numerator: amount.numerator / divisor, denominator: amount.denominator / divisor };
   }
   if (amount.kind !== 'MEASURED') throw new InvalidStock('Invalid withdrawal amount');
   const measured = quantity({ ...amount, kind: 'EXACT' });
@@ -75,13 +90,76 @@ function millionths(value: string) {
   return BigInt(whole + fraction.padEnd(6, '0'));
 }
 
-function decimal(value: bigint) {
-  const digits = value.toString().padStart(7, '0');
-  const fraction = digits.slice(-6).replace(/0+$/, '');
-  return digits.slice(0, -6) + (fraction ? '.' + fraction : '');
+const scale = 1000000n;
+
+function decimal(value: bigint, places = 6) {
+  const digits = value.toString().padStart(places + 1, '0');
+  const fraction = digits.slice(-places).replace(/0+$/, '');
+  return digits.slice(0, -places) + (fraction ? '.' + fraction : '');
 }
 
-export function changePosition(before: StockPosition, command: PositionCommand): StockPositionChanged | null {
+function validFraction(numerator: number, denominator: number) {
+  return Number.isSafeInteger(numerator) && Number.isSafeInteger(denominator)
+    && numerator > 0 && numerator <= denominator;
+}
+
+function representable(value: bigint, divisor: bigint, unit: Unit) {
+  if (value <= 0n || value % divisor !== 0n) return null;
+  const result = value / divisor;
+  return indivisible.includes(unit) && result % scale !== 0n ? null : result;
+}
+
+export function fractionOf(amount: Quantity, numerator: number, denominator: number): KnownQuantity | null {
+  if (amount.kind === 'UNKNOWN' || !validFraction(numerator, denominator)) return null;
+  const scaled = millionths(amount.value) * BigInt(numerator);
+  const result = representable(scaled, BigInt(denominator), amount.unit);
+  return result === null ? null : { ...amount, value: decimal(result) };
+}
+
+const unitFactors: Partial<Record<Unit, readonly [Unit, bigint]>> = {
+  g: ['g', 1n], kg: ['g', 1000n],
+  ml: ['ml', 1n], cl: ['ml', 10n], l: ['ml', 1000n],
+  piece: ['piece', 1n], unit: ['piece', 1n],
+};
+
+function baseUnit(unit: Unit): readonly [Unit, bigint] {
+  return unitFactors[unit] ?? [unit, 1n];
+}
+
+export interface Equivalence { fromUnit: Unit; toUnit: Unit; value: string }
+
+export function stockEquivalence(input: unknown): Equivalence {
+  if (!input || typeof input !== 'object' || Array.isArray(input)
+    || Object.keys(input).sort().join(',') !== 'fromUnit,toUnit,value') throw new InvalidStock('Invalid equivalence');
+  const { fromUnit, toUnit, value } = input as Record<string, unknown>;
+  const source = units.find((unit) => unit === fromUnit);
+  const target = quantity({ kind: 'EXACT', unit: toUnit, value });
+  if (!source || target.kind === 'UNKNOWN' || baseUnit(source)[0] === baseUnit(target.unit)[0]) {
+    throw new InvalidStock('An equivalence must connect different unit groups');
+  }
+  return { fromUnit: source, toUnit: target.unit, value: target.value };
+}
+
+function convertMillionths(value: string, from: Unit, to: Unit, equivalence?: Equivalence): bigint | null {
+  const [source, sourceFactor] = baseUnit(from);
+  const [target, targetFactor] = baseUnit(to);
+  const amount = millionths(value) * sourceFactor;
+  if (source === target) return representable(amount, targetFactor, to);
+  if (!equivalence) return null;
+  const [fromGroup, fromFactor] = baseUnit(equivalence.fromUnit);
+  const [toGroup, toFactor] = baseUnit(equivalence.toUnit);
+  const fromSize = fromFactor * scale;
+  const toSize = toFactor * millionths(equivalence.value);
+  if (source === fromGroup && target === toGroup) return representable(amount * toSize, targetFactor * fromSize, to);
+  if (source === toGroup && target === fromGroup) return representable(amount * fromSize, targetFactor * toSize, to);
+  return null;
+}
+
+export interface PositionQuantityContext { initialQuantity?: Quantity; equivalence?: Equivalence }
+
+export function changePosition(before: StockPosition, command: PositionCommand,
+  context: PositionQuantityContext = {},
+): StockPositionChanged | null {
   const { operation } = command;
   if (before.freezerId !== command.sourceFreezerId || before.locationId !== command.sourceLocationId) return null;
   if (operation === 'MOVE') {
@@ -90,10 +168,92 @@ export function changePosition(before: StockPosition, command: PositionCommand):
   }
   const { amount } = command;
   if (amount.kind === 'ALL') return { operation, before, after: null };
-  if (before.quantity.kind === 'UNKNOWN') return { operation, before, after: before };
-  if (amount.kind !== 'MEASURED' || amount.unit !== before.quantity.unit) return null;
-  const remaining = millionths(before.quantity.value) - millionths(amount.value);
+  if (before.quantity.kind === 'UNKNOWN') return amount.kind === 'FRACTION' ? null : { operation, before, after: before };
+  if (amount.kind === 'UNMEASURED') return null;
+  const withdrawnQuantity = amount.kind === 'FRACTION'
+    ? fractionOf(amount.basis === 'INITIAL' ? context.initialQuantity ?? { kind: 'UNKNOWN' } : before.quantity,
+      amount.numerator, amount.denominator)
+    : amount;
+  if (!withdrawnQuantity) return null;
+  const withdrawn = convertMillionths(withdrawnQuantity.value, withdrawnQuantity.unit, before.quantity.unit, context.equivalence);
+  if (withdrawn === null) return null;
+  const remaining = millionths(before.quantity.value) - withdrawn;
   if (remaining < 0n) return null;
   const after = remaining === 0n ? null : { ...before, quantity: { ...before.quantity, value: decimal(remaining) } };
   return { operation, before, after };
+}
+
+export interface StockTotal {
+  productId: string;
+  hasUnknown: boolean;
+  quantities: KnownQuantity[];
+}
+
+interface UnitSubtotal {
+  unit: Unit;
+  value: bigint;
+  estimated: boolean;
+  conversion?: { unit: Unit; numerator: bigint; denominator: bigint };
+}
+
+function subtotalConversion(unit: Unit, equivalence?: Equivalence): UnitSubtotal['conversion'] {
+  if (!equivalence) return undefined;
+  const [fromUnit, denominator] = baseUnit(equivalence.fromUnit);
+  if (fromUnit !== unit) return undefined;
+  const [toUnit, factor] = baseUnit(equivalence.toUnit);
+  const numerator = millionths(equivalence.value) * factor;
+  // Reduce the rate so equivalent declarations share a subtotal, even when entered in different units.
+  let a = numerator;
+  let b = denominator;
+  while (b !== 0n) [a, b] = [b, a % b];
+  return { unit: toUnit, numerator: numerator / a, denominator: denominator / a };
+}
+
+function combineSubtotals(subtotals: Iterable<UnitSubtotal>): KnownQuantity[] {
+  const totals = new Map<Unit, { value: bigint; estimated: boolean }>();
+  for (const subtotal of subtotals) {
+    let unit = subtotal.unit;
+    let value = subtotal.value * scale;
+    const conversion = subtotal.conversion;
+    if (conversion) {
+      const numerator = subtotal.value * conversion.numerator;
+      const divisor = indivisible.includes(conversion.unit) ? conversion.denominator * scale * scale : conversion.denominator;
+      if (numerator % divisor === 0n) {
+        unit = conversion.unit;
+        value = numerator / conversion.denominator;
+      }
+    }
+    const previous = totals.get(unit);
+    totals.set(unit, { value: (previous?.value ?? 0n) + value, estimated: subtotal.estimated || (previous?.estimated ?? false) });
+  }
+  return [...totals].map(([unit, { value, estimated }]) => ({
+    unit, value: decimal(value, 12), kind: estimated ? 'ESTIMATED' : 'EXACT',
+  }));
+}
+
+export function summarizeStock(positions: readonly { productId: string; quantity: Quantity; equivalence?: Equivalence }[]): StockTotal[] {
+  const groups = new Map<string, { hasUnknown: boolean; subtotals: Map<string, UnitSubtotal> }>();
+  for (const { productId, quantity, equivalence } of positions) {
+    let group = groups.get(productId);
+    if (!group) {
+      group = { hasUnknown: false, subtotals: new Map() };
+      groups.set(productId, group);
+    }
+    if (quantity.kind === 'UNKNOWN') {
+      group.hasUnknown = true;
+      continue;
+    }
+    const [unit, factor] = baseUnit(quantity.unit);
+    const conversion = subtotalConversion(unit, equivalence);
+    // Sum compatible positions before testing divisibility in the target unit.
+    const key = conversion ? `${unit}:${conversion.unit}:${conversion.numerator}/${conversion.denominator}` : unit;
+    const previous = group.subtotals.get(key);
+    group.subtotals.set(key, {
+      unit, conversion, value: (previous?.value ?? 0n) + millionths(quantity.value) * factor,
+      estimated: quantity.kind === 'ESTIMATED' || (previous?.estimated ?? false),
+    });
+  }
+  return [...groups].map(([productId, { hasUnknown, subtotals }]) => ({
+    productId, hasUnknown, quantities: combineSubtotals(subtotals.values()),
+  }));
 }

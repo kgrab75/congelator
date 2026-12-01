@@ -86,6 +86,8 @@ async function signIn(email: string) {
   return cookie;
 }
 
+let stockBeforeInv003: Awaited<ReturnType<typeof stockForChanges>>;
+
 beforeAll(async () => {
   const bootstrapPassword = randomBytes(24).toString('hex');
   const migratorPassword = randomBytes(24).toString('hex');
@@ -105,8 +107,8 @@ beforeAll(async () => {
     .start();
   const endpoint = { host: db.getHost(), port: db.getPort() };
   await migrateAuth({ ...endpoint, migratorPassword, bootstrapPassword });
-  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(9);
-  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toEqual([]);
+  const migrationConnection = { ...endpoint, password: migratorPassword };
+  expect(await migrateHouseholds(migrationConnection, { to: 'Migration20261201000700' })).toHaveLength(9);
   bootstrap = new Client({
     ...endpoint, database: 'congelator', user: 'congelator_bootstrap', password: bootstrapPassword,
   });
@@ -133,6 +135,15 @@ beforeAll(async () => {
   ownerCookie = await signIn(users[0].email);
   memberCookie = await signIn(users[1].email);
   outsiderCookie = await signIn(users[2].email);
+
+  stockBeforeInv003 = await stockForChanges({ kind: 'ESTIMATED', value: '1', unit: 'kg' });
+  const { path, selection } = stockBeforeInv003;
+  expect((await request(`${path}/changes`, ownerCookie, {
+    ...selection, commandId: crypto.randomUUID(), operation: 'CONSUME',
+    amount: { kind: 'MEASURED', value: '0.25', unit: 'kg' },
+  })).status).toBe(204);
+  expect(await migrateHouseholds(migrationConnection)).toHaveLength(1);
+  expect(await migrateHouseholds(migrationConnection)).toEqual([]);
 });
 
 afterAll(async () => {
@@ -1491,6 +1502,87 @@ async function stockForChanges(quantity: { kind: 'UNKNOWN' } | { kind: 'EXACT' |
   const selection = { positionId: stock.positionId, sourceFreezerId: freezer.id, sourceLocationId: locationId };
   return { home, product, freezer, locationId, path, stock, selection };
 }
+
+it('backfills the original amount for an existing position after a withdrawal before the migration', async () => {
+  const { path, selection, home } = stockBeforeInv003;
+  expect(await bootstrap.query(
+    'SELECT initial_quantity_kind, initial_quantity_value, initial_unit FROM app.stock_position WHERE household_id = $1 AND id = $2',
+    [home.id, selection.positionId],
+  )).toMatchObject({ rows: [{ initial_quantity_kind: 'ESTIMATED', initial_quantity_value: '1', initial_unit: 'kg' }] });
+  expect((await request(`${path}/changes`, ownerCookie, {
+    ...selection, commandId: crypto.randomUUID(), operation: 'CONSUME',
+    amount: { kind: 'FRACTION', basis: 'INITIAL', numerator: 1, denominator: 2 },
+  })).status).toBe(204);
+  expect(await (await request(`${path}/totals`, ownerCookie)).json()).toEqual([{
+    productId: stockBeforeInv003.product.id, hasUnknown: false,
+    quantities: [{ kind: 'ESTIMATED', unit: 'g', value: '250' }],
+  }]);
+});
+
+it('preserves initial quantities across converted and fractional withdrawals and keeps unknown totals visible', async () => {
+  const { home, product, freezer, locationId, path, selection } = await stockForChanges({ kind: 'ESTIMATED', value: '1', unit: 'kg' });
+  const changes = `${path}/changes`;
+  const withdraw = (amount: unknown, commandId = crypto.randomUUID()) => request(changes, ownerCookie, {
+    ...selection, commandId, operation: 'CONSUME', amount,
+  });
+  expect((await withdraw({ kind: 'MEASURED', value: '250', unit: 'g' })).status).toBe(204);
+  expect((await withdraw({ kind: 'FRACTION', basis: 'INITIAL', numerator: 1, denominator: 3 })).status).toBe(409);
+  expect((await withdraw({ kind: 'MEASURED', value: '0.000001', unit: 'g' })).status).toBe(409);
+  const half = { kind: 'FRACTION', basis: 'REMAINING', numerator: 1, denominator: 2 };
+  const commandId = crypto.randomUUID();
+  expect((await withdraw(half, commandId)).status).toBe(204);
+  expect((await withdraw({ ...half, numerator: 2, denominator: 4 }, commandId)).status).toBe(204);
+  expect((await withdraw({ ...half, basis: 'INITIAL' })).status).toBe(409);
+  expect((await withdraw({ ...half, basis: 'INITIAL', denominator: 4 })).status).toBe(204);
+
+  for (const quantity of [{ kind: 'UNKNOWN' }, { kind: 'EXACT', unit: 'ml', value: '50' }]) {
+    expect((await request(path, ownerCookie, {
+      commandId: crypto.randomUUID(), productId: product.id, freezerId: freezer.id, locationId, quantity,
+    })).status).toBe(201);
+  }
+  const reply = await request(`${path}/totals`, ownerCookie);
+  expect(reply.status).toBe(200);
+  expect(await reply.json()).toEqual([{ productId: product.id, hasUnknown: true, quantities: expect.arrayContaining([
+    { kind: 'ESTIMATED', unit: 'g', value: '125' }, { kind: 'EXACT', unit: 'ml', value: '50' },
+  ]) }]);
+  expect((await request(`${path}/totals`, memberCookie)).status).toBe(404);
+  expect(await bootstrap.query('SELECT count(*)::int AS n FROM app.stock_movement WHERE household_id = $1 AND operation = \'CONSUME\'', [home.id]))
+    .toMatchObject({ rows: [{ n: 3 }] });
+});
+
+it('scopes equivalences to the household and prefers a declared position size over the product default', async () => {
+  const { home, product, stock, path, selection } = await stockForChanges({ kind: 'EXACT', value: '3', unit: 'packet' });
+  const { path: otherPath, product: otherProduct } = await stockForChanges({ kind: 'EXACT', value: '1', unit: 'packet' });
+  const config = `${path}/equivalences`;
+  const productRule = `${config}/PRODUCT/${product.id}`;
+  const positionRule = `${config}/POSITION/${stock.positionId}`;
+  const rule = { fromUnit: 'packet', toUnit: 'g', value: '250' };
+  const update = (url: string, value: unknown, cookie = ownerCookie) => request(url, cookie, value, origin, undefined, 'PUT');
+  const measure = (value: string) => request(`${path}/changes`, ownerCookie, {
+    ...selection, commandId: crypto.randomUUID(), operation: 'CONSUME', amount: { kind: 'MEASURED', unit: 'g', value },
+  });
+  expect((await measure('250')).status).toBe(409);
+  expect((await update(productRule, rule, memberCookie)).status).toBe(404);
+  expect((await update(`${config}/PRODUCT/${otherProduct.id}`, rule)).status).toBe(404);
+  expect((await update(productRule, rule)).status).toBe(204);
+  expect((await update(positionRule, { ...rule, value: '300' })).status).toBe(204);
+  expect((await measure('250')).status).toBe(409);
+  expect((await measure('300')).status).toBe(204);
+  expect(await (await request(`${path}/totals`, ownerCookie)).json()).toEqual([
+    { productId: product.id, hasUnknown: false, quantities: [{ kind: 'EXACT', unit: 'g', value: '600' }] },
+  ]);
+  expect(await (await request(`${otherPath}/equivalences`, ownerCookie)).json()).toEqual([]);
+  expect((await request(config, memberCookie)).status).toBe(404);
+  expect((await request(positionRule, ownerCookie, undefined, origin, undefined, 'DELETE')).status).toBe(204);
+  expect((await measure('250')).status).toBe(204);
+  await asActor(users[0].id, async (client) => {
+    expect((await client.query('SELECT rule FROM app.stock_equivalence WHERE household_id = $1', [home.id])).rows).toEqual([{ rule }]);
+  });
+  await asActor(users[1].id, async (client) => {
+    expect((await client.query('SELECT rule FROM app.stock_equivalence WHERE household_id = $1', [home.id])).rows).toEqual([]);
+  });
+  await expect(runtime.query('UPDATE app.stock_equivalence SET rule = rule')).rejects.toMatchObject({ code: '42501' });
+});
 
 it('serializes competing withdrawals and replays a thaw without decrementing twice', async () => {
   const { home, product, freezer, locationId, path, stock, selection } = await stockForChanges({ kind: 'ESTIMATED', value: '1', unit: 'kg' });

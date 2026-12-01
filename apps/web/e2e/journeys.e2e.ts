@@ -500,7 +500,8 @@ async function verifyStockChanges(page: Page) {
 
   await action.selectOption('THAW');
   await amount.selectOption('MEASURED');
-  await changes.getByLabel('Quantité retirée (pièce)').fill('1');
+  await changes.getByLabel('Quantité retirée', { exact: true }).fill('1');
+  await expect(changes.getByLabel('Unité', { exact: true })).toHaveValue('piece');
   await changes.getByRole('button', { name: 'Sortir pour décongélation' }).click();
   await expect(entries.filter({ hasText: 'Tiroir 3' })).toContainText('1 pièce');
   await expect(changes.getByRole('status')).toContainText('Modification enregistrée');
@@ -569,6 +570,39 @@ async function verifyStockChanges(page: Page) {
   await expect(source.locator('option:checked')).toHaveText('Cuisine › Tiroir 3 · Quantité inconnue');
   await expect(action).toHaveValue('');
   await expect(changes.getByRole('button', { name: 'Jeter' })).toHaveCount(0);
+
+  await page.unroute('**/api/households/*/stock/changes');
+  await location.selectOption({ label: 'Cuisine › Tiroir 1' });
+  await addition.getByLabel('Précision de la quantité').selectOption('ESTIMATED');
+  await addition.getByLabel('Quantité', { exact: true }).fill('1');
+  await addition.getByLabel('Unité', { exact: true }).selectOption('kg');
+  await addition.getByRole('button', { name: 'Ajouter au stock' }).click();
+  await source.selectOption({ label: 'Cuisine › Tiroir 1 · ≈ 1 kg' });
+  await action.selectOption('CONSUME');
+  await amount.selectOption('MEASURED');
+  await changes.getByLabel('Quantité retirée', { exact: true }).fill('250');
+  await changes.getByLabel('Unité', { exact: true }).selectOption('g');
+  await changes.getByRole('button', { name: 'Consommer' }).click();
+  await source.selectOption({ label: 'Cuisine › Tiroir 1 · ≈ 0.75 kg' });
+  await action.selectOption('CONSUME');
+  await amount.selectOption('FRACTION');
+  await expect(changes.getByLabel('Quantité de référence')).toHaveValue('REMAINING');
+  await changes.getByRole('button', { name: 'Consommer' }).click();
+  const totals = page.getByRole('region', { name: 'Totaux par produit' });
+  await expect(totals).toContainText('≈ 375 g · Une partie du stock est de quantité inconnue');
+
+  const equivalences = page.getByRole('region', { name: 'Équivalences de quantité' });
+  await equivalences.getByLabel('Produit ou lot concerné').selectOption({ label: 'Compote' });
+  await equivalences.getByLabel('Pour une unité de').selectOption('packet');
+  await equivalences.getByLabel('Quantité équivalente').fill('250');
+  await equivalences.getByLabel('Unité équivalente').selectOption('g');
+  await equivalences.getByRole('button', { name: 'Enregistrer l’équivalence' }).click();
+  await expect(equivalences).toContainText('1 paquet = 250 g');
+  await addition.getByLabel('Précision de la quantité').selectOption('EXACT');
+  await addition.getByLabel('Quantité', { exact: true }).fill('2');
+  await addition.getByLabel('Unité', { exact: true }).selectOption('packet');
+  await addition.getByRole('button', { name: 'Ajouter au stock' }).click();
+  await expect(totals).toContainText('≈ 875 g · Une partie du stock est de quantité inconnue');
   await assertNoAccessibilityViolations(page);
 }
 

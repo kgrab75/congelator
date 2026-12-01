@@ -1,6 +1,7 @@
 import type { InventoryStore } from '../src/inventory/application/inventory.js';
+import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
-const { quantity, InvalidStock, changePosition } = await import(new URL('../dist/inventory/domain/stock.js', import.meta.url).href) as typeof import('../src/inventory/domain/stock.js');
+const { quantity, InvalidStock, changePosition, fractionOf, summarizeStock, withdrawalAmount } = await import(new URL('../dist/inventory/domain/stock.js', import.meta.url).href) as typeof import('../src/inventory/domain/stock.js');
 
 describe('stock quantity', () => {
   it('keeps unknown stock distinct from zero', () => {
@@ -20,10 +21,59 @@ describe('stock quantity', () => {
   });
 });
 
+describe('compatible stock units', () => {
+  it('converts a measured withdrawal to the position unit without losing its estimate', () => {
+    const before = { freezerId: 'freezer', locationId: 'location', quantity: { kind: 'ESTIMATED', value: '1', unit: 'kg' } } as const;
+    expect(changePosition(before, {
+      positionId: 'position', sourceFreezerId: 'freezer', sourceLocationId: 'location', operation: 'CONSUME',
+      amount: { kind: 'MEASURED', value: '250', unit: 'g' },
+    })?.after?.quantity).toEqual({ kind: 'ESTIMATED', value: '0.75', unit: 'kg' });
+  });
+  it('converts volume units and rejects conversion between unrelated families', () => {
+    const before = { freezerId: 'freezer', locationId: 'location', quantity: { kind: 'EXACT', value: '1', unit: 'l' } } as const;
+    const command = {
+      positionId: 'position', sourceFreezerId: 'freezer', sourceLocationId: 'location', operation: 'CONSUME',
+      amount: { kind: 'MEASURED', value: '25', unit: 'cl' },
+    } as const;
+    expect(changePosition(before, command)?.after?.quantity).toEqual({ kind: 'EXACT', value: '0.75', unit: 'l' });
+    expect(changePosition(before, { ...command, amount: { ...command.amount, unit: 'kg' } })).toBeNull();
+  });
+});
+
+describe('fractions of known stock', () => {
+  it('calculates the requested fraction from the supplied initial or remaining quantity', () => {
+    expect(fractionOf({ kind: 'EXACT', value: '750', unit: 'g' }, 1, 2))
+      .toEqual({ kind: 'EXACT', value: '375', unit: 'g' });
+    expect(fractionOf({ kind: 'ESTIMATED', value: '1', unit: 'kg' }, 1, 2))
+      .toEqual({ kind: 'ESTIMATED', value: '0.5', unit: 'kg' });
+  });
+  it('rejects unknown, indivisible, inexact and invalid fractions', () => {
+    expect(fractionOf({ kind: 'UNKNOWN' }, 1, 2)).toBeNull();
+    expect(fractionOf({ kind: 'EXACT', value: '3', unit: 'piece' }, 1, 2)).toBeNull();
+    expect(fractionOf({ kind: 'EXACT', value: '1', unit: 'g' }, 1, 3)).toBeNull();
+    expect(fractionOf({ kind: 'EXACT', value: '1', unit: 'g' }, 1, 0)).toBeNull();
+    expect(fractionOf({ kind: 'EXACT', value: '1', unit: 'g' }, 2, 1)).toBeNull();
+  });
+  it('conserves quantities at six decimal places and refuses halves between two representable values', () => {
+    function micrograms(value: bigint) {
+      return (value / 1_000_000n) + '.' + (value % 1_000_000n).toString().padStart(6, '0');
+    }
+    fc.assert(fc.property(fc.bigInt({ min: 1n, max: 499_999_999_999_999_999n }), (half) => {
+      const amount = { kind: 'EXACT', unit: 'g' } as const;
+      expect(fractionOf({ ...amount, value: micrograms(2n * half) }, 1, 2)?.value).toBe(
+        micrograms(half).replace(/0+$/, '').replace(/\.$/, ''),
+      );
+      expect(fractionOf({ ...amount, value: micrograms(2n * half + 1n) }, 1, 2)).toBeNull();
+    }));
+  });
+});
+
 const { Inventory } = await import(new URL('../dist/inventory/application/inventory.js', import.meta.url).href) as typeof import('../src/inventory/application/inventory.js');
+const unusedEquivalences = { listEquivalences: async () => [], setEquivalence: async () => false };
 it('normalizes the command and passes its domain event to the transactional port', async () => {
   const calls: unknown[] = [];
   const store = {
+    ...unusedEquivalences,
     add: async (...args: unknown[]) => {
       calls.push(args);
       return { status: 'unavailable' as const };
@@ -49,6 +99,69 @@ const exact = { kind: 'EXACT', unit: 'kg', value: '1' } as const;
 const source = { freezerId: 'freezer', locationId: 'location', quantity: exact };
 const selection = { positionId: 'position', sourceFreezerId: 'freezer', sourceLocationId: 'location' };
 const measured = { kind: 'MEASURED', unit: 'kg', value: '0.999999' } as const;
+
+it('conserves the same remainder when measured in equivalent mass units', () => {
+  fc.assert(fc.property(fc.integer({ min: 1, max: 999_999_999 }), (grams) => {
+    const before = { ...source, quantity: { ...exact, value: '1000000' } };
+    const command = { ...selection, operation: 'CONSUME' } as const;
+    const inKilograms = (grams / 1000).toFixed(3);
+    const usingGrams = changePosition(before, { ...command, amount: { kind: 'MEASURED', unit: 'g', value: String(grams) } });
+    expect(usingGrams?.after).toBeDefined();
+    expect(changePosition(before, { ...command, amount: { kind: 'MEASURED', unit: 'kg', value: inKilograms } })).toEqual(usingGrams);
+  }));
+});
+
+const packetSize = { fromUnit: 'packet', toUnit: 'g', value: '250' } as const;
+
+it('uses a declared equivalence without allowing a fractional number of packets', () => {
+  const before = { ...source, quantity: { kind: 'EXACT', unit: 'packet', value: '4' } } as const;
+  const command = { ...selection, operation: 'CONSUME', amount: { kind: 'MEASURED', unit: 'kg', value: '0.25' } } as const;
+  expect(changePosition(before, command)).toBeNull();
+  expect(changePosition(before, command, { equivalence: packetSize })?.after?.quantity).toEqual({ ...before.quantity, value: '3' });
+  expect(changePosition(before, { ...command, amount: { ...command.amount, value: '0.125' } }, { equivalence: packetSize })).toBeNull();
+});
+
+it('selects the initial or remaining basis explicitly and rejects an overdraw', () => {
+  const before = { ...source, quantity: { ...exact, value: '0.75' } };
+  const command = { ...selection, operation: 'CONSUME', amount: withdrawalAmount({
+    kind: 'FRACTION', basis: 'REMAINING', numerator: 1, denominator: 2,
+  }) } as const;
+  expect(changePosition(before, command, { initialQuantity: exact })?.after?.quantity).toEqual({ ...exact, value: '0.375' });
+  const initial = { ...command, amount: withdrawalAmount({ kind: 'FRACTION', basis: 'INITIAL', numerator: 2, denominator: 4 }) };
+  expect(initial.amount).toEqual({ kind: 'FRACTION', basis: 'INITIAL', numerator: 1, denominator: 2 });
+  expect(changePosition(before, initial, { initialQuantity: exact })?.after?.quantity).toEqual({ ...exact, value: '0.25' });
+  expect(changePosition(before, initial, { initialQuantity: { ...exact, value: '2' } })).toBeNull();
+});
+
+it('groups compatible quantities by product and discloses estimates and unknown positions', () => {
+  expect(summarizeStock([
+    { productId: 'p', quantity: exact },
+    { productId: 'p', quantity: { kind: 'ESTIMATED', unit: 'g', value: '50' } },
+    { productId: 'p', quantity: { kind: 'EXACT', unit: 'packet', value: '2' }, equivalence: packetSize },
+    { productId: 'p', quantity: { kind: 'EXACT', unit: 'ml', value: '300' } },
+    { productId: 'p', quantity: { kind: 'UNKNOWN' } },
+    { productId: 'q', quantity: { kind: 'UNKNOWN' } },
+  ])).toEqual([
+    { productId: 'p', hasUnknown: true, quantities: [
+      { kind: 'ESTIMATED', unit: 'g', value: '1550' },
+      { kind: 'EXACT', unit: 'ml', value: '300' },
+    ] },
+    { productId: 'q', hasUnknown: true, quantities: [] },
+  ]);
+});
+
+it('applies whole-container divisibility after summing positions with the same conversion', () => {
+  const equivalence = { fromUnit: 'kg', toUnit: 'packet', value: '1' } as const;
+  const existing = { productId: 'p', quantity: { kind: 'EXACT', unit: 'packet', value: '1' } } as const;
+  const half = { productId: 'p', quantity: { kind: 'EXACT', unit: 'g', value: '500' }, equivalence } as const;
+  const full = { ...half, quantity: { ...half.quantity, unit: 'kg', value: '1' } } as const;
+  expect(summarizeStock([half, half, existing])).toEqual(summarizeStock([full, existing]));
+  expect(summarizeStock([half, existing])).toEqual([{
+    productId: 'p', hasUnknown: false, quantities: [
+      { kind: 'EXACT', unit: 'g', value: '500' }, { kind: 'EXACT', unit: 'packet', value: '1' },
+    ],
+  }]);
+});
 
 describe('stock position changes', () => {
   it('subtracts decimals exactly and preserves the estimate of the remainder', () => {
@@ -84,7 +197,7 @@ it('normalizes withdrawals before opening the transaction and evaluates the posi
     expect(decide(source)?.after?.quantity).toEqual({ ...exact, value: '0.5' });
     return { status: 'applied' };
   });
-  const inventory = new Inventory({ change, add: async () => ({ status: 'unavailable' }), list: async () => [] });
+  const inventory = new Inventory({ ...unusedEquivalences, change, add: async () => ({ status: 'unavailable' }), list: async () => [] });
   const input = { ...selection, operation: 'THAW', amount: { ...measured, value: '0.5000' } } as const;
   expect(await inventory.change('actor', 'home', 'command', input)).toEqual({ status: 'applied' });
   expect(change).toHaveBeenCalledWith('actor', 'home', 'command', {

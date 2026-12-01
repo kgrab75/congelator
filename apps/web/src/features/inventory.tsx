@@ -9,6 +9,7 @@ import { privateOptions } from './private-scope';
 import type { useHouseholdActions } from './private-scope';
 
 type Actions = ReturnType<typeof useHouseholdActions>;
+type StockEquivalence = api.StockEquivalence;
 function formatSegment({ name, ordinal }: LocationPathSegment) {
   // Quoting keeps user-entered path separators and brackets distinct from the ones we add.
   const label = /["\\[\]›]|[^\S ]| {2,}/u.test(name)
@@ -92,6 +93,8 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
     queryKey: pendingKey, initialData: null, enabled: false, gcTime: Infinity,
   });
   const stock = useQuery({ queryKey: [...prefix, 'stock'], queryFn: ({ signal }) => result(api.listStock(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
+  const totals = useQuery({ queryKey: [...prefix, 'totals'], queryFn: ({ signal }) => result(api.listStockTotals(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
+  const equivalences = useQuery({ queryKey: [...prefix, 'equivalences'], queryFn: ({ signal }) => result(api.listStockEquivalences(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
   const products = useQuery({ queryKey: [...prefix, 'products'], queryFn: ({ signal }) => result(api.listProducts(householdId, privateOptions(actions, signal))) });
   const freezers = useQuery({ queryKey: [...prefix, 'freezers'], queryFn: ({ signal }) => result(api.listFreezers(householdId, privateOptions(actions, signal))) });
   const freezerId = freezers.data?.find((item) => item.id === selectedFreezer)?.id ?? freezers.data?.[0]?.id;
@@ -99,7 +102,7 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
     if (!freezerId) throw new Error('Freezer required');
     return result(api.getFreezer(householdId, freezerId, privateOptions(actions, signal)));
   } });
-  const problem = stock.error ?? products.error ?? freezers.error ?? freezer.error;
+  const problem = stock.error ?? totals.error ?? equivalences.error ?? products.error ?? freezers.error ?? freezer.error;
   useEffect(() => {
     if (!(problem instanceof RequestError)) return;
     if (problem.status === 401) void actions.refreshSession();
@@ -114,11 +117,11 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
     const label = formatSegment({ name: item.name, ordinal: sameName.length > 1 ? sameName.indexOf(item) + 1 : null });
     return [item.id, label];
   }));
-  const stockLabel = stockLabels(stock.data, (quantity) => quantity.kind === 'UNKNOWN' ? t('quantityUnknown')
-    : `${quantity.kind === 'ESTIMATED' ? '≈ ' : ''}${quantity.value} ${t(`unit_${quantity.unit}`)}`,
-  t('unavailable'), (number) => t('stockLotNumber', { number }));
+  const formatQuantity = (quantity: StockQuantity) => quantity.kind === 'UNKNOWN' ? t('quantityUnknown')
+    : `${quantity.kind === 'ESTIMATED' ? '≈ ' : ''}${quantity.value} ${t(`unit_${quantity.unit}`)}`;
+  const stockLabel = stockLabels(stock.data, formatQuantity, t('unavailable'), (number) => t('stockLotNumber', { number }));
   async function refreshStock() {
-    await client.invalidateQueries({ queryKey: [...prefix, 'stock'] });
+    await Promise.all(['stock', 'totals', 'equivalences'].map((key) => client.invalidateQueries({ queryKey: [...prefix, key] })));
     actions.signal.throwIfAborted();
   }
   async function addStock(input: Omit<AddStockBody, 'commandId'>) {
@@ -195,15 +198,99 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
           }} />}
         </>}
   </Panel>
+    {!!totals.data?.length && <Panel title={t('stockTotals')}>
+      <dl>
+        {totals.data.map(({ productId, quantities, hasUnknown }) => <div key={productId}>
+          <dt><strong>{productNames.get(productId) ?? t('unavailable')}</strong></dt>
+          <dd>{[
+            ...quantities.map(formatQuantity),
+            ...(hasUnknown ? [t(quantities.length ? 'stockPartialUnknown' : 'quantityUnknown')] : []),
+          ].join(' · ')}</dd>
+        </div>)}
+      </dl>
+    </Panel>}
     <StockChanges householdId={householdId} actions={actions} stock={stock.data} labels={stockLabel}
       products={products.data} freezers={availableFreezers} freezerLabels={freezerLabels}
       submit={(input, label) => sendChange({ ...input, commandId: crypto.randomUUID() }, label, false)}
       pending={pending} retry={(command) => sendChange(command.request, command.sourceLabel, true)} />
+    {products.data.length > 0 && equivalences.data && <StockEquivalences
+      products={products.data} stock={stock.data} labels={stockLabel} rules={equivalences.data}
+      save={async (scope, target, rule) => {
+        if (rule) await actions.run((options) => api.setStockEquivalence(householdId, scope, target, rule, options), false);
+        else await actions.run((options) => api.clearStockEquivalence(householdId, scope, target, options), false);
+        await refreshStock();
+      }} />}
   </div>;
 }
 
 const operations = [...Object.values(api.StockWithdrawalInputOperation), api.StockMoveInputOperation.MOVE];
-const amountModes = [api.StockOtherWithdrawalKind.ALL, api.StockMeasuredWithdrawalKind.MEASURED, api.StockOtherWithdrawalKind.UNMEASURED];
+const amountModes = [api.StockOtherWithdrawalKind.ALL, api.StockMeasuredWithdrawalKind.MEASURED,
+  api.StockFractionWithdrawalKind.FRACTION, api.StockOtherWithdrawalKind.UNMEASURED];
+
+function StockEquivalences({ products, stock, labels, rules, save }: {
+  products: Product[]; stock: StockEntry[]; labels: Map<string, string>; rules: api.ScopedStockEquivalence[];
+  save(scope: api.ScopedStockEquivalenceScope, target: string, rule: StockEquivalence | null): Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [scope, setScope] = useState<api.ScopedStockEquivalenceScope>('PRODUCT');
+  const [target, setTarget] = useState('');
+  const [saved, setSaved] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const names = new Map(products.map(({ id, name }) => [id, name]));
+  const targets = scope === 'PRODUCT' ? products.map(({ id, name }) => ({ id, label: name }))
+    : stock.map(({ positionId, productId }) => ({
+      id: positionId, label: `${names.get(productId) ?? t('unavailable')} · ${labels.get(positionId)}`,
+    }));
+  const selected = targets.find(({ id }) => id === target);
+  const rule = rules.find((item) => item.scope === scope && item.targetId === selected?.id)?.rule;
+  const unitOptions = [{ value: '', label: t('stockChoose') }, ...units.map((value) => ({ value, label: t(`unit_${value}`) }))];
+  async function submit(rule: StockEquivalence | null) {
+    if (!selected) return;
+    setBusy(true);
+    setSaved(false);
+    try {
+      await save(scope, selected.id, rule);
+      setSaved(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <Panel title={t('stockEquivalences')}>
+    {saved && <Notice>{t('success')}</Notice>}
+    <label className="field">{t('stockEquivalenceScope')}<select value={scope} disabled={busy} onChange={(event) => {
+      setScope(event.target.value === 'POSITION' ? 'POSITION' : 'PRODUCT');
+      setTarget('');
+      setSaved(false);
+    }}>
+      <option value="PRODUCT">{t('stockEquivalenceProduct')}</option>
+      <option value="POSITION">{t('stockEquivalencePosition')}</option>
+    </select></label>
+    <label className="field">{t('stockEquivalenceTarget')}<select value={selected?.id ?? ''} disabled={busy} onChange={(event) => {
+      setTarget(event.target.value);
+      setSaved(false);
+    }}>
+      <option value="">{t('stockChoose')}</option>
+      {targets.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+    </select></label>
+    {selected && <>
+      {rule && <p>{t('stockEquivalenceCurrent', {
+        from: t(`unit_${rule.fromUnit}`), to: t(`unit_${rule.toUnit}`), value: rule.value,
+      })}</p>}
+      <ActionForm key={JSON.stringify([scope, selected.id, rule])} disabled={busy} submit={t('stockEquivalenceSave')} fields={[
+        { name: 'from', label: t('stockEquivalenceFrom'), value: rule?.fromUnit, options: unitOptions },
+        { name: 'value', label: t('stockEquivalenceValue'), value: rule?.value },
+        { name: 'to', label: t('stockEquivalenceTo'), value: rule?.toUnit, options: unitOptions },
+      ]} onSubmit={async ({ from, value, to }) => {
+        const fromUnit = units.find((unit) => unit === from);
+        const toUnit = units.find((unit) => unit === to);
+        if (!fromUnit || !toUnit) throw new RequestError(400);
+        await submit({ fromUnit, toUnit, value: normalizeDecimal(value) });
+      }} />
+      {rule && <ActionForm key={selected.id} fields={[]} secondary disabled={busy} submit={t('stockEquivalenceClear')}
+        onSubmit={() => submit(null)} />}
+    </>}
+  </Panel>;
+}
 
 function StockChanges({ householdId, actions, stock, labels, products, freezers, freezerLabels, submit, pending, retry }: {
   householdId: string; actions: Actions; stock: StockEntry[]; labels: Map<string, string>;
@@ -286,7 +373,7 @@ function StockChangeDraft({ householdId, actions, source, freezers, freezerLabel
   const [operation, setOperation] = useState<StockChange['operation'] | ''>('');
   const [amountMode, setAmountMode] = useState<(typeof amountModes)[number] | ''>('');
   const [destinationId, setDestinationId] = useState('');
-  const modes = source.quantity.kind === 'UNKNOWN' ? amountModes : amountModes.filter((mode) => mode !== 'UNMEASURED');
+  const modes = amountModes.filter((mode) => source.quantity.kind === 'UNKNOWN' ? mode !== 'FRACTION' : mode !== 'UNMEASURED');
   const mode = modes.find((candidate) => candidate === amountMode);
   const destination = freezers.find((item) => item.id === destinationId);
   const destinationDetails = useQuery({
@@ -331,19 +418,32 @@ function StockChangeDraft({ householdId, actions, source, freezers, freezerLabel
         <option value="">{t('stockChoose')}</option>
         {modes.map((value) => <option key={value} value={value}>{t(value)}</option>)}
       </select></label>
+      {mode === 'FRACTION' && <p>{t('stockFractionExact')}</p>}
       {mode && <ActionForm key={`${operation}:${mode}`} disabled={busy}
-        fields={mode !== 'MEASURED' ? [] : [
-          { name: 'value', label: source.quantity.kind === 'UNKNOWN' ? t('stockWithdrawalValue')
-            : t('stockWithdrawalValueWithUnit', { unit: t(`unit_${source.quantity.unit}`) }) },
-          ...(source.quantity.kind === 'UNKNOWN' ? [{
-            name: 'unit', label: t('quantityUnit'), options: [prompt, ...units.map((value) => ({ value, label: t(`unit_${value}`) }))],
-          }] : []),
-        ]} submit={t(operation)} onSubmit={async ({ value, unit }) => {
+        fields={mode === 'FRACTION' ? [
+          { name: 'basis', label: t('stockFractionBasis'), value: 'REMAINING',
+            options: Object.values(api.StockFractionWithdrawalBasis).map((value) => ({ value, label: t(value) })) },
+          { name: 'numerator', label: t('stockFractionNumerator'), value: '1' },
+          { name: 'denominator', label: t('stockFractionDenominator'), value: '2' },
+        ] : mode === 'MEASURED' ? [
+          { name: 'value', label: t('stockWithdrawalValue') },
+          { name: 'unit', label: t('quantityUnit'), value: source.quantity.kind === 'UNKNOWN' ? '' : source.quantity.unit,
+            options: [prompt, ...units.map((value) => ({ value, label: t(`unit_${value}`) }))] },
+        ] : []} submit={t(operation)} onSubmit={async ({ value, unit, basis, numerator, denominator }) => {
+          if (mode === 'FRACTION') {
+            const top = Number(numerator);
+            const bottom = Number(denominator);
+            if ((basis !== 'INITIAL' && basis !== 'REMAINING') || !/^\d+$/.test(numerator.trim())
+              || !/^\d+$/.test(denominator.trim()) || !Number.isSafeInteger(top) || !Number.isSafeInteger(bottom)
+              || top < 1 || top > bottom) throw new RequestError(400);
+            await save({ operation, amount: { kind: mode, basis, numerator: top, denominator: bottom } });
+            return;
+          }
           if (mode !== 'MEASURED') {
             await save({ operation, amount: { kind: mode } });
             return;
           }
-          const knownUnit = source.quantity.kind === 'UNKNOWN' ? units.find((item) => item === unit) : source.quantity.unit;
+          const knownUnit = units.find((item) => item === unit);
           if (!knownUnit) throw new RequestError(400);
           await save({ operation, amount: { kind: mode, value: normalizeDecimal(value), unit: knownUnit } });
         }} />}

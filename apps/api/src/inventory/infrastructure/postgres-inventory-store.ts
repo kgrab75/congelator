@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
-import type { AddResult, ChangeResult, InventoryStore, StockEntry } from '../application/inventory.js';
-import type { PositionCommand, StockAdded, StockPosition, StockPositionChanged } from '../domain/stock.js';
+import type { AddResult, ChangeResult, EquivalenceScope, InventoryStore, ScopedEquivalence, StockProjection } from '../application/inventory.js';
+import type { Equivalence, PositionCommand, PositionQuantityContext, StockAdded, StockPosition, StockPositionChanged } from '../domain/stock.js';
 
 export class PostgresInventoryStore implements InventoryStore {
   constructor(private readonly pool: Pool) {}
@@ -15,16 +15,18 @@ export class PostgresInventoryStore implements InventoryStore {
     }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
   }
   change(actor: string, householdId: string, commandId: string, command: PositionCommand,
-    decide: (before: StockPosition) => StockPositionChanged | null,
+    decide: (before: StockPosition, context?: PositionQuantityContext) => StockPositionChanged | null,
   ): Promise<ChangeResult> {
     return withDatabaseActor(this.pool, actor, async (client) => {
       const sql = 'SELECT app.change_stock($1, $2, $3::jsonb, $4::jsonb) AS result';
       const params = [householdId, commandId, JSON.stringify(command)];
-      const { rows: [{ result }] } = await client.query<{ result: ChangeResult | { status: 'ready'; before: StockPosition } }>(
+      const { rows: [{ result }] } = await client.query<{ result: ChangeResult | {
+        status: 'ready'; before: StockPosition; context: PositionQuantityContext;
+      } }>(
         sql, [...params, null],
       );
       if (result.status !== 'ready') return result;
-      const event = decide(result.before);
+      const event = decide(result.before, result.context);
       if (!event) return { status: 'conflict' };
       const { rows: [applied] } = await client.query<{ result: ChangeResult }>(sql, [...params, JSON.stringify(event.after)]);
       return applied.result;
@@ -33,7 +35,7 @@ export class PostgresInventoryStore implements InventoryStore {
 
   list(actor: string, householdId: string) {
     return withDatabaseActor(this.pool, actor, async (client) => {
-      const { rows: [result] } = await client.query<{ stock: StockEntry[] }>(`
+      const { rows: [result] } = await client.query<{ stock: StockProjection[] }>(`
         WITH RECURSIVE freezer_segments AS (
           SELECT household_id, id, jsonb_build_object('name', name, 'ordinal',
             CASE WHEN count(*) OVER same_name > 1 THEN row_number() OVER (PARTITION BY household_id, name ORDER BY id) END
@@ -54,19 +56,47 @@ export class PostgresInventoryStore implements InventoryStore {
             ON child.household_id = parent.household_id AND child.freezer_id = parent.freezer_id AND child.parent_id = parent.id
         )
         SELECT (SELECT coalesce(jsonb_agg(jsonb_build_object(
+          'entry', jsonb_build_object(
           'lotId', lot.id, 'positionId', position.id, 'productId', lot.product_id,
           'freezerId', position.freezer_id, 'locationId', position.location_id, 'locationPath', location.path,
           'quantity', CASE WHEN position.quantity_kind = 'UNKNOWN' THEN jsonb_build_object('kind', 'UNKNOWN')
             ELSE jsonb_build_object('kind', position.quantity_kind, 'value', trim_scale(position.quantity_value)::text, 'unit', position.unit) END
-        ) ORDER BY lot.id, position.id), '[]'::jsonb)
+          )) || jsonb_strip_nulls(jsonb_build_object('equivalence', coalesce(position_rule.rule, product_rule.rule)))
+          ORDER BY lot.id, position.id), '[]'::jsonb)
           FROM app.stock_lot lot JOIN app.stock_position position
             ON position.household_id = lot.household_id AND position.lot_id = lot.id
           JOIN location_paths location ON location.household_id = position.household_id
             AND location.freezer_id = position.freezer_id AND location.id = position.location_id
+          LEFT JOIN app.stock_equivalence position_rule ON position_rule.household_id = position.household_id
+            AND position_rule.position_id = position.id
+          LEFT JOIN app.stock_equivalence product_rule ON product_rule.household_id = lot.household_id
+            AND product_rule.product_id = lot.product_id
           WHERE lot.household_id = $1) AS stock
         WHERE EXISTS (SELECT 1 FROM app.membership WHERE household_id = $1 AND user_id = $2)
       `, [householdId, actor]);
       return result?.stock ?? null;
     });
+  }
+
+  listEquivalences(actor: string, householdId: string) {
+    return withDatabaseActor(this.pool, actor, async (client) => {
+      const { rows: [result] } = await client.query<{ rules: ScopedEquivalence[] }>(`
+        SELECT (SELECT coalesce(jsonb_agg(jsonb_build_object(
+          'scope', CASE WHEN product_id IS NULL THEN 'POSITION' ELSE 'PRODUCT' END,
+          'targetId', coalesce(product_id, position_id), 'rule', rule
+        ) ORDER BY id), '[]'::jsonb) FROM app.stock_equivalence WHERE household_id = $1) AS rules
+        WHERE EXISTS (SELECT 1 FROM app.membership WHERE household_id = $1 AND user_id = $2)
+      `, [householdId, actor]);
+      return result?.rules ?? null;
+    });
+  }
+
+  setEquivalence(actor: string, householdId: string, scope: EquivalenceScope, targetId: string, rule: Equivalence | null) {
+    return withDatabaseActor(this.pool, actor, async (client) => {
+      const { rows: [{ success }] } = await client.query<{ success: boolean }>(
+        'SELECT app.set_stock_equivalence($1, $2, $3, $4::jsonb) AS success', [householdId, scope, targetId, rule],
+      );
+      return success;
+    }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
   }
 }
