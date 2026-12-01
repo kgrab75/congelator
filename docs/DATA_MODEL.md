@@ -66,6 +66,22 @@ Unavailable operations and invalid, expired or reused confirmations return HTTP 
 
 Membership removal, departure, deletion and ownership transfer coordinate through the same exclusive transaction lock and use fresh `READ COMMITTED` snapshots for the related writes. Invitation issuance and acceptance take the shared form of the lock before their final checks. Acceptance verifies that the invitation still belongs to the locked household before writing. Existing Better Auth sessions continue to identify the user. Membership reads continue to check current PostgreSQL state.
 
+FZ-001 stores the equipment in `app.freezer` and the hierarchy in `app.storage_location`. A freezer and its root share an ID. The root has a null parent and displays the freezer name. Creation commits the freezer, root and starter locations together. A deferred foreign key requires the root at commit, and composite foreign keys keep parent references within the same freezer and household. The household lock serializes structural changes with membership changes and confirmed household deletion. Forced RLS restricts reads to members. The runtime changes equipment through scoped database functions. Confirmed household deletion removes its freezers and locations through their foreign keys.
+
+The API uses the base path `/api/households/:householdId/freezers`. Reads and writes require a verified session and current membership. Writes also require the configured app origin.
+
+| Request | Successful result |
+|---|---|
+| `GET` collection | HTTP 200 with freezer summaries |
+| `POST` collection with `name` and optional `template` | HTTP 201 with the freezer and its locations |
+| `GET /:freezerId` | HTTP 200 with the freezer and its locations |
+| `PATCH /:freezerId` with `name` | HTTP 204 |
+| `POST /:freezerId/locations` with `name` and `parentId` | HTTP 201 with the new location ID |
+| `PATCH /:freezerId/locations/:locationId` with `name` or `parentId` | HTTP 204 |
+| `DELETE /:freezerId/locations/:locationId` | HTTP 204 for a removable leaf |
+
+Supported template keys are `custom` (default), `upright`, `chest` and `fridge-compartment`. Summaries expose `id`, `name`, `template` and `rootLocationId`. Details also expose a flat `locations` array with `id`, `parentId`, `name` and sibling `position`. A new or moved location is appended to its parent's children. Unavailable resources and foreign references return HTTP 404. Root edits, cycles and removal of a location with children return HTTP 409. V0.2 defines stock-aware removal.
+
 Schémas `auth` et `app` proposés ; migrations distinctes, rôles migration et runtime séparés. UUID v7 proposé pour identifiants métier, sans supposer que Better Auth émet ce format. Pour tables tenant, `household_id NOT NULL`, références composites `(household_id,id)` lorsque pertinent, contraintes et index de recherche adaptés. RLS USING + WITH CHECK, défaut interdit, FORCE RLS lorsque approprié ; rôle applicatif ni propriétaire, ni superuser, ni BYPASSRLS. Contexte transactionnel initialisé sur la connexion effective avec `set_config(..., true)` et contrôlé par backend ; ne jamais utiliser une variable de session durable avec pool. Autorisation métier et validation des memberships avant actions ; politiques d’accès aux memberships et bootstrap création/invitation à concevoir/tester sans échappatoire générale. Conversations et préférences privées filtrées également par userId. Workers disposent d’un contexte limité et explicite, pas de bypass global. Tests négatifs SQL avec rôle runtime et vérification de fuite entre requêtes.
 
 ## Open data model questions

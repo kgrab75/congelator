@@ -12,6 +12,7 @@ import type { PoolClient, QueryResult } from 'pg';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { migrateAuth } from '../database/migrate-auth.ts';
 import { migrateHouseholds } from '../database/migrate-households.ts';
+import type { FreezerDetail, FreezerSummary, StorageLocation } from '../src/freezers/application/freezers.js';
 import type { HouseholdMembership } from '../src/households/application/households.js';
 
 const origin = 'https://households.example.test';
@@ -103,7 +104,7 @@ beforeAll(async () => {
     .start();
   const endpoint = { host: db.getHost(), port: db.getPort() };
   await migrateAuth({ ...endpoint, migratorPassword, bootstrapPassword });
-  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(4);
+  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(5);
   expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toEqual([]);
   bootstrap = new Client({
     ...endpoint, database: 'congelator', user: 'congelator_bootstrap', password: bootstrapPassword,
@@ -152,9 +153,10 @@ afterAll(async () => {
 
 function request(
   path: string, cookie?: string, body?: unknown, requestOrigin: string | null = origin, signal?: AbortSignal,
+  method = body === undefined ? 'GET' : 'POST',
 ) {
   return fetch(`${baseUrl}/api/households${path}`, {
-    method: body === undefined ? 'GET' : 'POST',
+    method,
     headers: {
       ...(cookie && { cookie }),
       ...(body !== undefined && { 'content-type': 'application/json' }),
@@ -964,4 +966,283 @@ it('keeps confirmations and internal mutations inaccessible to the runtime role'
   expect((await runtime.query('SELECT app.delete_household($1, $2) AS deleted', [home.id, 'a'.repeat(64)])).rows)
     .toEqual([{ deleted: false }]);
   expect(await membershipRoles(home.id)).toEqual([{ user_id: users[0].id, role: 'OWNER' }]);
+});
+
+function freezerPath(householdId: string, freezer?: FreezerSummary) {
+  const collection = `/${householdId}/freezers`;
+  return freezer ? `${collection}/${freezer.id}` : collection;
+}
+
+function locationPath(householdId: string, freezer: FreezerSummary, locationId?: string) {
+  const collection = `${freezerPath(householdId, freezer)}/locations`;
+  return locationId ? `${collection}/${locationId}` : collection;
+}
+
+async function createFreezer(householdId: string, body: unknown, cookie = ownerCookie) {
+  const response = await request(freezerPath(householdId), cookie, body);
+  expect(response.status).toBe(201);
+  return await response.json() as FreezerDetail;
+}
+
+async function getFreezer(householdId: string, freezer: FreezerSummary, cookie = ownerCookie) {
+  const response = await request(freezerPath(householdId, freezer), cookie);
+  expect(response.status).toBe(200);
+  expect(response.headers.get('cache-control')).toBe('no-store');
+  return await response.json() as FreezerDetail;
+}
+
+async function addLocation(householdId: string, freezer: FreezerSummary, name: string, parentId: string, cookie = ownerCookie) {
+  const response = await request(locationPath(householdId, freezer), cookie, { name, parentId });
+  expect(response.status).toBe(201);
+  const { id } = await response.json() as Pick<StorageLocation, 'id'>;
+  expect(id).toEqual(expect.any(String));
+  return id;
+}
+
+function editFreezer(path: string, body: unknown, cookie = ownerCookie, signal?: AbortSignal) {
+  return request(path, cookie, body, origin, signal, 'PATCH');
+}
+
+function removeLocation(path: string, cookie = ownerCookie) {
+  return request(path, cookie, undefined, origin, undefined, 'DELETE');
+}
+
+it('creates one root and only the approved starter locations for each freezer template', async () => {
+  const home = await create('Freezer presets');
+  await addMember(home.id);
+  const patterns = [
+    { requested: undefined, expected: 'custom', children: [] },
+    { requested: 'custom', expected: 'custom', children: [] },
+    { requested: 'upright', expected: 'upright', children: ['Tiroir 1', 'Tiroir 2', 'Tiroir 3'] },
+    { requested: 'chest', expected: 'chest', children: ['Panier'] },
+    { requested: 'fridge-compartment', expected: 'fridge-compartment', children: [] },
+  ];
+  const summaries = [];
+  for (const { requested, expected, children } of patterns) {
+    const name = `Congélateur ${requested ?? 'default'}`;
+    const freezer = await createFreezer(home.id, { name: `  ${name}  `, template: requested }, memberCookie);
+    expect(freezer).toMatchObject({ name, template: expected, rootLocationId: freezer.id });
+    expect(freezer.locations).toEqual([
+      { id: freezer.rootLocationId, name, parentId: null, position: 0 },
+      ...children.map((child, index) => ({
+        id: expect.any(String), name: child, parentId: freezer.rootLocationId, position: index + 1,
+      })),
+    ]);
+    expect(await getFreezer(home.id, freezer)).toEqual(freezer);
+    summaries.push({ id: freezer.id, rootLocationId: freezer.rootLocationId, name, template: expected });
+  }
+  const list = await request(freezerPath(home.id), ownerCookie);
+  expect(list.status).toBe(200);
+  expect(await list.json()).toEqual(expect.arrayContaining(summaries));
+  expect((await bootstrap.query(`
+    SELECT 1 FROM app.storage_location WHERE household_id = $1 AND parent_id IS NULL
+  `, [home.id])).rowCount).toBe(patterns.length);
+  expect((await request(freezerPath(home.id), ownerCookie, { name: 'Foreign template', template: 'unknown' })).status).toBe(400);
+});
+
+it('renames equipment and edits nested locations while preserving their identities', async () => {
+  const home = await create('Editable freezer');
+  await addMember(home.id);
+  const freezer = await createFreezer(home.id, { name: 'Cuisine' });
+  const top = await addLocation(home.id, freezer, 'Bac du haut', freezer.rootLocationId);
+  const bottom = await addLocation(home.id, freezer, 'Bac du bas', freezer.rootLocationId, memberCookie);
+  const nested = await addLocation(home.id, freezer, 'Panier gauche', top, memberCookie);
+  const path = locationPath(home.id, freezer, nested);
+  expect((await editFreezer(freezerPath(home.id, freezer), { name: '  Cellier  ' }, memberCookie)).status).toBe(204);
+  expect((await editFreezer(path, { name: 'Panier droit' }, memberCookie)).status).toBe(204);
+  expect((await editFreezer(path, { parentId: bottom }, memberCookie)).status).toBe(204);
+  expect((await editFreezer(path, { parentId: bottom }, memberCookie)).status).toBe(204);
+  const detail = await getFreezer(home.id, freezer, memberCookie);
+  expect(detail).toMatchObject({ name: 'Cellier', rootLocationId: freezer.rootLocationId });
+  expect(detail.locations).toEqual(expect.arrayContaining([
+    { id: freezer.rootLocationId, name: 'Cellier', parentId: null, position: 0 },
+    { id: top, name: 'Bac du haut', parentId: freezer.rootLocationId, position: 1 },
+    { id: bottom, name: 'Bac du bas', parentId: freezer.rootLocationId, position: 2 },
+    { id: nested, name: 'Panier droit', parentId: bottom, position: 1 },
+  ]));
+  expect((await removeLocation(path, memberCookie)).status).toBe(204);
+  expect((await getFreezer(home.id, freezer)).locations.map(({ id }) => id))
+    .toEqual([freezer.rootLocationId, top, bottom]);
+});
+
+it('rejects root edits, structural cycles, nonempty removal and foreign location references', async () => {
+  const home = await create('Protected freezer structure');
+  const otherHome = await create('Foreign freezer household');
+  const freezer = await createFreezer(home.id, { name: 'First' });
+  const otherFreezer = await createFreezer(home.id, { name: 'Second' });
+  const foreign = await createFreezer(otherHome.id, { name: 'Foreign' });
+  const parent = await addLocation(home.id, freezer, 'Parent', freezer.rootLocationId);
+  const child = await addLocation(home.id, freezer, 'Child', parent);
+  const parentPath = locationPath(home.id, freezer, parent);
+  const rootPath = locationPath(home.id, freezer, freezer.rootLocationId);
+  expect((await editFreezer(rootPath, { name: 'Changed' })).status).toBe(409);
+  expect((await editFreezer(rootPath, { parentId: child })).status).toBe(409);
+  expect((await removeLocation(rootPath)).status).toBe(409);
+  expect((await editFreezer(parentPath, { parentId: child })).status).toBe(409);
+  expect((await editFreezer(parentPath, { parentId: parent })).status).toBe(409);
+  expect((await removeLocation(parentPath)).status).toBe(409);
+  expect((await editFreezer(parentPath, { parentId: otherFreezer.rootLocationId })).status).toBe(404);
+  expect((await editFreezer(parentPath, { parentId: foreign.rootLocationId })).status).toBe(404);
+  expect((await request(locationPath(home.id, freezer), ownerCookie, { name: 'Invalid', parentId: foreign.rootLocationId }))
+    .status).toBe(404);
+  expect((await removeLocation(locationPath(home.id, otherFreezer, child))).status).toBe(404);
+  expect((await request(freezerPath(otherHome.id, freezer), ownerCookie)).status).toBe(404);
+  const { locations } = await getFreezer(home.id, freezer);
+  expect(locations).toHaveLength(3);
+  expect(locations).toEqual(expect.arrayContaining([
+    { id: freezer.rootLocationId, name: 'First', parentId: null, position: 0 },
+    { id: parent, name: 'Parent', parentId: freezer.rootLocationId, position: 1 },
+    { id: child, name: 'Child', parentId: parent, position: 1 },
+  ]));
+});
+
+it('authorizes every equipment route against current membership and rejects foreign origins', async () => {
+  const home = await create('Freezer access control');
+  await addMember(home.id);
+  const freezer = await createFreezer(home.id, { name: 'Private' });
+  const location = await addLocation(home.id, freezer, 'Private location', freezer.rootLocationId);
+  const collection = freezerPath(home.id);
+  const detail = freezerPath(home.id, freezer);
+  const path = locationPath(home.id, freezer, location);
+  expect((await request(detail)).status).toBe(401);
+  expect((await request(detail, outsiderCookie)).status).toBe(404);
+  expect((await request(collection, outsiderCookie)).status).toBe(404);
+  expect((await request(collection, outsiderCookie, { name: 'Denied' })).status).toBe(404);
+  expect((await request(collection, ownerCookie, { name: 'Foreign origin' }, 'https://other.example.test')).status).toBe(403);
+  expect((await editFreezer(path, { name: 'Denied' }, outsiderCookie)).status).toBe(404);
+  expect((await removeLocation(path, outsiderCookie)).status).toBe(404);
+  expect((await request(detail, memberCookie)).status).toBe(200);
+  expect((await lifecycleRequest(home.id, 'member-removal', ownerCookie, { memberUserId: users[1].id })).status).toBe(204);
+  expect((await request(collection, memberCookie)).status).toBe(404);
+  expect((await request(detail, memberCookie)).status).toBe(404);
+  expect((await editFreezer(path, { name: 'Denied after removal' }, memberCookie)).status).toBe(404);
+  expect((await request('', memberCookie)).status).toBe(200);
+});
+
+const freezerChangeSql = 'SELECT app.change_freezer_structure($1, $2, $3, $4, $5, $6) AS result';
+
+it('enforces forced RLS, root existence and the parent boundary in PostgreSQL', async () => {
+  const home = await create('Freezer runtime role');
+  const freezer = await createFreezer(home.id, { name: 'Runtime fixture' });
+  const other = await createFreezer(home.id, { name: 'Foreign parent fixture' });
+  const location = await addLocation(home.id, freezer, 'Child', freezer.rootLocationId);
+  expect((await bootstrap.query(`
+    SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class
+    WHERE oid IN ('app.freezer'::regclass, 'app.storage_location'::regclass) ORDER BY relname
+  `)).rows).toEqual([
+    { relname: 'freezer', relrowsecurity: true, relforcerowsecurity: true },
+    { relname: 'storage_location', relrowsecurity: true, relforcerowsecurity: true },
+  ]);
+  expect((await runtime.query('SELECT id FROM app.freezer')).rows).toEqual([]);
+  await asActor(users[2].id, async (client) => {
+    expect((await client.query('SELECT id FROM app.storage_location WHERE household_id = $1', [home.id])).rows).toEqual([]);
+    expect((await client.query(freezerChangeSql, [home.id, freezer.id, 'removeLocation', location, null, null])).rows)
+      .toEqual([{ result: { status: 'unavailable' } }]);
+  });
+  await asActor(users[0].id, async (client) => {
+    expect((await client.query(freezerChangeSql, [home.id, freezer.id, 'removeLocation', freezer.rootLocationId, null, null])).rows)
+      .toEqual([{ result: { status: 'conflict' } }]);
+    await expect(client.query('DELETE FROM app.storage_location WHERE household_id = $1', [home.id]))
+      .rejects.toMatchObject({ code: '42501' });
+  }, 'ROLLBACK');
+  await expect(bootstrap.query(`
+    UPDATE app.storage_location SET parent_id = $1 WHERE household_id = $2 AND freezer_id = $3 AND id = $4
+  `, [other.rootLocationId, home.id, freezer.id, location])).rejects.toMatchObject({ code: '23503' });
+  await expect(bootstrap.query('DELETE FROM app.storage_location WHERE household_id = $1 AND freezer_id = $2', [
+    home.id, other.id,
+  ])).rejects.toMatchObject({ code: '23503', constraint: 'freezer_has_root' });
+});
+
+it('serializes competing moves that would otherwise introduce a cycle', async () => {
+  const home = await create('Concurrent freezer moves');
+  const freezer = await createFreezer(home.id, { name: 'Concurrent structure' });
+  const first = await addLocation(home.id, freezer, 'First', freezer.rootLocationId);
+  const second = await addLocation(home.id, freezer, 'Second', freezer.rootLocationId);
+  const abort = new AbortController();
+  let competing: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query(freezerChangeSql, [home.id, freezer.id, 'moveLocation', first, second, null])).rows)
+        .toEqual([{ result: { status: 'done' } }]);
+      competing = editFreezer(locationPath(home.id, freezer, second), { parentId: first }, ownerCookie, abort.signal);
+      void competing.catch(() => undefined);
+      await waitForBlockedQuery(pid, freezerChangeSql);
+    });
+    expect((await competing)?.status).toBe(409);
+  } finally {
+    abort.abort();
+  }
+  const { locations } = await getFreezer(home.id, freezer);
+  expect(locations).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: freezer.rootLocationId, parentId: null }),
+    expect.objectContaining({ id: first, parentId: second }),
+    expect.objectContaining({ id: second, parentId: freezer.rootLocationId }),
+  ]));
+});
+
+it('deletes only the confirmed household freezer structure including nested locations', async () => {
+  const home = await create('Delete household with equipment');
+  const other = await create('Preserve unrelated equipment');
+  const freezer = await createFreezer(home.id, { name: 'Remove with household', template: 'upright' });
+  const kept = await createFreezer(other.id, { name: 'Keep', template: 'chest' });
+  await addLocation(home.id, freezer, 'Deep location', freezer.locations[1].id);
+  const { code } = await prepareDeletion(home);
+  expect((await lifecycleRequest(home.id, 'deletion', ownerCookie, { code })).status).toBe(204);
+  expect((await bootstrap.query('SELECT 1 FROM app.freezer WHERE household_id = $1', [home.id])).rowCount).toBe(0);
+  expect((await bootstrap.query('SELECT 1 FROM app.storage_location WHERE household_id = $1', [home.id])).rowCount).toBe(0);
+  expect((await request(freezerPath(home.id, freezer), ownerCookie)).status).toBe(404);
+  expect(await getFreezer(other.id, kept)).toEqual(kept);
+});
+
+it('rolls back the freezer and root when the preset cannot be created', async () => {
+  const home = await create('Failed freezer creation');
+  await bootstrap.query(`
+    CREATE FUNCTION app.test_fail_starter_location() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      RAISE EXCEPTION 'Synthetic starter location failure';
+    END;
+    $$;
+  `);
+  try {
+    await bootstrap.query(`
+      CREATE TRIGGER test_fail_starter_location BEFORE INSERT ON app.storage_location
+      FOR EACH ROW WHEN (NEW.name = 'Tiroir 2')
+      EXECUTE FUNCTION app.test_fail_starter_location();
+    `);
+    const response = await request(freezerPath(home.id), ownerCookie, { name: 'Factory', template: 'upright' });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ message: 'Internal server error' });
+    expect((await bootstrap.query('SELECT id FROM app.freezer WHERE household_id = $1', [home.id])).rows).toEqual([]);
+    expect((await bootstrap.query('SELECT id FROM app.storage_location WHERE household_id = $1', [home.id])).rows).toEqual([]);
+  } finally {
+    await bootstrap.query(`
+      DROP TRIGGER IF EXISTS test_fail_starter_location ON app.storage_location;
+      DROP FUNCTION app.test_fail_starter_location();
+    `);
+  }
+  expect((await createFreezer(home.id, { name: 'Factory', template: 'upright' })).locations).toHaveLength(4);
+});
+
+it('rechecks membership after waiting for a simultaneous revocation to commit', async () => {
+  const home = await create('Revocation during equipment edit');
+  await addMember(home.id);
+  const freezer = await createFreezer(home.id, { name: 'Keep its name' });
+  const abort = new AbortController();
+  let editing: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query('SELECT app.end_household_membership($1, $2) AS result', [
+        home.id, users[1].id,
+      ])).rows).toEqual([{ result: 'ended' }]);
+      editing = editFreezer(freezerPath(home.id, freezer), { name: 'Denied name' }, memberCookie, abort.signal);
+      void editing.catch(() => undefined);
+      await waitForBlockedQuery(pid, freezerChangeSql);
+    });
+    expect((await editing)?.status).toBe(404);
+  } finally {
+    abort.abort();
+  }
+  expect(await getFreezer(home.id, freezer)).toEqual(freezer);
 });
