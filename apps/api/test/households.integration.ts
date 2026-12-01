@@ -105,7 +105,7 @@ beforeAll(async () => {
     .start();
   const endpoint = { host: db.getHost(), port: db.getPort() };
   await migrateAuth({ ...endpoint, migratorPassword, bootstrapPassword });
-  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(6);
+  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(7);
   expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toEqual([]);
   bootstrap = new Client({
     ...endpoint, database: 'congelator', user: 'congelator_bootstrap', password: bootstrapPassword,
@@ -1307,4 +1307,64 @@ it('rechecks membership after waiting for a simultaneous revocation to commit', 
     abort.abort();
   }
   expect(await getFreezer(home.id, freezer)).toEqual(freezer);
+});
+
+it('isolates private catalog reads and writes and deletes products with the household', async () => {
+  const home = await create('Catalog household');
+  const other = await create('Other catalog', outsiderCookie);
+  await addMember(home.id);
+  const path = `/${home.id}/products`;
+  expect((await request(path, outsiderCookie)).status).toBe(404);
+  expect((await request(path, outsiderCookie, { name: 'Private' })).status).toBe(404);
+  expect((await request(path, ownerCookie, { name: 'Soup' }, null)).status).toBe(403);
+  const first = await request(path, ownerCookie, { name: ' Soup ' });
+  expect(first.status).toBe(201);
+  const product = await first.json() as { id: string; name: string };
+  expect(product.name).toBe('Soup');
+  expect((await request(path, memberCookie, { name: 'Soup' })).status).toBe(201);
+  expect((await (await request(path, memberCookie)).json())).toHaveLength(2);
+  expect((await runtime.query('SELECT id FROM app.household_product')).rows).toEqual([]);
+  await expect(runtime.query('INSERT INTO app.household_product (household_id, name) VALUES ($1, $2)', [home.id, 'Injected']))
+    .rejects.toMatchObject({ code: '42501' });
+  await asActor(users[2].id, async (client) => {
+    expect((await client.query('SELECT id FROM app.household_product WHERE household_id = $1', [home.id])).rows).toEqual([]);
+  });
+  expect((await request(`/${other.id}/products/${product.id}`, outsiderCookie, { name: 'Stolen' }, origin, undefined, 'PATCH')).status).toBe(404);
+  expect((await request(`${path}/${product.id}`, memberCookie, { name: 'Homemade soup' }, origin, undefined, 'PATCH')).status).toBe(204);
+  expect((await lifecycleRequest(home.id, 'member-removal', ownerCookie, { memberUserId: users[1].id })).status).toBe(204);
+  expect((await request(path, memberCookie)).status).toBe(404);
+  expect((await request(path, memberCookie, { name: 'Revoked' })).status).toBe(404);
+  const confirmation = await lifecycleRequest(home.id, 'deletion-confirmation', ownerCookie);
+  const { code } = await confirmation.json() as { code: string };
+  expect((await lifecycleRequest(home.id, 'deletion', ownerCookie, { code })).status).toBe(204);
+  expect((await request(path, memberCookie)).status).toBe(404);
+  const { rows } = await bootstrap.query('SELECT id FROM app.household_product WHERE household_id = $1', [home.id]);
+  expect(rows).toHaveLength(0);
+});
+
+it('rechecks catalog membership when a write waits for a concurrent revocation', async () => {
+  const home = await create('Catalog revocation race');
+  await addMember(home.id);
+  const created = await request(`/${home.id}/products`, ownerCookie, { name: 'Existing' });
+  const product = await created.json() as { id: string };
+  await asActor(users[2].id, async (client) => {
+    expect((await client.query('SELECT app.create_household_product($1, $2) AS id', [home.id, 'Denied'])).rows)
+      .toEqual([{ id: null }]);
+    expect((await client.query('SELECT app.rename_household_product($1, $2, $3) AS success', [home.id, product.id, 'Denied'])).rows)
+      .toEqual([{ success: false }]);
+  });
+  const abort = new AbortController();
+  let editing: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query('SELECT app.end_household_membership($1, $2) AS result', [home.id, users[1].id])).rows)
+        .toEqual([{ result: 'ended' }]);
+      editing = request(`/${home.id}/products/${product.id}`, memberCookie, { name: 'Denied' }, origin, abort.signal, 'PATCH');
+      void editing.catch(() => undefined);
+      await waitForBlockedQuery(pid, 'SELECT app.rename_household_product($1, $2, $3) AS success');
+    });
+    expect((await editing)?.status).toBe(404);
+  } finally { abort.abort(); }
+  expect(await (await request(`/${home.id}/products`, ownerCookie)).json()).toEqual([{ id: product.id, name: 'Existing' }]);
 });

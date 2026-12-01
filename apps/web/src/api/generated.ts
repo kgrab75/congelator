@@ -87,6 +87,11 @@ export interface FreezerDetail {
   locations: Location[];
 }
 
+export interface Product {
+  id: string;
+  name: string;
+}
+
 export type SessionUser = {
   id: string;
   name: string;
@@ -166,6 +171,14 @@ export type EditLocationBody = {
   name: string;
 } | {
   parentId: string;
+};
+
+export type CreateProductBody = {
+  name: string;
+};
+
+export type RenameProductBody = {
+  name: string;
 };
 
 export type AuthCapabilities200 = {
@@ -1031,6 +1044,130 @@ export const removeLocation = async (householdId: string,
 
   const data: removeLocationResponse['data'] = body ? JSON.parse(body) : undefined
   return { data, status: res.status, headers: res.headers } as removeLocationResponse
+}
+
+
+
+export type listProductsResponse200 = {
+  data: Product[]
+  status: 200
+}
+
+export type listProductsResponseSuccess = (listProductsResponse200) & {
+  headers: Headers;
+};
+;
+
+export type listProductsResponse = (listProductsResponseSuccess)
+
+export const getListProductsUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/products`
+}
+
+export const listProducts = async (householdId: string, options?: RequestInit): Promise<listProductsResponse> => {
+
+  const res = await fetch(getListProductsUrl(householdId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: listProductsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as listProductsResponse
+}
+
+
+
+export type createProductResponse201 = {
+  data: Product
+  status: 201
+}
+
+export type createProductResponseSuccess = (createProductResponse201) & {
+  headers: Headers;
+};
+;
+
+export type createProductResponse = (createProductResponseSuccess)
+
+export const getCreateProductUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/products`
+}
+
+export const createProduct = async (householdId: string,
+    createProductBody: CreateProductBody, options?: RequestInit): Promise<createProductResponse> => {
+
+  const res = await fetch(getCreateProductUrl(householdId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(createProductBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: createProductResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as createProductResponse
+}
+
+
+
+export type renameProductResponse204 = {
+  data: void
+  status: 204
+}
+
+export type renameProductResponseSuccess = (renameProductResponse204) & {
+  headers: Headers;
+};
+;
+
+export type renameProductResponse = (renameProductResponseSuccess)
+
+export const getRenameProductUrl = (householdId: string,
+    productId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/products/${productId}`
+}
+
+export const renameProduct = async (householdId: string,
+    productId: string,
+    renameProductBody: RenameProductBody, options?: RequestInit): Promise<renameProductResponse> => {
+
+  const res = await fetch(getRenameProductUrl(householdId,productId),
+  {
+    ...options,
+    method: 'PATCH',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(renameProductBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: renameProductResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as renameProductResponse
 }
 
 

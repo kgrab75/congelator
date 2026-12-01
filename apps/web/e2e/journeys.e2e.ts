@@ -291,3 +291,43 @@ test('installable mobile shell caches static assets while private API and deep l
   await expect(page.getByRole('alert')).toContainText('Connexion indisponible');
   await expect(page.getByText('Foyer hors ligne')).toHaveCount(0);
 });
+
+test('private catalog supports creating, finding and editing products', async ({ page }) => {
+  await page.goto('/');
+  await signIn(page, owner);
+  await newHome(page, 'Catalogue maison');
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await page.getByLabel('Nom du produit').fill('Soupe maison');
+  await page.getByRole('button', { name: 'Ajouter un produit' }).click();
+  await expect(page.getByText('Soupe maison', { exact: true })).toBeVisible();
+  await page.getByLabel('Rechercher un produit').fill('absent');
+  await expect(page.getByText('Aucun produit trouvé.')).toBeVisible();
+  await page.getByLabel('Rechercher un produit').fill('soupe');
+  await page.getByText('Soupe maison', { exact: true }).click();
+  await page.locator('details').filter({ hasText: 'Soupe maison' }).getByLabel('Nom du produit').fill('Soupe de légumes');
+  await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+  await expect(page.getByText('Soupe de légumes', { exact: true })).toBeVisible();
+  await assertNoAccessibilityViolations(page);
+});
+
+test('catalog waits for its first list before allowing product creation', async ({ page }) => {
+  await page.goto('/');
+  await signIn(page, owner);
+  await newHome(page, 'Chargement du catalogue');
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let observed!: () => void;
+  const requested = new Promise<void>((resolve) => { observed = resolve; });
+  await page.route('**/api/households/*/products', async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    observed();
+    await held;
+    await route.fulfill({ response });
+  });
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await requested;
+  try { await expect(page.getByRole('button', { name: 'Ajouter un produit' })).toHaveCount(0); }
+  finally { release(); }
+  await expect(page.getByRole('button', { name: 'Ajouter un produit' })).toBeVisible();
+});
