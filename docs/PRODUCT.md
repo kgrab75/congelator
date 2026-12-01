@@ -99,6 +99,8 @@ Exemple : Cuisine > Bac du haut > Panier gauche. Une référence comme « en hau
 
 Critères d'acceptation : créer un congélateur armoire avec trois tiroirs ; ajouter un sous-emplacement ; déplacer un emplacement sans perdre ses stocks ; refuser une suppression qui laisserait des stocks orphelins.
 
+V0.1 starts an upright freezer with three drawers and a chest freezer with one basket. A refrigerator compartment or custom freezer starts with the root alone. The template supplies the initial layout. Members can rename equipment and adapt its locations afterward. The root represents the freezer itself and follows its name. An empty leaf location can be removed.
+
 ## 6. Catalogue de produits
 
 ### FR-04 — Types et informations

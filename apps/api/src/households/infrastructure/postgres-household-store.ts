@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import { withDatabaseActor } from '../../persistence/actor-transaction.js';
 import type { HouseholdLifecycleStore, MembershipEnd } from '../application/household-lifecycle.js';
 import type { HouseholdMembership, HouseholdStore } from '../application/households.js';
 import type { InvitationStore } from '../application/invitations.js';
@@ -129,30 +130,9 @@ export class PostgresHouseholdStore implements HouseholdStore, InvitationStore, 
     }
   }
 
-  private async withActor<T>(
+  private withActor<T>(
     actorId: string, work: (client: PoolClient) => Promise<T>, begin = 'BEGIN',
   ): Promise<T> {
-    const client = await this.pool.connect();
-    let canReuse = false;
-    try {
-      await client.query(begin);
-      try {
-        await client.query("SELECT pg_catalog.set_config('app.user_id', $1, true)", [actorId]);
-        const result = await work(client);
-        await client.query('COMMIT');
-        canReuse = true;
-        return result;
-      } catch (error) {
-        try {
-          await client.query('ROLLBACK');
-          canReuse = true;
-        } catch {
-          // A connection with uncertain transaction state must leave the pool.
-        }
-        throw error;
-      }
-    } finally {
-      client.release(!canReuse);
-    }
+    return withDatabaseActor(this.pool, actorId, work, begin);
   }
 }

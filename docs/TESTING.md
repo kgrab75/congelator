@@ -34,6 +34,8 @@ For [HH-003](https://github.com/kgrab75/congelator/issues/10), the suite verifie
 
 For [HH-004](https://github.com/kgrab75/congelator/issues/11), the suite reuses session cookies after removal, departure and confirmed deletion to verify revocation and access to other households. It checks confirmation expiry, replacement, ownership changes, replay and transaction rollback. Observed PostgreSQL lock waits cover invitation redemption during removal and confirmation during transfer. An invitation fixture changed while a request waits must still match the household whose lock the request acquires.
 
+For [FZ-001](https://github.com/kgrab75/congelator/issues/12), unit tests exercise the structural rules before writes, including cycles, foreign parents and leaf-only removal. The PostgreSQL suite tests the four starter layouts, the permanent root, nested location edits and leaf removal. It checks isolation and waiting writes after membership revocation, actual runtime-role and constraint denials, and preservation of the hierarchy when two moves would create a cycle. A failed starter insert rolls back creation. Confirmed household deletion removes only that household's equipment.
+
 ## Cas critiques minimum
 
 ```typescript
