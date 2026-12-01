@@ -81,6 +81,8 @@ Critères d'acceptation : un membre ne peut ni exclure un autre membre ni suppri
 
 In V0.1, the owner issues a single-use invitation for an email address and shares the code privately with the recipient. The code expires after 48 hours. A new invitation for the same household and address replaces the previous code. The recipient signs in with a verified email that matches the invitation after trimming whitespace and ignoring case. Recipients who need an account follow the existing private enrollment flow.
 
+The current owner can transfer ownership directly to another existing member of the same household. The recipient becomes the sole owner and the former owner remains a member. Their roles in other households stay the same.
+
 ## 5. Congélateurs et emplacements
 
 ### FR-03 — Équipements et structure

@@ -54,6 +54,19 @@ export class PostgresHouseholdStore implements HouseholdStore, InvitationStore {
     });
   }
 
+  async transferOwnership(actorId: string, householdId: string, recipientId: string): Promise<boolean> {
+    try {
+      return await this.withActor(actorId, async (client) => {
+        const { rows: [{ transferred }] } = await client.query<{ transferred: boolean }>(
+          'SELECT app.transfer_ownership($1, $2) AS transferred', [householdId, recipientId],
+        );
+        return transferred;
+      });
+    } catch {
+      throw new Error('Could not transfer household ownership');
+    }
+  }
+
   async issue(actorId: string, householdId: string, email: string, codeHash: string) {
     try {
       return await this.withActor(actorId, async (client) => {
