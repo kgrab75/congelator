@@ -53,6 +53,19 @@ Both invitation endpoints require a verified session and the configured app orig
 
 HH-003 adds `POST /api/households/:id/ownership-transfer`. It requires a verified session, the configured app origin and a JSON object with the opaque `recipientUserId` of an existing member. It returns HTTP 204 on success, HTTP 400 for an invalid or self-directed request and HTTP 404 if the household, the caller's ownership or the recipient's membership is unavailable. The migration keeps forced RLS and allows only the transfer function to change these roles on behalf of the runtime role. The function takes an exclusive transaction-level advisory lock for the household, rechecks both memberships, demotes the owner and promotes the recipient in the same transaction. Invitation issuance takes a shared lock on the same key and locks the caller's owner membership before issuing. An issuance transaction with a stale snapshot of a changed membership fails the row lock with a serialization error.
 
+HH-004 adds the following operations under `/api/households/:id`. Each requires a verified session and the configured app origin.
+
+| Request | Successful result |
+|---|---|
+| `POST /member-removal` with `memberUserId` | HTTP 204 when the owner removes a member |
+| `POST /leave` | HTTP 204 when a member leaves. An owner must transfer ownership first and receives HTTP 409. |
+| `POST /deletion-confirmation` | HTTP 201 with the household `name`, confirmation `code` and `expiresAt` |
+| `POST /deletion` with `code` | HTTP 204 after the current owner confirms |
+
+Unavailable operations and invalid, expired or reused confirmations return HTTP 404. Deletion responses use `Cache-Control: no-store`. `app.household_deletion_confirmation` stores only the SHA-256 digest, ownership binding and five-minute deadline. Ending membership also removes unconsumed invitations to the departing user's address. Confirmed deletion consumes the confirmation and explicitly deletes invitation and membership rows before the household. Unrelated references can block deletion and roll the transaction back. The runtime has no direct write or confirmation-table access.
+
+Membership removal, departure, deletion and ownership transfer coordinate through the same exclusive transaction lock and use fresh `READ COMMITTED` snapshots for the related writes. Invitation issuance and acceptance take the shared form of the lock before their final checks. Acceptance verifies that the invitation still belongs to the locked household before writing. Existing Better Auth sessions continue to identify the user. Membership reads continue to check current PostgreSQL state.
+
 Schémas `auth` et `app` proposés ; migrations distinctes, rôles migration et runtime séparés. UUID v7 proposé pour identifiants métier, sans supposer que Better Auth émet ce format. Pour tables tenant, `household_id NOT NULL`, références composites `(household_id,id)` lorsque pertinent, contraintes et index de recherche adaptés. RLS USING + WITH CHECK, défaut interdit, FORCE RLS lorsque approprié ; rôle applicatif ni propriétaire, ni superuser, ni BYPASSRLS. Contexte transactionnel initialisé sur la connexion effective avec `set_config(..., true)` et contrôlé par backend ; ne jamais utiliser une variable de session durable avec pool. Autorisation métier et validation des memberships avant actions ; politiques d’accès aux memberships et bootstrap création/invitation à concevoir/tester sans échappatoire générale. Conversations et préférences privées filtrées également par userId. Workers disposent d’un contexte limité et explicite, pas de bypass global. Tests négatifs SQL avec rôle runtime et vérification de fuite entre requêtes.
 
 ## Open data model questions

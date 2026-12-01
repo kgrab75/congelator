@@ -3,6 +3,7 @@ import { MikroORM } from '@mikro-orm/postgresql';
 import { Migration20261130000200 } from './household-migrations/Migration20261130000200.ts';
 import { Migration20261201000000 } from './household-migrations/Migration20261201000000.ts';
 import { Migration20261201000100 } from './household-migrations/Migration20261201000100.ts';
+import { Migration20261201000200 } from './household-migrations/Migration20261201000200.ts';
 
 export async function migrateHouseholds(
   { host, port, password }: { host: string; port: number; password: string },
@@ -12,7 +13,9 @@ export async function migrateHouseholds(
     debug: false, entities: [], discovery: { warnWhenNoEntities: false }, extensions: [Migrator],
     migrations: {
       tableName: 'poc_migrations.household_migrations',
-      migrationsList: [Migration20261130000200, Migration20261201000000, Migration20261201000100],
+      migrationsList: [
+        Migration20261130000200, Migration20261201000000, Migration20261201000100, Migration20261201000200,
+      ],
       disableForeignKeys: false,
       transactional: true,
       allOrNothing: true,
