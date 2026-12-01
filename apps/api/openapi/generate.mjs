@@ -6,6 +6,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { generate } from 'orval';
 import { Pool } from 'pg';
 import { createApp } from '../dist/app.js';
+import { catalogSchemas } from '../dist/catalog/feature/catalog-contract.js';
 import { freezerSchemas } from '../dist/freezers/feature/freezer-contract.js';
 import { householdSchemas } from '../dist/households/feature/household-contract.js';
 import { emailField as email, objectSchema as object, schemaRef as ref, textField as string, timestampField as date } from '../dist/http/public-contract.js';
@@ -66,7 +67,7 @@ try {
   const specification = join(directory, 'openapi.json');
   const temporary = join(directory, 'client.ts');
   await writeFile(specification, JSON.stringify({
-    openapi: document.openapi, info: document.info, paths, components: { schemas: { ...householdSchemas, ...freezerSchemas, Session: session } },
+    openapi: document.openapi, info: document.info, paths, components: { schemas: { ...householdSchemas, ...freezerSchemas, ...catalogSchemas, Session: session } },
   }));
   await generate({
     input: specification,
