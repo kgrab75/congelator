@@ -136,9 +136,11 @@ export function createAuth(
           if (ctx.body?.provider !== 'google' || ctx.body.idToken || ctx.body.scopes?.length ||
               ctx.body.additionalParams) throw new APIError('BAD_REQUEST');
         }
-        if (ctx.path === '/link-social') {
+        const expected = ctx.request?.headers.get('x-congelator-expected-actor');
+        if (ctx.path === '/link-social' || (ctx.path === '/sign-out' && expected != null)) {
           const session = await getAuthoritativeSessionFromCtx(ctx);
-          if (!session?.user.emailVerified) throw new APIError('FORBIDDEN');
+          if (ctx.path === '/link-social' && !session?.user.emailVerified) throw new APIError('FORBIDDEN');
+          if (expected != null && expected !== session?.user.id) throw new APIError('UNAUTHORIZED');
         }
       }),
       after: createAuthMiddleware(async (ctx) => {
@@ -161,7 +163,30 @@ export function createAuth(
     ...auth,
     handler: (request: Request) => credentials.run({}, async () => {
       try {
+        const url = new URL(request.url);
+        const observing = request.method === 'GET' && url.pathname === '/api/auth/session-state';
+        const guardedSignOut = request.method === 'POST' && url.pathname === '/api/auth/sign-out'
+          && request.headers.has('x-congelator-expected-actor');
+        if (observing) {
+          url.pathname = '/api/auth/get-session';
+          url.search = 'disableCookieCache=true&disableRefresh=true';
+          request = new Request(url, { headers: request.headers, signal: request.signal });
+        }
         const response = await auth.handler(request);
+        if (guardedSignOut && response.ok) {
+          // Better Auth can report success when its session delete threw an error.
+          const remaining = await auth.api.getSession({
+            headers: request.headers, query: { disableCookieCache: true, disableRefresh: true },
+          });
+          if (remaining) throw new Error('Session revocation did not complete');
+        }
+        if (response.status < 500 && (observing || guardedSignOut) && response.headers.has('set-cookie')) {
+          // A late response cannot overwrite a cookie set by a newer login.
+          // Guarded sign-out revokes its session in Better Auth before returning.
+          const headers = new Headers(response.headers);
+          headers.delete('set-cookie');
+          return new Response(response.body, { headers, status: response.status, statusText: response.statusText });
+        }
         if (response.status < 500) return response;
       } catch {
         // The adapter and router can throw errors containing SQL details.

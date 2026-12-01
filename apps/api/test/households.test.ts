@@ -24,6 +24,7 @@ it('uses the verified opaque actor for creation and checks the name before writi
     create: vi.fn().mockResolvedValue(membership),
     list: vi.fn().mockResolvedValue([membership]),
     find: vi.fn().mockResolvedValue(null),
+    members: vi.fn(),
     transferOwnership: vi.fn(),
   } satisfies HouseholdStore;
   const households = new Households(store);
@@ -40,7 +41,9 @@ it('uses the verified opaque actor for creation and checks the name before writi
 });
 
 it('rejects invalid and self-directed ownership transfers before writing', async () => {
-  const store = { create: vi.fn(), list: vi.fn(), find: vi.fn(), transferOwnership: vi.fn() } satisfies HouseholdStore;
+  const store = {
+    create: vi.fn(), list: vi.fn(), find: vi.fn(), members: vi.fn(), transferOwnership: vi.fn(),
+  } satisfies HouseholdStore;
   const households = new Households(store);
   for (const recipient of [undefined, 7, '', ' \t ', 'a\0b', '\ud800', 'opaque-owner']) {
     await expect(households.transferOwnership('opaque-owner', 'household-id', recipient))
@@ -54,6 +57,7 @@ it('passes the verified owner and the exact opaque recipient ID to the atomic tr
     create: vi.fn(),
     list: vi.fn(),
     find: vi.fn(),
+    members: vi.fn(),
     transferOwnership: vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false),
   } satisfies HouseholdStore;
   const households = new Households(store);

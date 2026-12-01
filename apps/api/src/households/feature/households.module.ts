@@ -1,10 +1,12 @@
 import {
-  BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Header, HttpCode, Inject, Module,
+  BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Header, Inject, Module,
   NotFoundException, Param, ParseUUIDPipe, Post, Req, UnauthorizedException,
 } from '@nestjs/common';
 import type { DynamicModule } from '@nestjs/common';
 import type { Request } from 'express';
 import type { Pool } from 'pg';
+import { arraySchema, jsonOperation, objectSchema, schemaRef, textField } from '../../http/public-contract.js';
+import { householdInputs, singleFieldSchema } from './household-contract.js';
 import { HouseholdLifecycle } from '../application/household-lifecycle.js';
 import { Households } from '../application/households.js';
 import { Invitations } from '../application/invitations.js';
@@ -25,7 +27,7 @@ export interface HouseholdFeatureOptions extends HouseholdAccess {
 
 const accessToken = Symbol('HouseholdAccess');
 
-function onlyField(body: unknown, key: string): unknown {
+function onlyField(body: unknown, [key]: typeof householdInputs[keyof typeof householdInputs]): unknown {
   if (!body || typeof body !== 'object' || Object.keys(body).length !== 1 || !Object.hasOwn(body, key)) {
     return undefined;
   }
@@ -44,9 +46,10 @@ class HouseholdsController {
   ) {}
 
   @Post()
+  @jsonOperation('createHousehold', 201, schemaRef('Household'), singleFieldSchema(householdInputs.create))
   async create(@Req() request: Request, @Body() body: unknown) {
     const actor = await this.requireMutationActor(request, 'Household creation requires the app origin');
-    const name = onlyField(body, 'name');
+    const name = onlyField(body, householdInputs.create);
     if (name === undefined) throw new BadRequestException('Provide the household name only');
     try {
       return await this.households.create(actor, name);
@@ -57,11 +60,15 @@ class HouseholdsController {
   }
 
   @Get()
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('listHouseholds', 200, arraySchema(schemaRef('Household')))
   async list(@Req() request: Request) {
     return this.households.list(await this.requireActor(request));
   }
 
   @Get(':id')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('getHousehold', 200, schemaRef('Household'))
   async find(@Req() request: Request, @Param('id') id: string) {
     const actor = await this.requireActor(request);
     const householdId = await this.parseHouseholdId(id);
@@ -70,13 +77,24 @@ class HouseholdsController {
     return membership;
   }
 
+  @Get(':id/members')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('listMembers', 200, arraySchema(schemaRef('Member')))
+  async members(@Req() request: Request, @Param('id') id: string) {
+    const actor = await this.requireActor(request);
+    const members = await this.households.members(actor, await this.parseHouseholdId(id));
+    if (!members) throw new NotFoundException();
+    return members;
+  }
+
   @Post(':id/invitations')
   @Header('Cache-Control', 'no-store')
+  @jsonOperation('issueInvitation', 201, schemaRef('Invitation'), singleFieldSchema(householdInputs.invite))
   async invite(@Req() request: Request, @Param('id') id: string, @Body() body: unknown) {
     const actor = await this.requireMutationActor(request, 'Household invitations require the app origin');
     const householdId = await this.parseHouseholdId(id);
     try {
-      const invitation = await this.invitations.issue(actor, householdId, onlyField(body, 'email'));
+      const invitation = await this.invitations.issue(actor, householdId, onlyField(body, householdInputs.invite));
       if (!invitation) throw new NotFoundException();
       return invitation;
     } catch (error) {
@@ -86,13 +104,13 @@ class HouseholdsController {
   }
 
   @Post(':id/ownership-transfer')
-  @HttpCode(204)
   @Header('Cache-Control', 'no-store')
+  @jsonOperation('transferOwnership', 204, undefined, singleFieldSchema(householdInputs.transfer))
   async transferOwnership(@Req() request: Request, @Param('id') id: string, @Body() body: unknown) {
     const actor = await this.requireMutationActor(request, 'Ownership transfer requires the app origin');
     const householdId = await this.parseHouseholdId(id);
     try {
-      if (!await this.households.transferOwnership(actor, householdId, onlyField(body, 'recipientUserId'))) {
+      if (!await this.households.transferOwnership(actor, householdId, onlyField(body, householdInputs.transfer))) {
         throw new NotFoundException();
       }
     } catch (error) {
@@ -102,22 +120,22 @@ class HouseholdsController {
   }
 
   @Post('invitations/accept')
-  @HttpCode(200)
   @Header('Cache-Control', 'no-store')
+  @jsonOperation('acceptInvitation', 200, objectSchema({ householdId: textField }), singleFieldSchema(householdInputs.code))
   async acceptInvitation(@Req() request: Request, @Body() body: unknown) {
     const actor = await this.requireMutationActor(request, 'Household invitations require the app origin');
-    const membership = await this.invitations.accept(actor, onlyField(body, 'code'));
+    const membership = await this.invitations.accept(actor, onlyField(body, householdInputs.code));
     if (!membership) throw new NotFoundException();
     return membership;
   }
 
   @Post(':id/member-removal')
-  @HttpCode(204)
+  @jsonOperation('removeMember', 204, undefined, singleFieldSchema(householdInputs.remove))
   async removeMember(@Req() request: Request, @Param('id') id: string, @Body() body: unknown) {
     const actor = await this.requireMutationActor(request, 'Membership removal requires the app origin');
     const householdId = await this.parseHouseholdId(id);
     try {
-      const result = await this.lifecycle.removeMember(actor, householdId, onlyField(body, 'memberUserId'));
+      const result = await this.lifecycle.removeMember(actor, householdId, onlyField(body, householdInputs.remove));
       if (result !== 'ended') throw new NotFoundException();
     } catch (error) {
       if (error instanceof InvalidOwnershipRecipient) throw new BadRequestException(error.message);
@@ -126,7 +144,7 @@ class HouseholdsController {
   }
 
   @Post(':id/leave')
-  @HttpCode(204)
+  @jsonOperation('leaveHousehold', 204)
   async leave(@Req() request: Request, @Param('id') id: string) {
     const actor = await this.requireMutationActor(request, 'Membership departure requires the app origin');
     const result = await this.lifecycle.leave(actor, await this.parseHouseholdId(id));
@@ -136,6 +154,7 @@ class HouseholdsController {
 
   @Post(':id/deletion-confirmation')
   @Header('Cache-Control', 'no-store')
+  @jsonOperation('prepareDeletion', 201, schemaRef('DeletionConfirmation'))
   async prepareDeletion(@Req() request: Request, @Param('id') id: string) {
     const actor = await this.requireMutationActor(request, 'Deletion confirmation requires the app origin');
     const confirmation = await this.lifecycle.prepareDeletion(actor, await this.parseHouseholdId(id));
@@ -144,11 +163,11 @@ class HouseholdsController {
   }
 
   @Post(':id/deletion')
-  @HttpCode(204)
   @Header('Cache-Control', 'no-store')
+  @jsonOperation('deleteHousehold', 204, undefined, singleFieldSchema(householdInputs.code))
   async deleteHousehold(@Req() request: Request, @Param('id') id: string, @Body() body: unknown) {
     const actor = await this.requireMutationActor(request, 'Household deletion requires the app origin');
-    if (!await this.lifecycle.confirmDeletion(actor, await this.parseHouseholdId(id), onlyField(body, 'code'))) {
+    if (!await this.lifecycle.confirmDeletion(actor, await this.parseHouseholdId(id), onlyField(body, householdInputs.code))) {
       throw new NotFoundException();
     }
   }

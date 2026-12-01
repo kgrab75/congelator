@@ -1,0 +1,55 @@
+import i18n from 'i18next';
+import { initReactI18next } from 'react-i18next';
+
+export const fr = {
+  skip: 'Aller au contenu', brand: 'Congelator', loading: 'Chargement…', retry: 'Réessayer',
+  cancel: 'Annuler', save: 'Enregistrer', back: 'Retour', email: 'Adresse e-mail', password: 'Mot de passe',
+  accountName: 'Nom d’affichage', accountId: 'Identifiant du compte',
+  signIn: 'Se connecter', signOut: 'Se déconnecter', register: 'Créer mon compte',
+  privateEnrollment: 'Inscription privée', forgot: 'Mot de passe oublié ?', reset: 'Choisir un mot de passe',
+  sendLink: 'Envoyer le lien', resend: 'Renvoyer le lien de vérification', google: 'Continuer avec Google',
+  linkGoogle: 'Associer mon compte Google', account: 'Mon compte', googleError: 'La connexion ou l’association Google a échoué.',
+  welcome: 'Bienvenue dans Congelator', authIntro: 'Retrouvez vos foyers, vos congélateurs et leurs emplacements.',
+  enrollmentHint: 'Utilisez l’adresse approuvée pour votre inscription. Vous choisirez votre mot de passe après vérification.',
+  verificationSent: 'Vérifiez votre boîte e-mail pour confirmer votre adresse.',
+  resetSent: 'Si cette adresse peut recevoir un lien, consultez votre boîte e-mail.',
+  verified: 'Votre adresse est vérifiée. Demandez un lien pour choisir votre mot de passe.',
+  resetDone: 'Votre mot de passe est prêt. Vous pouvez vous connecter.',
+  invalidLink: 'Ce lien est absent ou a expiré. Demandez un nouveau lien.',
+  required: 'Ce champ est requis.', authDenied: 'Vérifiez vos identifiants et la confirmation de votre adresse.',
+  denied: 'Vous n’avez pas accès à cette action.', unavailable: 'Cet élément est indisponible.',
+  conflict: 'Cette action est incompatible avec l’état actuel.',
+  invalid: 'Vérifiez les informations saisies.', limited: 'Patientez avant de réessayer.',
+  failed: 'L’opération a échoué. Réessayez.', success: 'Modification enregistrée.',
+  home: 'Mes foyers', chooseHome: 'Choisir un foyer', activeHome: 'Foyer actif', households: 'Foyers',
+  noHomes: 'Vous n’avez encore aucun foyer.', houseName: 'Nom du foyer', createHome: 'Créer un foyer',
+  joinHome: 'Rejoindre un foyer', join: 'Rejoindre', inviteCode: 'Code d’invitation', selectHome: 'Changer de foyer',
+  owner: 'Propriétaire', member: 'Membre', accessLost: 'Ce foyer n’est plus accessible avec ce compte.',
+  navigation: 'Navigation du foyer', equipment: 'Équipements', members: 'Membres', settings: 'Paramètres',
+  invite: 'Inviter un membre', createInvite: 'Créer le code', inviteReady: 'Transmettez ce code en privé.',
+  copy: 'Copier le code', copied: 'Code copié.', expiresAt: 'Expire le {{date}}',
+  memberPicker: 'Membre du foyer', selectMember: 'Sélectionner un membre', noMembers: 'Il n’y a aucun autre membre à gérer.',
+  duplicateMemberNames: 'Pour distinguer les homonymes, demandez leur identifiant affiché dans « Mon compte ».',
+  transfer: 'Transférer la propriété', transferText: 'Vous resterez membre de ce foyer.',
+  removeMember: 'Retirer le membre', removeMemberText: 'Cette personne perdra l’accès à ce foyer.',
+  leave: 'Quitter le foyer', leaveText: 'Vous perdrez l’accès à ce foyer.',
+  ownerLeaveHint: 'Transférez la propriété avant de quitter ce foyer.',
+  deleteHome: 'Supprimer le foyer', deletionText: 'Les membres perdront l’accès et les congélateurs et emplacements du foyer seront supprimés.',
+  deletionConfirm: 'Supprimer définitivement', confirmationTitle: 'Supprimer le foyer « {{name}} » ?',
+  noFreezers: 'Ce foyer ne contient aucun congélateur.', freezerName: 'Nom du congélateur',
+  createFreezer: 'Ajouter un congélateur', freezer: 'Congélateur', freezers: 'Congélateurs', template: 'Modèle',
+  custom: 'Personnalisé', upright: 'Armoire · 3 tiroirs', chest: 'Coffre · 1 panier', 'fridge-compartment': 'Compartiment de réfrigérateur',
+  renameFreezer: 'Renommer le congélateur', chooseFreezer: 'Choisir un congélateur', locations: 'Emplacements',
+  root: 'Racine', addLocation: 'Ajouter un emplacement', locationName: 'Nom de l’emplacement', parent: 'Emplacement parent',
+  renameLocation: 'Renommer l’emplacement', moveLocation: 'Déplacer l’emplacement', removeLocation: 'Supprimer l’emplacement',
+  locationPicker: 'Emplacement à modifier', selectLocation: 'Sélectionner un emplacement',
+  removeLocationText: 'Seul un emplacement sans sous-emplacement peut être supprimé.',
+  install: 'Installer', offline: 'Connexion indisponible. Reconnectez-vous pour accéder à vos foyers.',
+};
+
+void i18n.use(initReactI18next).init({
+  lng: 'fr', fallbackLng: 'fr', resources: { fr: { translation: fr } },
+  interpolation: { escapeValue: false }, initAsync: false,
+});
+
+export { i18n };

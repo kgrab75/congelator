@@ -42,5 +42,13 @@ jobs:
         run: pnpm exec nx run @congelator/api:test-auth
       - name: Verify household ownership and tenant isolation
         run: pnpm exec nx run @congelator/api:test-households
+      - name: Verify generated web API contract and component stories
+        run: |
+          pnpm exec nx run @congelator/api:api-contract-check
+          pnpm exec nx run @congelator/web:build-stories
+      - name: Install Chromium for web acceptance tests
+        run: pnpm --filter @congelator/web exec playwright install --with-deps chromium
+      - name: Verify household and PWA journeys in Chromium
+        run: pnpm exec nx run @congelator/web:test-browser
       - name: Verify local PostgreSQL startup and migration credentials
         run: node --test apps/api/test/database-compose.mjs

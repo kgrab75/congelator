@@ -5,6 +5,18 @@
   "sourceRoot": "apps/api/src",
   "tags": ["platform:backend", "scope:bootstrap", "type:app"],
   "targets": {
+    "api-contract": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build"],
+      "cache": false,
+      "options": { "cwd": "apps/api", "command": "node openapi/generate.mjs" }
+    },
+    "api-contract-check": {
+      "executor": "nx:run-commands",
+      "dependsOn": ["build"],
+      "cache": false,
+      "options": { "cwd": "apps/api", "command": "node openapi/generate.mjs --check" }
+    },
     "serve": {
       "executor": "nx:run-commands",
       "dependsOn": ["build-dev"],

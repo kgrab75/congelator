@@ -1,7 +1,7 @@
 import type { Pool, PoolClient } from 'pg';
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
 import type { HouseholdLifecycleStore, MembershipEnd } from '../application/household-lifecycle.js';
-import type { HouseholdMembership, HouseholdStore } from '../application/households.js';
+import type { HouseholdMember, HouseholdMembership, HouseholdStore } from '../application/households.js';
 import type { InvitationStore } from '../application/invitations.js';
 
 interface MembershipRow {
@@ -53,6 +53,15 @@ export class PostgresHouseholdStore implements HouseholdStore, InvitationStore, 
         actorId, householdId,
       ]);
       return row ? project(row) : null;
+    });
+  }
+
+  members(actorId: string, householdId: string) {
+    return this.withActor(actorId, async (client) => {
+      const { rows } = await client.query<HouseholdMember>('SELECT id, name, role FROM app.household_roster($1)', [
+        householdId,
+      ]);
+      return rows.length ? rows : null;
     });
   }
 

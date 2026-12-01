@@ -55,9 +55,11 @@ Mailpit listens on loopback only. Its default SMTP and web UI ports are 1025 and
 
 Run the household migration after the auth migration because memberships reference Better Auth users. The household migration uses the migration login and keeps a separate migration history.
 
-For private enrollment, call `/api/auth/sign-up/email` with the approved email, a display name and a disposable placeholder that satisfies the password field. The server discards the placeholder. Follow the verification email and request a password setup link through `/api/auth/request-password-reset`, with the same-origin `redirectTo` for the reset screen. The mailbox owner chooses the first usable password through `/api/auth/reset-password`. The user-facing screen belongs to UI-001.
+For private enrollment, call `/api/auth/sign-up/email` with the approved email, a display name and a disposable placeholder that satisfies the password field. The server discards the placeholder. Follow the verification email and request a password setup link through `/api/auth/request-password-reset`, with the same-origin `redirectTo` for the reset screen. The mailbox owner chooses the first usable password through `/api/auth/reset-password`. The web app provides this flow through its private enrollment and password reset screens.
 
 Production auth requires an HTTPS origin and TLS-protected SMTP. Only enable `CONGELATOR_AUTH_TRUST_LOOPBACK_PROXY=true` when the loopback proxy is the sole ingress and overwrites `X-Forwarded-For` with the verified client address. Otherwise rate limiting uses the directly connected peer. Exclude auth headers, bodies, and token-bearing auth URLs from proxy and application logs. Select and validate the external mail provider before the first deployment that requires external mail.
+
+Serve the web build and API at the same origin. Forward `/api` and its descendants to the API before the static route fallback. Serve `index.html` for client-side routes such as `/households/…` and `/reset-password`, and serve `sw.js` with revalidation. The service worker precaches the static shell and leaves API traffic on the network. The Vite development server proxies API calls to the default loopback API port. Configure the local auth origin to the address used by the browser.
 
 ## CI/CD
 
