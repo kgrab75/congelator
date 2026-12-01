@@ -61,6 +61,15 @@ Production auth requires an HTTPS origin and TLS-protected SMTP. Only enable `CO
 
 Serve the web build and API at the same origin. Forward `/api` and its descendants to the API before the static route fallback. Serve `index.html` for client-side routes such as `/households/…` and `/reset-password`, and serve `sw.js` with revalidation. The service worker precaches the static shell and leaves API traffic on the network. The Vite development server proxies API calls to the default loopback API port. Configure the local auth origin to the address used by the browser.
 
+### V0.1 API observability
+
+The API writes Pino JSON to stdout. The `api.listening` event includes the bound loopback port. Each response includes a server-generated `X-Request-Id` for matching the `http.request` completion record. That record includes the method, registered route template, response status when available, duration and outcome. Better Auth uses a single route template for its dispatcher.
+
+- `GET /api/health` returns `200 {"status":"ok"}` while the HTTP process responds.
+- `GET /api/ready` returns `200 {"status":"ready"}` in standalone mode. With authentication configured, readiness verifies access to the auth schema as the PostgreSQL runtime role. The HTTP probe waits up to one second and returns `503 {"status":"unavailable"}` on failure or timeout. A transaction-local PostgreSQL deadline also bounds the statement at the server. Both probes send `Cache-Control: no-store`.
+
+Set `CONGELATOR_OTLP_TRACES_URL` to an explicit OTLP HTTP/JSON traces endpoint including its path, typically `/v1/traces`. Use HTTPS for a remote collector or HTTP on loopback. Omitting the variable leaves trace export disabled. The API emits one server span per request and includes its trace ID in the corresponding Pino record when tracing is enabled. Collector requests use content headers supplied by the transport and exclude ambient OTLP credential headers. Keep the collector on trusted infrastructure and apply the proxy log exclusions above.
+
 ## CI/CD
 
 GitHub Actions : PR (contrôles TESTING), merge, build Docker multi-stage reproductible, images non-root, scan, GHCR avec SHA/version/digest, SBOM si disponible. Build once deploy many ; staging si disponible puis production approuvée ; si staging absent, tests éphémères et validation explicite. Secrets distincts et tokens minimaux ; pas d’exposition SSH additionnelle non nécessaire. Ansible progressivement pour config Linux ; OpenTofu seulement pour ressources provisionnées, état protégé. Traefik facultatif après migration. Pas de Kubernetes par défaut.

@@ -38,6 +38,8 @@ For [FZ-001](https://github.com/kgrab75/congelator/issues/12), unit tests exerci
 
 For [UI-001](https://github.com/kgrab75/congelator/issues/13), run `pnpm exec nx run @congelator/web:test-browser` with Docker and the Playwright Chromium runtime installed. The fixture runs the compiled API and production web bundle on one loopback origin using a disposable PostgreSQL instance and an in-memory mailbox. The tests exercise private enrollment, account isolation across tabs, household permissions, confirmed deletion, freezer locations, keyboard navigation, accessibility checks, Chromium installability and the static-only service-worker cache. Run `pnpm exec nx run @congelator/web:build-stories` for component stories and `pnpm exec nx run @congelator/api:api-contract-check` to verify the generated client. To regenerate that client after a contract change, use `pnpm exec nx run @congelator/api:api-contract`.
 
+For [OBS-001](https://github.com/kgrab75/congelator/issues/14), the API test suite checks request IDs, JSON logs, OTLP HTTP/JSON export to a disposable loopback receiver, probe responses and redaction using synthetic values. The household integration suite holds a lock on the disposable PostgreSQL auth table to verify that readiness returns 503, liveness stays up, and readiness recovers after the lock is released.
+
 ## Cas critiques minimum
 
 ```typescript
