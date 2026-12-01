@@ -31,9 +31,31 @@ describe('compiled API', () => {
     expect(await response.json()).toEqual({ service: 'congelator' });
   });
 
+  it('reports liveness and standalone readiness without reflecting probe input', async () => {
+    for (const [path, status] of [['health', 'ok'], ['ready', 'ready']] as const) {
+      const response = await fetch(`${baseUrl}/api/${path}?token=synthetic-probe-secret`, {
+        headers: { authorization: 'Bearer synthetic-probe-credential', 'x-request-id': 'synthetic-request-id' },
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(response.headers.get('x-request-id')).toMatch(/^[a-f0-9-]{36}$/);
+      expect(await response.json()).toEqual({ status });
+    }
+  });
+
   it('returns 404 for an unknown route', async () => {
-    const response = await fetch(`${baseUrl}/missing`);
+    const response = await fetch(`${baseUrl}/missing/synthetic-path-token?secret=synthetic-query-secret`);
     expect(response.status).toBe(404);
-    await response.text();
+    expect(await response.json()).toEqual({ statusCode: 404, message: 'Not Found' });
+  });
+
+  it('omits submitted values from framework replies to malformed JSON', async () => {
+    const response = await fetch(`${baseUrl}/api`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: 'synthetic-json-secret',
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ statusCode: 400, message: 'Bad Request' });
   });
 });

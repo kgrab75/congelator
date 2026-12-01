@@ -18,7 +18,7 @@ Données minimales, conversations personnelles par foyer, export/suppression ava
 
 ## Observabilité progressive
 
-The V0.1 baseline is specified in [`OBS-001`](ROADMAP.md#v01-backlog). Use Pino JSON logs, a configurable OpenTelemetry exporter, and redaction for sensitive fields. Correlate requests and extend correlation to AI runs and jobs when those features exist. Production defaults exclude full prompts and tool arguments. Keep health and readiness responses free of secrets.
+The V0.1 baseline is specified in [`OBS-001`](ROADMAP.md#v01-backlog). Use Pino JSON logs, a configurable OpenTelemetry exporter, and redaction for sensitive fields. Correlate requests and extend correlation to AI runs and jobs when those features exist. Production defaults exclude full prompts and tool arguments. Keep health and readiness responses free of secrets. OAuth failures use a fixed application error and omit provider diagnostics from redirects.
 
 For the first production deployment, add Prometheus and Grafana as resources permit and monitor uptime from outside the host. Alloy, Loki, Tempo, and optionally Sentry can follow. Track latency percentiles, errors, database and queue lag, retries, resource use, backups, and AI usage. Metric thresholds and retention need validation before production. Keep dashboards private and exclude sensitive data from correlation identifiers and telemetry.
 

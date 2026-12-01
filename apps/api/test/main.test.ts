@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
+import { reportedApiAddress } from './api-listener.ts';
 
 it('starts the compiled API entry point with native Node', async () => {
   const entry = fileURLToPath(new URL('../dist/main.js', import.meta.url));
@@ -24,10 +25,8 @@ it('starts the compiled API entry point with native Node', async () => {
         reject(new Error(`The API exited before reporting its address (${code ?? signal}). ${stderr}`));
       });
       lines.on('line', (line) => {
-        const match = /^Congelator API listening at (http:\/\/127\.0\.0\.1:\d+)$/.exec(line);
-        if (match) {
-          resolve(match[1]);
-        }
+        const address = reportedApiAddress(line);
+        if (address) resolve(address);
       });
     });
     const response = await fetch(`${url}/api`, { signal: AbortSignal.timeout(3_000) });

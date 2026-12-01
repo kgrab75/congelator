@@ -14,6 +14,7 @@ import { migrateAuth } from '../database/migrate-auth.ts';
 import { migrateHouseholds } from '../database/migrate-households.ts';
 import type { FreezerDetail, FreezerSummary, StorageLocation } from '../src/freezers/application/freezers.js';
 import type { HouseholdMembership } from '../src/households/application/households.js';
+import { reportedApiAddress } from './api-listener.ts';
 
 const origin = 'https://households.example.test';
 const password = 'Synthetic-password-1!';
@@ -59,7 +60,7 @@ async function startApi(databaseUrl: string) {
         reject(new Error(`Compiled API exited before listening (${code})`));
       });
       lines.on('line', (line) => {
-        const address = /^Congelator API listening at (http:\/\/127\.0\.0\.1:\d+)$/.exec(line)?.[1];
+        const address = reportedApiAddress(line);
         if (address) {
           clearTimeout(deadline);
           resolve(address);
@@ -149,6 +150,46 @@ afterAll(async () => {
   } finally {
     await db?.stop({ remove: true, removeVolumes: true });
   }
+});
+
+it('stays live when the runtime database probe times out and becomes ready after recovery', async () => {
+  const probe = (path: 'health' | 'ready') => fetch(`${baseUrl}/api/${path}?secret=synthetic-probe-secret`, {
+    signal: AbortSignal.timeout(3_000),
+    headers: { authorization: 'Bearer synthetic-probe-credential' },
+  });
+  const healthy = await probe('ready');
+  expect(healthy.status).toBe(200);
+  expect(await healthy.json()).toEqual({ status: 'ready' });
+
+  await bootstrap.query('BEGIN');
+  try {
+    await bootstrap.query('LOCK TABLE auth."user" IN ACCESS EXCLUSIVE MODE');
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const unavailable = await probe('ready');
+      expect(unavailable.status).toBe(503);
+      expect(unavailable.headers.get('cache-control')).toBe('no-store');
+      expect(await unavailable.json()).toEqual({ status: 'unavailable' });
+      await expect.poll(async () => {
+        await bootstrap.query('SELECT pg_stat_clear_snapshot()');
+        const { rows } = await bootstrap.query<{ pending: number }>(`
+          SELECT count(*)::int AS pending FROM pg_stat_activity
+          WHERE usename = 'congelator_runtime' AND wait_event_type = 'Lock'
+            AND query LIKE '%FROM auth."user" WHERE false%'
+        `);
+        return rows[0].pending;
+      }, { timeout: 500 }).toBe(0);
+    }
+    const stillLive = await probe('health');
+    expect(stillLive.status).toBe(200);
+    expect(await stillLive.json()).toEqual({ status: 'ok' });
+  } finally {
+    await bootstrap.query('ROLLBACK');
+  }
+  await expect.poll(async () => {
+    const recovered = await probe('ready');
+    await recovered.text();
+    return recovered.status;
+  }).toBe(200);
 });
 
 function request(

@@ -412,6 +412,43 @@ it('enforces the rate limit despite caller-supplied forwarding headers', async (
   }
 });
 
+it('redirects OAuth errors without reflecting submitted provider details or state', async () => {
+  const marker = 'synthetic-oauth-credential';
+  const diagnostics = { error: marker, error_description: marker };
+  const expected = (path = '/') => `${origin}${path}?oauth=error&error=authentication_failed`;
+  const direct = await request(`/error?${new URLSearchParams(diagnostics)}`);
+  expect(direct.status).toBe(302);
+  expect(redirectUrl(direct)).toBe(expected());
+  expect(await direct.text()).toBe('');
+
+  for (const callbackMethod of ['GET', 'POST']) {
+    const start = await request('/sign-in/social', {
+      provider: 'google', callbackURL: '/', disableRedirect: true,
+      errorCallbackURL: `/compte?hint=${marker}`,
+    });
+    expect(start.status).toBe(200);
+    const { url } = await start.json() as { url: string };
+    const state = new URL(url).searchParams.get('state');
+    expect(state).toBeTruthy();
+    const params = { ...diagnostics, state: state! };
+    const cookie = cookies(start);
+    const failure = callbackMethod === 'GET'
+      ? await request(`/callback/google?${new URLSearchParams(params)}`, undefined, { cookie })
+      : await request('/callback/google', params, { cookie });
+    expect(failure.status).toBe(302);
+    expect(redirectUrl(failure)).toBe(expected('/compte'));
+    expect(await failure.text()).toBe('');
+    expect(cookies(failure)).not.toContain('session_token=');
+  }
+
+  for (const callback of ['/callback/google', '/callback/%67oogle']) {
+    const invalidState = await request(callback, { state: marker, code: marker });
+    expect(invalidState.status).toBe(302);
+    expect(redirectUrl(invalidState)).toBe(expected());
+    expect(await invalidState.text()).toBe('');
+  }
+});
+
 it('allows Google only after explicit linking of matching verified accounts', async () => {
   const email = 'oauth@example.test';
   await register(email);

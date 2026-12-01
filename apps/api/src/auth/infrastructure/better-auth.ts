@@ -15,7 +15,7 @@ const publicPaths = new Set([
   '/sign-up/email', '/sign-in/email', '/get-session', '/sign-out', '/revoke-sessions',
   '/send-verification-email', '/verify-email', '/request-password-reset',
   '/reset-password', '/reset-password/:token', '/sign-in/social', '/link-social',
-  '/callback/:id', '/error',
+  '/callback/:id',
 ]);
 
 export const authClientIpHeader = 'x-congelator-client-ip';
@@ -25,14 +25,38 @@ async function withoutOAuthTokens() {
   return { data: { accessToken: null, refreshToken: null, idToken: null } };
 }
 
+function oauthErrorUrl(origin: string, pathname = '/') {
+  return new URL(`${pathname}?oauth=error&error=authentication_failed`, origin);
+}
+
+function authPath(url: URL) {
+  return decodeURI(url.pathname).replace(/\/+$/, '');
+}
+
+function sanitizeAuthRedirect(response: Response, requestPath: string, origin: string) {
+  const location = response.headers.get('location');
+  if (!location || response.status < 300 || response.status >= 400) return response;
+  const target = new URL(location, origin);
+  const targetPath = authPath(target);
+  const callbackError = requestPath.startsWith('/api/auth/callback/') && target.searchParams.has('error');
+  if (!callbackError && !target.searchParams.has('error_description') && targetPath !== '/api/auth/error') return response;
+
+  // The account and sign-in screens are the supported error destinations.
+  const path = target.origin === origin && targetPath === '/compte' ? '/compte' : '/';
+  const headers = new Headers(response.headers);
+  headers.set('location', oauthErrorUrl(origin, path).href);
+  headers.delete('content-length');
+  return new Response(null, { status: response.status, headers });
+}
+
 export function createAuth(
   database: Pool,
   settings: Pick<AuthSettings, 'origin' | 'secret' | 'approvedEmails' | 'google'>,
   mail: EmailDelivery,
+  logger: { warn(message: string): void; error(message: string): void } = new Logger('Auth'),
 ) {
   const allowed = createEnrollmentPolicy(settings.approvedEmails);
   const credentials = new AsyncLocalStorage<{ proof?: string }>();
-  const logger = new Logger('Auth');
   const send = async (message: AuthEmail) => {
     try {
       await mail.send(message);
@@ -164,6 +188,10 @@ export function createAuth(
     handler: (request: Request) => credentials.run({}, async () => {
       try {
         const url = new URL(request.url);
+        const requestPath = authPath(url);
+        if (request.method === 'GET' && requestPath === '/api/auth/error') {
+          return Response.redirect(oauthErrorUrl(settings.origin));
+        }
         const observing = request.method === 'GET' && url.pathname === '/api/auth/session-state';
         const guardedSignOut = request.method === 'POST' && url.pathname === '/api/auth/sign-out'
           && request.headers.has('x-congelator-expected-actor');
@@ -172,7 +200,22 @@ export function createAuth(
           url.search = 'disableCookieCache=true&disableRefresh=true';
           request = new Request(url, { headers: request.headers, signal: request.signal });
         }
-        const response = await auth.handler(request);
+        let response = await auth.handler(request);
+        const location = response.headers.get('location');
+        if (request.method === 'POST' && requestPath.startsWith('/api/auth/callback/')
+          && location && response.status >= 300 && response.status < 400) {
+          // Better Auth converts POST callbacks to a GET at the same endpoint.
+          // Continue internally so unverified provider data never becomes a browser URL.
+          const next = new URL(location, settings.origin);
+          if (next.origin !== settings.origin || authPath(next) !== requestPath) {
+            return Response.redirect(oauthErrorUrl(settings.origin));
+          }
+          next.pathname = requestPath;
+          const headers = new Headers(request.headers);
+          headers.delete('content-length');
+          headers.delete('content-type');
+          response = await auth.handler(new Request(next, { headers, signal: request.signal }));
+        }
         if (guardedSignOut && response.ok) {
           // Better Auth can report success when its session delete threw an error.
           const remaining = await auth.api.getSession({
@@ -187,7 +230,7 @@ export function createAuth(
           headers.delete('set-cookie');
           return new Response(response.body, { headers, status: response.status, statusText: response.statusText });
         }
-        if (response.status < 500) return response;
+        if (response.status < 500) return sanitizeAuthRedirect(response, requestPath, settings.origin);
       } catch {
         // The adapter and router can throw errors containing SQL details.
       }
