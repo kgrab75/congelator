@@ -20,6 +20,7 @@ try {
     app = await createApp({ abortOnError: false }, {
       handler: toNodeHandler(auth),
       trustLoopbackProxy: settings.trustLoopbackProxy,
+      googleEnabled: Boolean(settings.google),
       close: () => database.end(),
       households: {
         pool: database,

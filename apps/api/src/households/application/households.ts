@@ -8,10 +8,17 @@ export interface HouseholdMembership {
   role: 'OWNER' | 'MEMBER';
 }
 
+export interface HouseholdMember {
+  id: string;
+  name: string;
+  role: HouseholdMembership['role'];
+}
+
 export interface HouseholdStore {
   create(actorId: string, name: string): Promise<HouseholdMembership>;
   list(actorId: string): Promise<HouseholdMembership[]>;
   find(actorId: string, householdId: string): Promise<HouseholdMembership | null>;
+  members(actorId: string, householdId: string): Promise<HouseholdMember[] | null>;
   transferOwnership(actorId: string, householdId: string, recipientId: string): Promise<boolean>;
 }
 
@@ -28,6 +35,10 @@ export class Households {
 
   find(actorId: string, householdId: string) {
     return this.store.find(actorId, householdId);
+  }
+
+  members(actorId: string, householdId: string) {
+    return this.store.members(actorId, householdId);
   }
 
   async transferOwnership(actorId: string, householdId: string, recipientId: unknown): Promise<boolean> {

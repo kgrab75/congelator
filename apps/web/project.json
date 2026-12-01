@@ -21,6 +21,17 @@
       "executor": "nx:run-commands",
       "options": { "cwd": "apps/web", "command": "vitest run" }
     },
+    "test-browser": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": ["build", { "projects": ["@congelator/api"], "target": "build" }],
+      "options": { "cwd": "apps/web", "command": "playwright test" }
+    },
+    "build-stories": {
+      "executor": "nx:run-commands",
+      "outputs": ["{workspaceRoot}/dist/storybook"],
+      "options": { "cwd": "apps/web", "command": "storybook build --output-dir ../../dist/storybook" }
+    },
     "build": {
       "executor": "nx:run-commands",
       "outputs": ["{workspaceRoot}/dist/apps/web"],

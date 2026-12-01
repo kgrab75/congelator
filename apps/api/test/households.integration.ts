@@ -104,7 +104,7 @@ beforeAll(async () => {
     .start();
   const endpoint = { host: db.getHost(), port: db.getPort() };
   await migrateAuth({ ...endpoint, migratorPassword, bootstrapPassword });
-  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(5);
+  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(6);
   expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toEqual([]);
   bootstrap = new Client({
     ...endpoint, database: 'congelator', user: 'congelator_bootstrap', password: bootstrapPassword,
@@ -526,6 +526,27 @@ async function addMember(householdId: string, user = users[1], cookie = memberCo
   const { code } = await invite(householdId, user.email);
   expect((await acceptInvitation(code, cookie)).status).toBe(200);
 }
+
+it('projects only the current household roster for its owner', async () => {
+  const home = await create('Owner roster');
+  const other = await create('Different household');
+  await addMember(home.id);
+  await addMember(other.id, users[2], outsiderCookie);
+  const path = `/${home.id}/members`;
+  const response = await request(path, ownerCookie);
+  expect(response.status).toBe(200);
+  expect(response.headers.get('cache-control')).toBe('no-store');
+  expect(await response.json()).toEqual([
+    { id: users[1].id, name: users[1].id, role: 'MEMBER' },
+    { id: users[0].id, name: users[0].id, role: 'OWNER' },
+  ]);
+  expect((await request(path, memberCookie)).status).toBe(404);
+  expect((await request(path, outsiderCookie)).status).toBe(404);
+  expect((await request(path)).status).toBe(401);
+  expect((await transferOwnership(home.id)).status).toBe(204);
+  expect((await request(path, ownerCookie)).status).toBe(404);
+  expect((await request(path, memberCookie)).status).toBe(200);
+});
 
 async function membershipRoles(householdId: string) {
   return (await bootstrap.query<{ user_id: string; role: HouseholdMembership['role'] }>(

@@ -17,6 +17,7 @@ function fixture(t) {
     '.gitignore', '.nvmrc', 'nx.json', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'tsconfig.base.json',
     'apps/api/package.json', 'apps/api/project.json', 'apps/api/tsconfig.json', 'apps/api/tsconfig.dev.json',
     'apps/web/package.json', 'apps/web/project.json', 'apps/web/index.html', 'apps/web/vite.config.ts',
+    'apps/web/src/assets/icon-192.png', 'apps/web/src/assets/icon-512.png',
     'tools/build.mjs', 'tools/check-build-output.mjs',
   ]) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
@@ -34,7 +35,7 @@ function fixture(t) {
   copyFileSync(join(workspace, 'node_modules/.modules.yaml'), join(root, 'node_modules/.modules.yaml'));
 
   mkdirSync(join(root, 'apps/api/src'));
-  mkdirSync(join(root, 'apps/web/src'));
+  mkdirSync(join(root, 'apps/web/src'), { recursive: true });
   writeFileSync(join(root, 'apps/api/src/main.ts'), 'export const fixture = "api build fixture";\n');
   writeFileSync(join(root, 'apps/web/src/main.tsx'), 'document.body.textContent = "web build fixture";\n');
 

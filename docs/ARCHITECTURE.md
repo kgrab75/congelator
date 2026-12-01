@@ -68,6 +68,10 @@ Contexts : Identity, Households, Freezers, Catalog, Inventory, Preservation, Ass
 
 Routes `/households/$householdId/...` ; query keys avec identité/contexte ; purger les caches privés à la déconnexion et au changement de compte, invalider après mutation. TanStack Form pour formulaires ; état local React, store global uniquement si besoin justifié. Design tokens, composants shadcn, stories et états vide/erreur/chargement. Orval génère types/hooks/mocks à partir du contrat NestJS ; CI vérifie leur fraîcheur. SSE utilise un contrat versionné et un client dédié. Aucun import de DTO internes, entités ou services backend. i18next et Intl ; français initial. PWA : cache statique seulement par défaut, pas de données privées ou mutations offline. UI IA via registre fermé, jamais HTML/JS arbitraire.
 
+The web client sends its expected actor on household and freezer requests. The server compares it with the authenticated session and returns 401 on a mismatch. This prevents a request from an old tab or account cache from being served under a newly issued cookie. Household authorization still uses the actor resolved from that session and the database membership.
+
+The browser observes its session without modifying the cookie or extending the session. Browser sign-out revokes the matched actor's session in the database without sending a cookie update that could arrive after another tab signs in. The generated web contract takes household and freezer operations from Nest's OpenAPI metadata, using the same success status and request field definitions as the controllers.
+
 ## Stock transactions and job delivery
 
 V0.2 introduces transactional stock changes, immutable movements, idempotency, and domain events. V0.4 introduces the Transactional Outbox with BullMQ, Redis, and the independent worker. A concrete requirement for reliable asynchronous delivery can bring the Outbox forward. Once the Outbox is in use, persist each relevant event in the same transaction as the corresponding business change and its audit record when applicable.

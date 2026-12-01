@@ -15,7 +15,7 @@ import { createAuth } from '../src/auth/infrastructure/better-auth.js';
 
 const origin = 'https://auth.example.test';
 const password = 'Synthetic-password-1!';
-const approvedEmails = ['alice', 'reset', 'oauth', 'expired', 'rate', 'race', 'reset-race']
+const approvedEmails = ['alice', 'reset', 'oauth', 'expired', 'rate', 'race', 'reset-race', 'session-observer']
   .map((name) => `${name}@example.test`);
 const google = { clientId: 'congelator-test-client', clientSecret: 'synthetic-oauth-secret' };
 const messages: AuthEmail[] = [];
@@ -170,6 +170,65 @@ it('allows approved registration and requires verification before issuing a cook
     WHERE "userId" = (SELECT id FROM auth."user" WHERE email = $1)
   `, [email]);
   expect(await (await request('/get-session', undefined, { cookie: expiring })).json()).toBeNull();
+});
+
+it('observes browser sessions and revokes a matching actor without changing the browser cookie', async () => {
+  const email = 'session-observer@example.test';
+  await register(email);
+  const cookie = cookies(await signIn(email));
+  const { rows: [old] } = await pool.query(`
+    UPDATE auth.session SET "expiresAt" = now() + interval '10 minute'
+    WHERE "userId" = (SELECT id FROM auth."user" WHERE email = $1)
+    RETURNING "expiresAt", "userId"
+  `, [email]);
+  const observed = await request('/session-state', undefined, { cookie });
+  expect(observed.headers.getSetCookie()).toEqual([]);
+  expect(await observed.json()).toMatchObject({
+    user: { id: old.userId, email }, session: { expiresAt: old.expiresAt.toISOString() },
+  });
+
+  const rejected = await request('/sign-out', {}, { cookie, 'x-congelator-expected-actor': 'different-actor' });
+  expect(rejected.status).toBe(401);
+  expect(rejected.headers.getSetCookie()).toEqual([]);
+  expect(await (await request('/session-state', undefined, { cookie })).json()).toMatchObject({ user: { id: old.userId } });
+
+  const migration = new Client(migrationLogin);
+  await migration.connect();
+  try {
+    await migration.query(`
+      CREATE FUNCTION auth.fail_test_session_delete() RETURNS trigger LANGUAGE plpgsql
+      AS $$ BEGIN RAISE EXCEPTION 'synthetic session deletion failure'; END; $$;
+      CREATE TRIGGER fail_test_session_delete BEFORE DELETE ON auth.session
+      FOR EACH ROW EXECUTE FUNCTION auth.fail_test_session_delete();
+    `);
+    const failed = await request('/sign-out', {}, { cookie, 'x-congelator-expected-actor': old.userId });
+    expect(failed.status).toBe(500);
+    expect(failed.headers.getSetCookie()).toEqual([]);
+    expect(await failed.json()).toEqual({ message: 'Authentication unavailable' });
+    expect(await (await request('/session-state', undefined, { cookie })).json()).toMatchObject({ user: { id: old.userId } });
+  } finally {
+    try {
+      await migration.query(`
+        DROP TRIGGER IF EXISTS fail_test_session_delete ON auth.session;
+        DROP FUNCTION IF EXISTS auth.fail_test_session_delete();
+      `);
+    } finally {
+      await migration.end();
+    }
+  }
+
+  const revoked = await request('/sign-out', {}, { cookie, 'x-congelator-expected-actor': old.userId });
+  expect(revoked.status).toBe(200);
+  expect(revoked.headers.getSetCookie()).toEqual([]);
+  const gone = await request('/session-state', undefined, { cookie });
+  expect(gone.headers.getSetCookie()).toEqual([]);
+  expect(await gone.json()).toBeNull();
+
+  const expiring = cookies(await signIn(email));
+  await pool.query(`UPDATE auth.session SET "expiresAt" = now() - interval '1 minute' WHERE "userId" = $1`, [old.userId]);
+  const expired = await request('/session-state', undefined, { cookie: expiring });
+  expect(expired.headers.getSetCookie()).toEqual([]);
+  expect(await expired.json()).toBeNull();
 });
 
 it('rejects invalid and expired verification links without creating a session', async () => {

@@ -1,5 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { App } from './app';
+import './styles.css';
+import { registerSW } from 'virtual:pwa-register';
 
 const container = document.getElementById('root');
 if (!container) {
@@ -7,3 +9,4 @@ if (!container) {
 }
 
 createRoot(container).render(<App />);
+if (import.meta.env.PROD) registerSW({ immediate: true });

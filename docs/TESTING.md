@@ -36,6 +36,8 @@ For [HH-004](https://github.com/kgrab75/congelator/issues/11), the suite reuses 
 
 For [FZ-001](https://github.com/kgrab75/congelator/issues/12), unit tests exercise the structural rules before writes, including cycles, foreign parents and leaf-only removal. The PostgreSQL suite tests the four starter layouts, the permanent root, nested location edits and leaf removal. It checks isolation and waiting writes after membership revocation, actual runtime-role and constraint denials, and preservation of the hierarchy when two moves would create a cycle. A failed starter insert rolls back creation. Confirmed household deletion removes only that household's equipment.
 
+For [UI-001](https://github.com/kgrab75/congelator/issues/13), run `pnpm exec nx run @congelator/web:test-browser` with Docker and the Playwright Chromium runtime installed. The fixture runs the compiled API and production web bundle on one loopback origin using a disposable PostgreSQL instance and an in-memory mailbox. The tests exercise private enrollment, account isolation across tabs, household permissions, confirmed deletion, freezer locations, keyboard navigation, accessibility checks, Chromium installability and the static-only service-worker cache. Run `pnpm exec nx run @congelator/web:build-stories` for component stories and `pnpm exec nx run @congelator/api:api-contract-check` to verify the generated client. To regenerate that client after a contract change, use `pnpm exec nx run @congelator/api:api-contract`.
+
 ## Cas critiques minimum
 
 ```typescript

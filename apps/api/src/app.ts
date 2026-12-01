@@ -13,6 +13,7 @@ import type { HouseholdFeatureOptions } from './households/feature/households.mo
 interface AuthRuntime {
   handler: RequestHandler;
   trustLoopbackProxy: boolean;
+  googleEnabled?: boolean;
   close?: () => Promise<void>;
   households?: HouseholdFeatureOptions;
 }
@@ -22,7 +23,11 @@ export function createApp(options?: NestApplicationOptions, auth?: AuthRuntime) 
 
   const server = express();
   if (auth.trustLoopbackProxy) server.set('trust proxy', 'loopback');
+  server.get('/api/auth-capabilities', (_request, response) => {
+    response.set('Cache-Control', 'no-store').json({ google: auth.googleEnabled === true });
+  });
   server.all('/api/auth/{*path}', async (request, response, next) => {
+    response.set('Cache-Control', 'no-store');
     // Replace any caller-supplied value before Better Auth determines the rate-limit key.
     request.headers[authClientIpHeader] = request.ip ?? request.socket.remoteAddress;
     try {
@@ -32,10 +37,22 @@ export function createApp(options?: NestApplicationOptions, auth?: AuthRuntime) 
       else response.status(500).json({ message: 'Authentication unavailable' });
     }
   });
+  const households = auth.households;
+  const access = households && {
+    ...households,
+    async resolveActor(headers: Parameters<HouseholdFeatureOptions['resolveActor']>[0]) {
+      const actor = await households.resolveActor(headers);
+      const expected = headers['x-congelator-expected-actor'];
+      // The session remains authoritative. Reject a browser request made from a
+      // workspace whose cached identity no longer matches the current cookie.
+      if (expected !== undefined && expected !== actor) return null;
+      return actor;
+    },
+  };
   const module = {
     module: AppModule,
-    imports: auth.households ? [
-      HouseholdsModule.register(auth.households), FreezersModule.register(auth.households),
+    imports: access ? [
+      HouseholdsModule.register(access), FreezersModule.register(access),
     ] : [],
     providers: [{
       provide: 'AUTH_SHUTDOWN',
