@@ -8,7 +8,7 @@ import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { hashPassword } from 'better-auth/crypto';
 import { Client, Pool } from 'pg';
-import type { PoolClient } from 'pg';
+import type { PoolClient, QueryResult } from 'pg';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { migrateAuth } from '../database/migrate-auth.ts';
 import { migrateHouseholds } from '../database/migrate-households.ts';
@@ -19,15 +19,18 @@ const password = 'Synthetic-password-1!';
 const users = [
   { id: 'opaque-owner', email: 'owner@example.test' },
   { id: 'opaque-member', email: 'member@example.test' },
+  { id: 'opaque-outsider', email: 'outsider@example.test' },
 ];
 let db: StartedPostgreSqlContainer | undefined;
 let runtime: Pool;
+let concurrentRuntime: Pool;
 let bootstrap: Client;
 let processApi: ChildProcess;
 let apiClosed: Promise<void>;
 let baseUrl: string;
 let ownerCookie: string;
 let memberCookie: string;
+let outsiderCookie: string;
 
 async function startApi(databaseUrl: string) {
   const entry = fileURLToPath(new URL('../dist/main.js', import.meta.url));
@@ -100,15 +103,17 @@ beforeAll(async () => {
     .start();
   const endpoint = { host: db.getHost(), port: db.getPort() };
   await migrateAuth({ ...endpoint, migratorPassword, bootstrapPassword });
-  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(2);
+  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(3);
   expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toEqual([]);
   bootstrap = new Client({
     ...endpoint, database: 'congelator', user: 'congelator_bootstrap', password: bootstrapPassword,
   });
   await bootstrap.connect();
-  runtime = new Pool({
+  const runtimeConnection = {
     ...endpoint, database: 'congelator', user: 'congelator_runtime', password: runtimePassword, max: 1,
-  });
+  };
+  runtime = new Pool(runtimeConnection);
+  concurrentRuntime = new Pool(runtimeConnection);
   const hash = await hashPassword(password);
   for (const { id, email } of users) {
     await runtime.query('INSERT INTO auth."user" (id, name, email, "emailVerified") VALUES ($1, $1, $2, true)', [
@@ -125,6 +130,7 @@ beforeAll(async () => {
   baseUrl = await startApi(url.href);
   ownerCookie = await signIn(users[0].email);
   memberCookie = await signIn(users[1].email);
+  outsiderCookie = await signIn(users[2].email);
 });
 
 afterAll(async () => {
@@ -137,6 +143,7 @@ afterAll(async () => {
   }
   try {
     await runtime?.end();
+    await concurrentRuntime?.end();
     await bootstrap?.end();
   } finally {
     await db?.stop({ remove: true, removeVolumes: true });
@@ -467,6 +474,19 @@ it('rolls back membership when persisting invitation consumption fails', async (
   expect((await acceptInvitation(code)).status).toBe(200);
 });
 
+async function waitForBlockedQuery(blockingPid: number, query: string) {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const { rowCount } = await bootstrap.query(`
+      SELECT 1 FROM pg_catalog.pg_stat_activity
+      WHERE query = $2 AND $1 = ANY(pg_catalog.pg_blocking_pids(pid))
+    `, [blockingPid, query]);
+    if (rowCount) return;
+    await delay(20);
+  }
+  throw new Error('Expected the competing request to wait for the first transaction');
+}
+
 it('serializes competing acceptances without creating a duplicate membership', async () => {
   const home = await create('Concurrent invitation');
   const { code } = await invite(home.id);
@@ -479,17 +499,7 @@ it('serializes competing acceptances without creating a duplicate membership', a
       expect(first.rows).toEqual([{ household_id: home.id }]);
       concurrent = request('/invitations/accept', memberCookie, { code }, origin, abort.signal);
       void concurrent.catch(() => undefined);
-      const deadline = Date.now() + 5_000;
-      while (Date.now() < deadline) {
-        const { rowCount } = await bootstrap.query(`
-          SELECT 1 FROM pg_catalog.pg_stat_activity
-          WHERE query LIKE 'SELECT app.accept_invitation(%) AS household_id'
-            AND $1 = ANY(pg_catalog.pg_blocking_pids(pid))
-        `, [pid]);
-        if (rowCount) return;
-        await delay(20);
-      }
-      throw new Error('Second acceptance did not wait for the first invitation transaction');
+      await waitForBlockedQuery(pid, 'SELECT app.accept_invitation($1) AS household_id');
     });
     expect((await concurrent)?.status).toBe(404);
   } finally {
@@ -498,4 +508,202 @@ it('serializes competing acceptances without creating a duplicate membership', a
   expect((await bootstrap.query(
     'SELECT role FROM app.membership WHERE household_id = $1 AND user_id = $2', [home.id, users[1].id],
   )).rows).toEqual([{ role: 'MEMBER' }]);
+});
+
+const transferSql = 'SELECT app.transfer_ownership($1, $2) AS transferred';
+const issueSql = 'SELECT app.issue_invitation($1, $2, $3) AS expires_at';
+
+function transferOwnership(
+  householdId: string, recipientUserId = users[1].id, cookie = ownerCookie,
+  requestOrigin: string | null = origin, signal?: AbortSignal,
+) {
+  return request(`/${householdId}/ownership-transfer`, cookie, { recipientUserId }, requestOrigin, signal);
+}
+
+async function addMember(householdId: string, user = users[1], cookie = memberCookie) {
+  const { code } = await invite(householdId, user.email);
+  expect((await acceptInvitation(code, cookie)).status).toBe(200);
+}
+
+async function membershipRoles(householdId: string) {
+  return (await bootstrap.query<{ user_id: string; role: HouseholdMembership['role'] }>(
+    'SELECT user_id, role FROM app.membership WHERE household_id = $1 ORDER BY user_id', [householdId],
+  )).rows;
+}
+
+it('transfers exactly one OWNER role to an existing member and preserves other households', async () => {
+  const home = await create('Transfer ownership');
+  const other = await create('Preserve other roles');
+  await addMember(home.id);
+  await addMember(other.id);
+  const otherRoles = await membershipRoles(other.id);
+
+  const transferred = await transferOwnership(home.id);
+  expect(transferred.status).toBe(204);
+  expect(await transferred.text()).toBe('');
+  expect(await membershipRoles(home.id)).toEqual([
+    { user_id: users[1].id, role: 'OWNER' },
+    { user_id: users[0].id, role: 'MEMBER' },
+  ]);
+  expect(await membershipRoles(other.id)).toEqual(otherRoles);
+  const selected = await request(`/${home.id}`, ownerCookie);
+  expect(selected.status).toBe(200);
+  expect(await selected.json()).toEqual({ ...home, role: 'MEMBER' });
+  const newOwner = await request(`/${home.id}`, memberCookie);
+  expect(newOwner.status).toBe(200);
+  expect(await newOwner.json()).toEqual({ ...home, role: 'OWNER' });
+  const path = `/${home.id}/invitations`;
+  expect((await request(path, ownerCookie, { email: users[2].email })).status).toBe(404);
+  expect((await request(path, memberCookie, { email: users[2].email })).status).toBe(201);
+  expect((await transferOwnership(home.id)).status).toBe(404);
+});
+
+it('rejects unauthorized callers, origins and recipients outside the selected household', async () => {
+  const home = await create('Transfer permissions');
+  const other = await create('Transfer foreign household', outsiderCookie);
+  await addMember(home.id);
+  const initial = await membershipRoles(home.id);
+  const path = `/${home.id}/ownership-transfer`;
+  expect((await request(path, undefined, { recipientUserId: users[1].id })).status).toBe(401);
+  expect((await transferOwnership(home.id, users[1].id, ownerCookie, 'https://other.example.test')).status).toBe(403);
+  expect((await transferOwnership(home.id, users[1].id, ownerCookie, null)).status).toBe(403);
+  expect((await transferOwnership(home.id, users[0].id)).status).toBe(400);
+  expect((await request(path, ownerCookie, { recipientUserId: users[1].id, role: 'OWNER' })).status).toBe(400);
+  expect((await transferOwnership('invalid-uuid')).status).toBe(400);
+
+  const rejected = [
+    await transferOwnership(home.id, users[0].id, memberCookie),
+    await transferOwnership(home.id, users[1].id, outsiderCookie),
+    await transferOwnership(home.id, users[2].id),
+    await transferOwnership(other.id),
+    await transferOwnership('f0000000-0000-4000-8000-000000000000'),
+  ];
+  for (const response of rejected) {
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ statusCode: 404, message: 'Not Found' });
+  }
+  expect(await membershipRoles(home.id)).toEqual(initial);
+
+  expect((await runtime.query(transferSql, [home.id, users[1].id])).rows).toEqual([{ transferred: false }]);
+  await asActor(users[1].id, async (client) => {
+    await client.query("SELECT set_config('app.transfer_household', $1, true), set_config('app.transfer_recipient', $2, true)", [
+      home.id, users[0].id,
+    ]);
+    expect((await client.query(transferSql, [home.id, users[0].id])).rows).toEqual([{ transferred: false }]);
+  });
+  await asActor(users[0].id, async (client) => {
+    await expect(client.query("UPDATE app.membership SET role = 'MEMBER' WHERE household_id = $1", [home.id]))
+      .rejects.toMatchObject({ code: '42501' });
+  }, 'ROLLBACK');
+  await expect(runtime.query('SELECT app.issue_invitation_internal($1, $2, $3)', [
+    home.id, users[2].email, 'a'.repeat(64),
+  ])).rejects.toMatchObject({ code: '42501' });
+  expect(await membershipRoles(home.id)).toEqual(initial);
+});
+
+it('restores the original owner when promotion fails after demotion', async () => {
+  const home = await create('Transfer rollback');
+  await addMember(home.id);
+  const initial = await membershipRoles(home.id);
+  await bootstrap.query(`
+    CREATE FUNCTION app.test_fail_ownership_promotion() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      RAISE EXCEPTION 'Synthetic ownership promotion failure';
+    END;
+    $$;
+  `);
+  try {
+    await bootstrap.query(`
+      CREATE TRIGGER test_fail_ownership_promotion BEFORE UPDATE OF role ON app.membership
+      FOR EACH ROW WHEN (OLD.role = 'MEMBER' AND NEW.role = 'OWNER')
+      EXECUTE FUNCTION app.test_fail_ownership_promotion();
+    `);
+    const failed = await transferOwnership(home.id);
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toMatchObject({ message: 'Internal server error' });
+    expect(await membershipRoles(home.id)).toEqual(initial);
+  } finally {
+    await bootstrap.query(`
+      DROP TRIGGER IF EXISTS test_fail_ownership_promotion ON app.membership;
+      DROP FUNCTION app.test_fail_ownership_promotion();
+    `);
+  }
+  expect((await transferOwnership(home.id)).status).toBe(204);
+  expect(await membershipRoles(home.id)).toEqual([
+    { user_id: users[1].id, role: 'OWNER' },
+    { user_id: users[0].id, role: 'MEMBER' },
+  ]);
+});
+
+it('serializes competing transfers and an invitation by the outgoing owner', async () => {
+  const home = await create('Concurrent ownership change');
+  await addMember(home.id);
+  await addMember(home.id, users[2], outsiderCookie);
+  const initial = await membershipRoles(home.id);
+  const abort = new AbortController();
+  let competingTransfer: Promise<Response> | undefined;
+  let competingInvite: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query(transferSql, [home.id, users[1].id])).rows).toEqual([{ transferred: true }]);
+      expect((await client.query(`
+        SELECT current_setting('app.transfer_household', true) AS household,
+               current_setting('app.transfer_recipient', true) AS recipient
+      `)).rows).toEqual([{ household: '', recipient: '' }]);
+      expect(await membershipRoles(home.id)).toEqual(initial);
+
+      competingTransfer = transferOwnership(home.id, users[2].id, ownerCookie, origin, abort.signal);
+      void competingTransfer.catch(() => undefined);
+      const email = 'queued-recipient@example.test';
+      competingInvite = request(`/${home.id}/invitations`, ownerCookie, { email }, origin, abort.signal);
+      void competingInvite.catch(() => undefined);
+      await waitForBlockedQuery(pid, transferSql);
+      await waitForBlockedQuery(pid, issueSql);
+    });
+    expect((await competingTransfer)?.status).toBe(404);
+    expect((await competingInvite)?.status).toBe(404);
+  } finally {
+    abort.abort();
+  }
+  expect(await membershipRoles(home.id)).toEqual([
+    { user_id: users[1].id, role: 'OWNER' },
+    { user_id: users[2].id, role: 'MEMBER' },
+    { user_id: users[0].id, role: 'MEMBER' },
+  ]);
+  expect((await bootstrap.query(
+    'SELECT 1 FROM app.invitation WHERE household_id = $1 AND email = $2', [home.id, 'queued-recipient@example.test'],
+  )).rowCount).toBe(0);
+});
+
+it('rejects invitation issuance from an ownership snapshot older than the transfer', async () => {
+  const home = await create('Stale ownership snapshot');
+  await addMember(home.id);
+  const stale = await concurrentRuntime.connect();
+  const email = 'stale-recipient@example.test';
+  let staleIssue: Promise<QueryResult> | undefined;
+  try {
+    await stale.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+    await stale.query("SELECT set_config('app.user_id', $1, true)", [users[0].id]);
+    expect((await stale.query(
+      'SELECT role FROM app.membership WHERE household_id = $1', [home.id],
+    )).rows).toEqual([{ role: 'OWNER' }]);
+    await asActor(users[0].id, async (transfer) => {
+      const { rows: [{ pid }] } = await transfer.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await transfer.query(transferSql, [home.id, users[1].id])).rows).toEqual([{ transferred: true }]);
+      staleIssue = stale.query(issueSql, [home.id, email, digest('stale code fixture')]);
+      void staleIssue.catch(() => undefined);
+      await waitForBlockedQuery(pid, issueSql);
+    });
+    await expect(staleIssue).rejects.toMatchObject({ code: '40001' });
+  } finally {
+    try {
+      await stale.query('ROLLBACK');
+    } finally {
+      stale.release();
+    }
+  }
+  expect((await bootstrap.query(
+    'SELECT 1 FROM app.invitation WHERE household_id = $1 AND email = $2', [home.id, email],
+  )).rowCount).toBe(0);
 });

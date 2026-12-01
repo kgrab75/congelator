@@ -9,6 +9,7 @@ import { Households } from '../application/households.js';
 import { Invitations } from '../application/invitations.js';
 import { InvalidHouseholdName } from '../domain/household-name.js';
 import { InvalidInvitationEmail } from '../domain/invitation.js';
+import { InvalidOwnershipRecipient } from '../domain/ownership-transfer.js';
 import { invitationCodes } from '../infrastructure/invitation-codes.js';
 import { PostgresHouseholdStore } from '../infrastructure/postgres-household-store.js';
 
@@ -78,6 +79,22 @@ class HouseholdsController {
       return invitation;
     } catch (error) {
       if (error instanceof InvalidInvitationEmail) throw new BadRequestException(error.message);
+      throw error;
+    }
+  }
+
+  @Post(':id/ownership-transfer')
+  @HttpCode(204)
+  @Header('Cache-Control', 'no-store')
+  async transferOwnership(@Req() request: Request, @Param('id') id: string, @Body() body: unknown) {
+    const actor = await this.requireMutationActor(request, 'Ownership transfer requires the app origin');
+    const householdId = await this.parseHouseholdId(id);
+    try {
+      if (!await this.households.transferOwnership(actor, householdId, onlyField(body, 'recipientUserId'))) {
+        throw new NotFoundException();
+      }
+    } catch (error) {
+      if (error instanceof InvalidOwnershipRecipient) throw new BadRequestException(error.message);
       throw error;
     }
   }

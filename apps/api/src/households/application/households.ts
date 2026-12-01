@@ -1,4 +1,5 @@
 import { normalizeHouseholdName } from '../domain/household-name.js';
+import { requireOwnershipRecipient } from '../domain/ownership-transfer.js';
 
 export interface HouseholdMembership {
   id: string;
@@ -11,6 +12,7 @@ export interface HouseholdStore {
   create(actorId: string, name: string): Promise<HouseholdMembership>;
   list(actorId: string): Promise<HouseholdMembership[]>;
   find(actorId: string, householdId: string): Promise<HouseholdMembership | null>;
+  transferOwnership(actorId: string, householdId: string, recipientId: string): Promise<boolean>;
 }
 
 export class Households {
@@ -26,5 +28,9 @@ export class Households {
 
   find(actorId: string, householdId: string) {
     return this.store.find(actorId, householdId);
+  }
+
+  async transferOwnership(actorId: string, householdId: string, recipientId: unknown): Promise<boolean> {
+    return this.store.transferOwnership(actorId, householdId, requireOwnershipRecipient(actorId, recipientId));
   }
 }
