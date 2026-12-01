@@ -161,7 +161,37 @@ export interface StockOtherWithdrawal {
   kind: StockOtherWithdrawalKind;
 }
 
-export type StockWithdrawalAmount = StockMeasuredWithdrawal | StockOtherWithdrawal;
+export type StockFractionWithdrawalKind = typeof StockFractionWithdrawalKind[keyof typeof StockFractionWithdrawalKind];
+
+
+export const StockFractionWithdrawalKind = {
+  FRACTION: 'FRACTION',
+} as const;
+
+export type StockFractionWithdrawalBasis = typeof StockFractionWithdrawalBasis[keyof typeof StockFractionWithdrawalBasis];
+
+
+export const StockFractionWithdrawalBasis = {
+  INITIAL: 'INITIAL',
+  REMAINING: 'REMAINING',
+} as const;
+
+export interface StockFractionWithdrawal {
+  kind: StockFractionWithdrawalKind;
+  basis: StockFractionWithdrawalBasis;
+  /**
+     * @minimum 1
+     * @maximum 9007199254740991
+     */
+  numerator: number;
+  /**
+     * @minimum 1
+     * @maximum 9007199254740991
+     */
+  denominator: number;
+}
+
+export type StockWithdrawalAmount = StockMeasuredWithdrawal | StockOtherWithdrawal | StockFractionWithdrawal;
 
 export interface StockWithdrawalInput {
   commandId: string;
@@ -231,6 +261,68 @@ export interface StockEntry {
   locationId: string;
   locationPath?: LocationPathSegment[];
   quantity: StockQuantity;
+}
+
+export interface StockTotal {
+  productId: string;
+  hasUnknown: boolean;
+  quantities: StockKnownQuantity[];
+}
+
+export type StockEquivalenceFromUnit = typeof StockEquivalenceFromUnit[keyof typeof StockEquivalenceFromUnit];
+
+
+export const StockEquivalenceFromUnit = {
+  g: 'g',
+  kg: 'kg',
+  ml: 'ml',
+  cl: 'cl',
+  l: 'l',
+  piece: 'piece',
+  unit: 'unit',
+  portion: 'portion',
+  packet: 'packet',
+  box: 'box',
+  bag: 'bag',
+  jar: 'jar',
+} as const;
+
+export type StockEquivalenceToUnit = typeof StockEquivalenceToUnit[keyof typeof StockEquivalenceToUnit];
+
+
+export const StockEquivalenceToUnit = {
+  g: 'g',
+  kg: 'kg',
+  ml: 'ml',
+  cl: 'cl',
+  l: 'l',
+  piece: 'piece',
+  unit: 'unit',
+  portion: 'portion',
+  packet: 'packet',
+  box: 'box',
+  bag: 'bag',
+  jar: 'jar',
+} as const;
+
+export interface StockEquivalence {
+  fromUnit: StockEquivalenceFromUnit;
+  toUnit: StockEquivalenceToUnit;
+  value: string;
+}
+
+export type ScopedStockEquivalenceScope = typeof ScopedStockEquivalenceScope[keyof typeof ScopedStockEquivalenceScope];
+
+
+export const ScopedStockEquivalenceScope = {
+  PRODUCT: 'PRODUCT',
+  POSITION: 'POSITION',
+} as const;
+
+export interface ScopedStockEquivalence {
+  scope: ScopedStockEquivalenceScope;
+  targetId: string;
+  rule: StockEquivalence;
 }
 
 export type SessionUser = {
@@ -1398,6 +1490,175 @@ export const addStock = async (householdId: string,
 
   const data: addStockResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as addStockResponse
+}
+
+
+
+export type listStockTotalsResponse200 = {
+  data: StockTotal[]
+  status: 200
+}
+
+export type listStockTotalsResponseSuccess = (listStockTotalsResponse200) & {
+  headers: Headers;
+};
+;
+
+export type listStockTotalsResponse = (listStockTotalsResponseSuccess)
+
+export const getListStockTotalsUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/stock/totals`
+}
+
+export const listStockTotals = async (householdId: string, options?: RequestInit): Promise<listStockTotalsResponse> => {
+
+  const res = await fetch(getListStockTotalsUrl(householdId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: listStockTotalsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as listStockTotalsResponse
+}
+
+
+
+export type listStockEquivalencesResponse200 = {
+  data: ScopedStockEquivalence[]
+  status: 200
+}
+
+export type listStockEquivalencesResponseSuccess = (listStockEquivalencesResponse200) & {
+  headers: Headers;
+};
+;
+
+export type listStockEquivalencesResponse = (listStockEquivalencesResponseSuccess)
+
+export const getListStockEquivalencesUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/stock/equivalences`
+}
+
+export const listStockEquivalences = async (householdId: string, options?: RequestInit): Promise<listStockEquivalencesResponse> => {
+
+  const res = await fetch(getListStockEquivalencesUrl(householdId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: listStockEquivalencesResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as listStockEquivalencesResponse
+}
+
+
+
+export type setStockEquivalenceResponse204 = {
+  data: void
+  status: 204
+}
+
+export type setStockEquivalenceResponseSuccess = (setStockEquivalenceResponse204) & {
+  headers: Headers;
+};
+;
+
+export type setStockEquivalenceResponse = (setStockEquivalenceResponseSuccess)
+
+export const getSetStockEquivalenceUrl = (householdId: string,
+    scope: string,
+    targetId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/stock/equivalences/${scope}/${targetId}`
+}
+
+export const setStockEquivalence = async (householdId: string,
+    scope: string,
+    targetId: string,
+    stockEquivalence: StockEquivalence, options?: RequestInit): Promise<setStockEquivalenceResponse> => {
+
+  const res = await fetch(getSetStockEquivalenceUrl(householdId,scope,targetId),
+  {
+    ...options,
+    method: 'PUT',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(stockEquivalence)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: setStockEquivalenceResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as setStockEquivalenceResponse
+}
+
+
+
+export type clearStockEquivalenceResponse204 = {
+  data: void
+  status: 204
+}
+
+export type clearStockEquivalenceResponseSuccess = (clearStockEquivalenceResponse204) & {
+  headers: Headers;
+};
+;
+
+export type clearStockEquivalenceResponse = (clearStockEquivalenceResponseSuccess)
+
+export const getClearStockEquivalenceUrl = (householdId: string,
+    scope: string,
+    targetId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/stock/equivalences/${scope}/${targetId}`
+}
+
+export const clearStockEquivalence = async (householdId: string,
+    scope: string,
+    targetId: string, options?: RequestInit): Promise<clearStockEquivalenceResponse> => {
+
+  const res = await fetch(getClearStockEquivalenceUrl(householdId,scope,targetId),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: clearStockEquivalenceResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as clearStockEquivalenceResponse
 }
 
 

@@ -1,15 +1,21 @@
-import { addStock, changePosition, withdrawalAmount } from '../domain/stock.js';
-import type { MovePosition, PositionCommand, Quantity, StockAdded, StockPosition, StockPositionChanged, WithdrawPosition } from '../domain/stock.js';
+import { addStock, changePosition, stockEquivalence, summarizeStock, withdrawalAmount } from '../domain/stock.js';
+import type { Equivalence, MovePosition, PositionCommand, PositionQuantityContext, Quantity, StockAdded, StockPosition, StockPositionChanged, WithdrawPosition } from '../domain/stock.js';
 export interface AddStock { productId: string; freezerId: string; locationId: string; quantity: Quantity }
 export interface LocationPathSegment { name: string; ordinal: number | null }
 export interface StockEntry extends AddStock { lotId: string; positionId: string; locationPath?: LocationPathSegment[] }
 export type AddResult = { status: 'created'; stock: StockEntry } | { status: 'unavailable' } | { status: 'conflict' };
 export type ChangeResult = { status: 'applied' | 'unavailable' | 'conflict' };
-type PositionDecision = (before: StockPosition) => StockPositionChanged | null;
+type PositionDecision = (before: StockPosition, context?: PositionQuantityContext) => StockPositionChanged | null;
+export const equivalenceScopes = ['PRODUCT', 'POSITION'] as const;
+export type EquivalenceScope = typeof equivalenceScopes[number];
+export interface ScopedEquivalence { scope: EquivalenceScope; targetId: string; rule: Equivalence }
+export interface StockProjection { entry: StockEntry; equivalence?: Equivalence }
 export interface InventoryStore {
   change(actor: string, householdId: string, commandId: string, command: PositionCommand, decide: PositionDecision): Promise<ChangeResult>;
   add(actor: string, householdId: string, commandId: string, event: StockAdded): Promise<AddResult>;
-  list(actor: string, householdId: string): Promise<StockEntry[] | null>;
+  list(actor: string, householdId: string): Promise<StockProjection[] | null>;
+  listEquivalences(actor: string, householdId: string): Promise<ScopedEquivalence[] | null>;
+  setEquivalence(actor: string, householdId: string, scope: EquivalenceScope, targetId: string, rule: Equivalence | null): Promise<boolean>;
 }
 export class Inventory {
   constructor(private readonly store: InventoryStore) {}
@@ -22,7 +28,23 @@ export class Inventory {
   ): Promise<ChangeResult> {
     const command: PositionCommand = input.operation === 'MOVE'
       ? input : { ...input, amount: withdrawalAmount(input.amount) };
-    return this.store.change(actor, householdId, commandId, command, (before) => changePosition(before, command));
+    return this.store.change(actor, householdId, commandId, command, (before, context) => changePosition(before, command, context));
   }
-  list(actor: string, householdId: string) { return this.store.list(actor, householdId); }
+  async list(actor: string, householdId: string) {
+    const stock = await this.store.list(actor, householdId);
+    return stock?.map(({ entry }) => entry) ?? null;
+  }
+  async totals(actor: string, householdId: string) {
+    const stock = await this.store.list(actor, householdId);
+    return stock === null ? null : summarizeStock(stock.map(({ entry, equivalence }) => ({ ...entry, equivalence })));
+  }
+  listEquivalences(actor: string, householdId: string) {
+    return this.store.listEquivalences(actor, householdId);
+  }
+  setEquivalence(actor: string, householdId: string, scope: EquivalenceScope, targetId: string, input: unknown) {
+    return this.store.setEquivalence(actor, householdId, scope, targetId, stockEquivalence(input));
+  }
+  clearEquivalence(actor: string, householdId: string, scope: EquivalenceScope, targetId: string) {
+    return this.store.setEquivalence(actor, householdId, scope, targetId, null);
+  }
 }

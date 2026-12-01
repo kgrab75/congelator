@@ -1,12 +1,12 @@
-import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Header, Inject, Module, NotFoundException, Param, ParseUUIDPipe, Post, Req, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Header, Inject, Module, NotFoundException, Param, ParseUUIDPipe, Post, Put, Req, UnauthorizedException } from '@nestjs/common';
 import type { DynamicModule } from '@nestjs/common';
 import type { Request } from 'express';
 import type { FreezerFeatureOptions } from '../../freezers/feature/freezers.module.js';
 import { jsonOperation, schemaRef } from '../../http/public-contract.js';
-import { Inventory } from '../application/inventory.js';
+import { equivalenceScopes, Inventory } from '../application/inventory.js';
 import { InvalidStock, withdrawalOperations } from '../domain/stock.js';
 import { PostgresInventoryStore } from '../infrastructure/postgres-inventory-store.js';
-import { addStockInput, changeStockInput, stockList } from './inventory-contract.js';
+import { addStockInput, changeStockInput, stockEquivalences, stockList, stockTotals } from './inventory-contract.js';
 
 const token = Symbol('InventoryAccess');
 @Controller('api/households/:householdId/stock')
@@ -21,6 +21,45 @@ class InventoryController {
     const stock = await this.inventory.list(actor, await this.uuid(id));
     if (!stock) throw new NotFoundException();
     return stock;
+  }
+  @Get('totals')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('listStockTotals', 200, stockTotals)
+  async totals(@Req() request: Request, @Param('householdId') id: string) {
+    const actor = await this.actor(request);
+    const totals = await this.inventory.totals(actor, await this.uuid(id));
+    if (!totals) throw new NotFoundException();
+    return totals;
+  }
+  @Get('equivalences')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('listStockEquivalences', 200, stockEquivalences)
+  async equivalences(@Req() request: Request, @Param('householdId') id: string) {
+    const actor = await this.actor(request);
+    const rules = await this.inventory.listEquivalences(actor, await this.uuid(id));
+    if (!rules) throw new NotFoundException();
+    return rules;
+  }
+  @Put('equivalences/:scope/:targetId')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('setStockEquivalence', 204, undefined, schemaRef('StockEquivalence'))
+  async setEquivalence(@Req() request: Request, @Param() params: { householdId: string; scope: string; targetId: string }, @Body() body: unknown) {
+    const actor = await this.actor(request, true);
+    try {
+      if (!await this.inventory.setEquivalence(actor, await this.uuid(params.householdId),
+        this.scope(params.scope), await this.uuid(params.targetId), body)) throw new NotFoundException();
+    } catch (error) {
+      if (error instanceof InvalidStock) throw new BadRequestException(error.message);
+      throw error;
+    }
+  }
+  @Delete('equivalences/:scope/:targetId')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('clearStockEquivalence', 204)
+  async clearEquivalence(@Req() request: Request, @Param() params: { householdId: string; scope: string; targetId: string }) {
+    const actor = await this.actor(request, true);
+    if (!await this.inventory.clearEquivalence(actor, await this.uuid(params.householdId),
+      this.scope(params.scope), await this.uuid(params.targetId))) throw new NotFoundException();
   }
   @Post()
   @Header('Cache-Control', 'no-store')
@@ -71,6 +110,11 @@ class InventoryController {
     }
   }
 
+  private scope(value: string) {
+    const scope = equivalenceScopes.find((candidate) => value === candidate);
+    if (!scope) throw new BadRequestException();
+    return scope;
+  }
   private async uuid(value: unknown) {
     if (typeof value !== 'string') throw new BadRequestException();
     const id = await this.parseUuid.transform(value, { type: 'param' });

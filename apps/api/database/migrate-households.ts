@@ -11,9 +11,11 @@ import { Migration20261201000500 } from './household-migrations/Migration2026120
 
 import { Migration20261201000600 } from './household-migrations/Migration20261201000600.ts';
 import { Migration20261201000700 } from './household-migrations/Migration20261201000700.ts';
+import { Migration20261201000800 } from './household-migrations/Migration20261201000800.ts';
 
 export async function migrateHouseholds(
   { host, port, password }: { host: string; port: number; password: string },
+  { to }: { to?: string } = {},
 ) {
   await using orm = await MikroORM.init({
     host, port, password, user: 'congelator_migrator', dbName: 'congelator',
@@ -24,6 +26,7 @@ export async function migrateHouseholds(
         Migration20261130000200, Migration20261201000000, Migration20261201000100, Migration20261201000200,
         Migration20261201000300, Migration20261201000400, Migration20261201000500, Migration20261201000600,
         Migration20261201000700,
+        Migration20261201000800,
       ],
       disableForeignKeys: false,
       transactional: true,
@@ -31,5 +34,5 @@ export async function migrateHouseholds(
       snapshot: false,
     },
   });
-  return await orm.migrator.up();
+  return await orm.migrator.up(to ? { to } : undefined);
 }
