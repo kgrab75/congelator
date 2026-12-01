@@ -40,6 +40,38 @@ For [UI-001](https://github.com/kgrab75/congelator/issues/13), run `pnpm exec nx
 
 For [OBS-001](https://github.com/kgrab75/congelator/issues/14), the API test suite checks request IDs, JSON logs, OTLP HTTP/JSON export to a disposable loopback receiver, probe responses and redaction using synthetic values. The household integration suite holds a lock on the disposable PostgreSQL auth table to verify that readiness returns 503, liveness stays up, and readiness recovers after the lock is released.
 
+## SEC-001 integrated V0.1 verification
+
+[SEC-001](https://github.com/kgrab75/congelator/issues/15) exercises the delivered V0.1 flows together. The [baseline Quality run on main](https://github.com/kgrab75/congelator/actions/runs/46630442785) passed on `b842c8717d17cb374e9535d207b73e5f4917a1c3`, before the integrated Compose startup test was added.
+
+Run from the repository root with the pinned Node and pnpm versions, Docker, and Playwright's Chromium runtime.
+
+| Exit criterion | Verification |
+|---|---|
+| Reproducible startup and observability | `node --test apps/api/test/database-compose.mjs` uses the daemon at `unix:///var/run/docker.sock` for the whole fixture, including cleanup. It applies and repeats the auth and household migrations against fresh Compose PostgreSQL, builds and launches the compiled API under `congelator_runtime`, and correlates liveness, readiness and a denied HTTP request with Pino records. The API unit suite separately verifies real OTLP delivery to a loopback receiver and rejection of ambient exporter credential headers. |
+| PostgreSQL runtime isolation and pooled context | `pnpm exec nx run-many -t test-integration test-auth-poc --skip-nx-cache` checks runtime grants and RLS, and alternates authenticated requests across two households using a one-connection pool in the POC. The production-schema household suite verifies that a reused runtime connection has no residual actor after commit or rollback. |
+| Account and household authorization | `pnpm exec nx run-many -t test-auth test-households --skip-nx-cache` exercises the HTTP API and real PostgreSQL with synthetic owners, members and nonmembers. It verifies removal, departure and confirmed deletion using existing cookies, continued access to another eligible household, and rejection of a freezer edit waiting on a simultaneous revocation. |
+| Browser journeys and PWA | `pnpm exec nx run @congelator/web:test-browser --skip-nx-cache` exercises private enrollment, sign-in, recovery, account and household switching, invitation, transfer, removal, departure, confirmed deletion and nested freezer locations. It checks access loss with a delayed response, Chromium installability and exclusion of private API data from the service-worker cache. |
+
+See the [SEC-001 local run record](#sec-001-local-run-record) for the observed results and the identity of the test code used for that execution.
+
+The fixtures use disposable databases, synthetic accounts, a local mail stub and simulated Google responses. Production deployment, live provider verification and the public-release audit have separate gates.
+
+Record the reviewed PR's Quality run and the Quality run for its merged commit in the delivery record. Keep the V0.1 exit issue open while any required check fails or its result is missing.
+
+### SEC-001 local run record
+
+Run from `2026-12-01T11:45:33Z` to `2026-12-01T11:49:18Z` with Node `24.22.3`, pnpm `12.23.0`, and Docker Compose `5.7.0`. The source was Git base `b842c8717d17cb374e9535d207b73e5f4917a1c3` with [the Compose test fixture](../apps/api/test/database-compose.mjs) at blob `7acaeba4446555b85772729cc2e0818b1eadc564`.
+
+The Compose invocation supplied a nonexistent `DOCKER_CONTEXT`, a loopback TCP placeholder for `DOCKER_HOST`, and unusable TLS settings. All four checks completed against the local Unix socket. The test runner recorded `pass 4` and `fail 0`, including `starts the compiled V0.1 API after Compose migrations and correlates safe runtime probes`.
+
+| Command | Observed result |
+|---|---|
+| `node --test apps/api/test/database-compose.mjs` | 4 passed, exit 0. |
+| `node --test tools/check-build-output.test.mjs` | 11 passed, exit 0. |
+| `pnpm exec nx run-many -t test-integration test-auth-poc test-auth --skip-nx-cache` | 11 PostgreSQL, 5 authenticated pool and 10 Better Auth checks passed, exit 0. |
+| `pnpm exec nx run-many -t lint typecheck test build test-households api-contract-check build-stories test-browser --skip-nx-cache` | 45 API unit tests, 2 web component tests, 37 household and freezer integration checks, and 4 Chromium journeys passed. Both applications passed lint, type checking and builds. Orval and Storybook passed, exit 0. |
+
 ## Cas critiques minimum
 
 ```typescript
