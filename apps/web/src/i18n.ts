@@ -29,6 +29,13 @@ export const fr = {
   needFreezer: 'Ajoutez un congélateur.', selectFreezer: 'Congélateur', selectProduct: 'Produit', stockLocation: 'Emplacement',
   quantityKind: 'Précision de la quantité', quantityValue: 'Quantité', quantityUnit: 'Unité', quantityUnknown: 'Quantité inconnue',
   UNKNOWN: 'Inconnue', EXACT: 'Exacte', ESTIMATED: 'Estimée', addStock: 'Ajouter au stock',
+  changeStock: 'Retirer ou déplacer un stock', stockChoose: 'Sélectionner…', stockProduct: 'Produit à modifier',
+  stockPendingChange: '{{action}} · {{source}}', stockRetry: 'Réessayer cette action',
+  stockSource: 'Lot et emplacement de départ', stockAction: 'Action sur le stock', stockLotNumber: 'Lot {{number}}',
+  stockDestinationFreezer: 'Congélateur de destination', stockDestination: 'Emplacement de destination',
+  stockAmountMode: 'Quantité à retirer', stockWithdrawalValue: 'Quantité retirée', stockWithdrawalValueWithUnit: 'Quantité retirée ({{unit}})',
+  CONSUME: 'Consommer', DISCARD: 'Jeter', THAW: 'Sortir pour décongélation', MOVE: 'Déplacer le stock',
+  ALL: 'Tout le lot à cet emplacement', MEASURED: 'Quantité mesurée', UNMEASURED: 'Une partie, quantité inconnue',
   unit_g: 'g', unit_kg: 'kg', unit_ml: 'ml', unit_cl: 'cl', unit_l: 'L', unit_piece: 'pièce', unit_unit: 'unité',
   unit_portion: 'portion', unit_packet: 'paquet', unit_box: 'boîte', unit_bag: 'sachet', unit_jar: 'pot',
   catalog: 'Catalogue', searchProducts: 'Rechercher un produit', productName: 'Nom du produit',
@@ -51,7 +58,7 @@ export const fr = {
   root: 'Racine', addLocation: 'Ajouter un emplacement', locationName: 'Nom de l’emplacement', parent: 'Emplacement parent',
   renameLocation: 'Renommer l’emplacement', moveLocation: 'Déplacer l’emplacement', removeLocation: 'Supprimer l’emplacement',
   locationPicker: 'Emplacement à modifier', selectLocation: 'Sélectionner un emplacement',
-  removeLocationText: 'Seul un emplacement sans sous-emplacement peut être supprimé.',
+  removeLocationText: 'Seul un emplacement sans stock ni sous-emplacement peut être supprimé.',
   install: 'Installer', offline: 'Connexion indisponible. Reconnectez-vous pour accéder à vos foyers.',
 };
 
