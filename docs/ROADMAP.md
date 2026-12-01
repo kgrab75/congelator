@@ -38,6 +38,24 @@ The roadmap records milestone objectives, exit criteria, and open decisions. The
 
 Review the workspace bootstrap results before starting dependent work. Verify versions and compatibility with official documentation during each POC. Each relevant implementation ticket includes its own authorization, tenant isolation, and security tests. The final gate verifies the delivered journeys together.
 
+## V0.2 backlog
+
+The [V0.2 — Inventory milestone](https://github.com/kgrab75/congelator/milestone/2) tracks the approved manual inventory slices. Each ticket includes its acceptance criteria, validation and dependencies; the final gate verifies the integrated journeys.
+
+| Ticket | Summary |
+|---|---|
+| [CAT-001](https://github.com/kgrab75/congelator/issues/36) | Private catalog and search. |
+| [INV-001](https://github.com/kgrab75/congelator/issues/37) | Add and view localized stock, with atomic movements and idempotency. |
+| [INV-002](https://github.com/kgrab75/congelator/issues/38) | Withdraw and move stock, including minimal thawing withdrawals. |
+| [INV-003](https://github.com/kgrab75/congelator/issues/39) | Units, conversions, totals and fractions. |
+| [CAT-002](https://github.com/kgrab75/congelator/issues/40) | Hybrid global and household catalog. |
+| [INV-004](https://github.com/kgrab75/congelator/issues/41) | Track individual containers without changing the total. |
+| [INV-005](https://github.com/kgrab75/congelator/issues/42) | Movement history and corrections. |
+| [INV-006](https://github.com/kgrab75/congelator/issues/43) | Compensating undo. |
+| [INV-007](https://github.com/kgrab75/congelator/issues/44) | Integrated V0.2 verification gate. |
+
+V0.2 decisions: confirmed household deletion permanently deletes its private catalog, stock and history, with an explicit warning. Project maintainers control global catalog entries and their provenance; household data is not automatically published. Splitting stock into containers preserves the known total and history; an unknown quantity is first explicitly corrected to a known or estimated quantity. When multiple stocks match a withdrawal, the user selects the one actually used; a single match is preselected. Thawing is a recorded withdrawal without subsequent tracking or reminders. Any current household member may correct or undo another member's operation; undo is available for 30 days, subject to current authorization and consistency checks. Corrections remain available afterward.
+
 ## Outstanding decisions and target milestones
 
 Milestones show when an answer is needed for implementation or release.
@@ -47,7 +65,7 @@ Milestones show when an answer is needed for implementation or release.
 | `BOOT-001` | Compatible toolchain versions and pins. [Architecture](ARCHITECTURE.md#foundation-pocs-and-open-decisions) |
 | `BOOT-002` / `BOOT-003` | Physical schema and role grants for the POC, Auth identifiers and account linking, and verification of authenticated tenant isolation with a connection pool. [Data model](DATA_MODEL.md#isolation-postgresql) · [Security](SECURITY.md) |
 | V0.1 | RLS policies for household creation. Confirm enrollment and account linking and the app shell's visual identity. Select and validate a real email provider before the first deployment requiring external email delivery. [Data model](DATA_MODEL.md#isolation-postgresql) · [Product questions](PRODUCT.md#product-and-operational-questions) · [Infrastructure](INFRASTRUCTURE.md) |
-| V0.2 | Catalog governance, quantity precision and rounding, multi-lot selection, stock breakdown into tracked packages, corrections and undo, and minimal thaw tracking. Decide inventory retention and deletion policies before introducing stock operations. Verify deployment readiness if the household pilot goes live. [Product questions](PRODUCT.md#product-and-operational-questions) · [Data model](DATA_MODEL.md#open-data-model-questions) · [Infrastructure](INFRASTRUCTURE.md) |
+| V0.2 | Validate quantity precision and rounding, concurrency strategy, and the controlled global catalog administration mechanism in their respective tickets. Verify deployment readiness separately if the household pilot goes live. [V0.2 backlog](#v02-backlog) · [Data model](DATA_MODEL.md#open-data-model-questions) · [Infrastructure](INFRASTRUCTURE.md) |
 | V0.3 | Sensitive-action thresholds, preference learning, crash and SSE recovery, dictation support matrix, model selection, and initial quotas and evaluation targets. [Product questions](PRODUCT.md#product-and-operational-questions) · [AI implementation questions](AI.md#open-implementation-questions) · [Security](SECURITY.md) · [Testing](TESTING.md) |
 | V0.4 | Preservation sources and partial dates, alert defaults, worker execution context, and notification email delivery. [Product questions](PRODUCT.md#product-and-operational-questions) · [Architecture](ARCHITECTURE.md#foundation-pocs-and-open-decisions) |
 | V0.5 | Multi-diner restrictions, unverified composition, and privacy of allergy data. [Product questions](PRODUCT.md#product-and-operational-questions) |

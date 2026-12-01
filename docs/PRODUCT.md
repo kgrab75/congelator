@@ -317,7 +317,7 @@ Moteurs de dictée backend OpenAI et Whisper, conversation vocale temps réel, s
 ### Product and operational questions
 
 - **V0.1** — Decide visual identity.
-- **V0.2** — Define global catalog governance, including who can create, validate, correct, or deduplicate entries and what provenance to record. Define how to break down previously untracked packaging while preserving quantity and history, how to handle ambiguous multi-lot consumption, and what minimal thaw tracking includes. FEFO remains a proposal when the user asks for a selection and the lot actually used can be identified. Define the undo window, conditions for undo, and who can correct another member's movements.
+- **V0.2** — The approved catalog, packaging, lot selection, thawing, correction, undo, and household deletion decisions are recorded in the [V0.2 backlog](ROADMAP.md#v02-backlog). FEFO remains a future proposal when the user asks for a selection and the lot actually used can be identified.
 - **V0.3** — Define sensitive and bulk-action thresholds, rules for learning and retaining conversation history, and handling of conversation state when users switch households. Establish the supported dictation platforms and release test matrix.
 - **V0.4** — Approve preservation sources, coverage, calculation and partial-date handling, and how rules account for temperature and storage conditions. Decide notification thresholds, frequency, digest time, and handling of imprecise dates for reminders.
 - **V0.5** — Define how to combine restrictions across diners, handle unverified ingredient or allergen information, and protect allergy data. The exclusions specified in FR-13 and FR-21 still apply.
