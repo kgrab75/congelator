@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import type { HouseholdLifecycleStore, MembershipEnd } from '../application/household-lifecycle.js';
 import type { HouseholdMembership, HouseholdStore } from '../application/households.js';
 import type { InvitationStore } from '../application/invitations.js';
 
@@ -20,7 +21,7 @@ function project(row: MembershipRow): HouseholdMembership {
   return { id: row.id, name: row.name, createdAt: row.created_at.toISOString(), role: row.role };
 }
 
-export class PostgresHouseholdStore implements HouseholdStore, InvitationStore {
+export class PostgresHouseholdStore implements HouseholdStore, InvitationStore, HouseholdLifecycleStore {
   constructor(private readonly pool: Pool) {}
 
   create(actorId: string, name: string) {
@@ -56,7 +57,7 @@ export class PostgresHouseholdStore implements HouseholdStore, InvitationStore {
 
   async transferOwnership(actorId: string, householdId: string, recipientId: string): Promise<boolean> {
     try {
-      return await this.withActor(actorId, async (client) => {
+      return await this.withCurrentHouseholdState(actorId, async (client) => {
         const { rows: [{ transferred }] } = await client.query<{ transferred: boolean }>(
           'SELECT app.transfer_ownership($1, $2) AS transferred', [householdId, recipientId],
         );
@@ -93,11 +94,48 @@ export class PostgresHouseholdStore implements HouseholdStore, InvitationStore {
     }
   }
 
-  private async withActor<T>(actorId: string, work: (client: PoolClient) => Promise<T>): Promise<T> {
+  endMembership(actorId: string, householdId: string, memberId: string | null) {
+    return this.withCurrentHouseholdState(actorId, async (client) => {
+      const { rows: [{ result }] } = await client.query<{ result: MembershipEnd }>(
+        'SELECT app.end_household_membership($1, $2) AS result', [householdId, memberId],
+      );
+      return result;
+    });
+  }
+
+  prepareDeletion(actorId: string, householdId: string, digest: string) {
+    return this.withCurrentHouseholdState(actorId, async (client) => {
+      const { rows: [confirmation] } = await client.query<{ name: string; expires_at: Date }>(
+        'SELECT name, expires_at FROM app.prepare_household_deletion($1, $2)', [householdId, digest],
+      );
+      return confirmation ? { name: confirmation.name, expiresAt: confirmation.expires_at.toISOString() } : null;
+    });
+  }
+
+  deleteHousehold(actorId: string, householdId: string, digest: string) {
+    return this.withCurrentHouseholdState(actorId, async (client) => {
+      const { rows: [{ deleted }] } = await client.query<{ deleted: boolean }>(
+        'SELECT app.delete_household($1, $2) AS deleted', [householdId, digest],
+      );
+      return deleted;
+    });
+  }
+
+  private async withCurrentHouseholdState<T>(actorId: string, work: (client: PoolClient) => Promise<T>) {
+    try {
+      return await this.withActor(actorId, work, 'BEGIN ISOLATION LEVEL READ COMMITTED');
+    } catch {
+      throw new Error('Household lifecycle operation failed');
+    }
+  }
+
+  private async withActor<T>(
+    actorId: string, work: (client: PoolClient) => Promise<T>, begin = 'BEGIN',
+  ): Promise<T> {
     const client = await this.pool.connect();
     let canReuse = false;
     try {
-      await client.query('BEGIN');
+      await client.query(begin);
       try {
         await client.query("SELECT pg_catalog.set_config('app.user_id', $1, true)", [actorId]);
         const result = await work(client);

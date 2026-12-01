@@ -83,6 +83,10 @@ In V0.1, the owner issues a single-use invitation for an email address and share
 
 The current owner can transfer ownership directly to another existing member of the same household. The recipient becomes the sole owner and the former owner remains a member. Their roles in other households stay the same.
 
+A member can leave their household, and the owner can remove a member. Access to that household ends when the change commits, including for existing signed-in sessions. Pending invitations to the departing member's address are invalidated. An owner who wants to leave a household that will continue must transfer ownership first.
+
+Household deletion starts with an owner-only request that shows which household will be deleted and issues a single-use confirmation valid for five minutes. A separate confirmation request performs the deletion. A new confirmation replaces the previous one, and transferring ownership invalidates it. This release deletes the household, its memberships and invitations. Account deletion and inventory retention are separate decisions.
+
 ## 5. Congélateurs et emplacements
 
 ### FR-03 — Équipements et structure

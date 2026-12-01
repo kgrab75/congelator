@@ -32,6 +32,8 @@ The same suite exercises [HH-002](https://github.com/kgrab75/congelator/issues/9
 
 For [HH-003](https://github.com/kgrab75/congelator/issues/10), the suite verifies role changes, cross-household denial, runtime permissions and rollback when promotion fails after demotion. It holds a transfer open, observes a competing transfer and an invitation wait for its lock, then confirms both requests are refused after the original owner loses the role. A separate runtime transaction with a `REPEATABLE READ` snapshot taken before the transfer also waits and then fails with a serialization error.
 
+For [HH-004](https://github.com/kgrab75/congelator/issues/11), the suite reuses session cookies after removal, departure and confirmed deletion to verify revocation and access to other households. It checks confirmation expiry, replacement, ownership changes, replay and transaction rollback. Observed PostgreSQL lock waits cover invitation redemption during removal and confirmation during transfer. An invitation fixture changed while a request waits must still match the household whose lock the request acquires.
+
 ## Cas critiques minimum
 
 ```typescript

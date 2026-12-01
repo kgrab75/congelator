@@ -1,10 +1,11 @@
 import {
-  BadRequestException, Body, Controller, ForbiddenException, Get, Header, HttpCode, Inject, Module,
+  BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Header, HttpCode, Inject, Module,
   NotFoundException, Param, ParseUUIDPipe, Post, Req, UnauthorizedException,
 } from '@nestjs/common';
 import type { DynamicModule } from '@nestjs/common';
 import type { Request } from 'express';
 import type { Pool } from 'pg';
+import { HouseholdLifecycle } from '../application/household-lifecycle.js';
 import { Households } from '../application/households.js';
 import { Invitations } from '../application/invitations.js';
 import { InvalidHouseholdName } from '../domain/household-name.js';
@@ -38,6 +39,7 @@ class HouseholdsController {
   constructor(
     private readonly households: Households,
     private readonly invitations: Invitations,
+    private readonly lifecycle: HouseholdLifecycle,
     @Inject(accessToken) private readonly access: HouseholdAccess,
   ) {}
 
@@ -109,6 +111,48 @@ class HouseholdsController {
     return membership;
   }
 
+  @Post(':id/member-removal')
+  @HttpCode(204)
+  async removeMember(@Req() request: Request, @Param('id') id: string, @Body() body: unknown) {
+    const actor = await this.requireMutationActor(request, 'Membership removal requires the app origin');
+    const householdId = await this.parseHouseholdId(id);
+    try {
+      const result = await this.lifecycle.removeMember(actor, householdId, onlyField(body, 'memberUserId'));
+      if (result !== 'ended') throw new NotFoundException();
+    } catch (error) {
+      if (error instanceof InvalidOwnershipRecipient) throw new BadRequestException(error.message);
+      throw error;
+    }
+  }
+
+  @Post(':id/leave')
+  @HttpCode(204)
+  async leave(@Req() request: Request, @Param('id') id: string) {
+    const actor = await this.requireMutationActor(request, 'Membership departure requires the app origin');
+    const result = await this.lifecycle.leave(actor, await this.parseHouseholdId(id));
+    if (result === 'transfer_required') throw new ConflictException('Transfer ownership before leaving the household');
+    if (result !== 'ended') throw new NotFoundException();
+  }
+
+  @Post(':id/deletion-confirmation')
+  @Header('Cache-Control', 'no-store')
+  async prepareDeletion(@Req() request: Request, @Param('id') id: string) {
+    const actor = await this.requireMutationActor(request, 'Deletion confirmation requires the app origin');
+    const confirmation = await this.lifecycle.prepareDeletion(actor, await this.parseHouseholdId(id));
+    if (!confirmation) throw new NotFoundException();
+    return confirmation;
+  }
+
+  @Post(':id/deletion')
+  @HttpCode(204)
+  @Header('Cache-Control', 'no-store')
+  async deleteHousehold(@Req() request: Request, @Param('id') id: string, @Body() body: unknown) {
+    const actor = await this.requireMutationActor(request, 'Household deletion requires the app origin');
+    if (!await this.lifecycle.confirmDeletion(actor, await this.parseHouseholdId(id), onlyField(body, 'code'))) {
+      throw new NotFoundException();
+    }
+  }
+
   private async parseHouseholdId(id: string) {
     const householdId = await this.parseId.transform(id, { type: 'param' });
     if (!householdId) throw new BadRequestException('Provide a household UUID');
@@ -138,6 +182,7 @@ export class HouseholdsModule {
       providers: [
         { provide: Households, useValue: new Households(store) },
         { provide: Invitations, useValue: new Invitations(store, invitationCodes) },
+        { provide: HouseholdLifecycle, useValue: new HouseholdLifecycle(store, invitationCodes) },
         { provide: accessToken, useValue: { origin, resolveActor } satisfies HouseholdAccess },
       ],
     };

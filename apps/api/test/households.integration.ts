@@ -103,7 +103,7 @@ beforeAll(async () => {
     .start();
   const endpoint = { host: db.getHost(), port: db.getPort() };
   await migrateAuth({ ...endpoint, migratorPassword, bootstrapPassword });
-  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(3);
+  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(4);
   expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toEqual([]);
   bootstrap = new Client({
     ...endpoint, database: 'congelator', user: 'congelator_bootstrap', password: bootstrapPassword,
@@ -706,4 +706,262 @@ it('rejects invitation issuance from an ownership snapshot older than the transf
   expect((await bootstrap.query(
     'SELECT 1 FROM app.invitation WHERE household_id = $1 AND email = $2', [home.id, email],
   )).rowCount).toBe(0);
+});
+
+function lifecycleRequest(
+  householdId: string, operation: string, cookie: string | undefined, body: unknown = {},
+  requestOrigin: string | null = origin, signal?: AbortSignal,
+) {
+  return request(`/${householdId}/${operation}`, cookie, body, requestOrigin, signal);
+}
+
+async function prepareDeletion(home: HouseholdMembership, cookie = ownerCookie) {
+  const response = await lifecycleRequest(home.id, 'deletion-confirmation', cookie);
+  expect(response.status).toBe(201);
+  expect(response.headers.get('cache-control')).toBe('no-store');
+  const confirmation = await response.json() as { name: string; code: string; expiresAt: string };
+  expect(confirmation.name).toBe(home.name);
+  expect(confirmation.code).toMatch(/^[a-zA-Z0-9_-]{43}$/);
+  return confirmation;
+}
+
+async function expectRevoked(householdId: string, cookie: string) {
+  const list = await request('', cookie);
+  expect(list.status).toBe(200);
+  const households = await list.json() as HouseholdMembership[];
+  expect(households.some(({ id }) => id === householdId)).toBe(false);
+  expect((await request(`/${householdId}`, cookie)).status).toBe(404);
+  return households;
+}
+
+it('allows only owners to remove a member and revokes access on the same session', async () => {
+  const home = await create('Remove a member');
+  const other = await create('Other membership');
+  await addMember(home.id);
+  await addMember(other.id);
+  const pending = await invite(home.id);
+  const removal = { memberUserId: users[1].id };
+  expect((await lifecycleRequest(home.id, 'member-removal', undefined, removal)).status).toBe(401);
+  expect((await lifecycleRequest(home.id, 'member-removal', ownerCookie, removal, null)).status).toBe(403);
+  expect((await lifecycleRequest(home.id, 'member-removal', memberCookie, { memberUserId: users[0].id })).status).toBe(404);
+  expect((await lifecycleRequest(home.id, 'member-removal', outsiderCookie, removal)).status).toBe(404);
+  expect((await lifecycleRequest(home.id, 'member-removal', ownerCookie, { memberUserId: users[2].id })).status).toBe(404);
+  expect((await lifecycleRequest(home.id, 'member-removal', ownerCookie, { memberUserId: users[0].id })).status).toBe(400);
+
+  expect((await lifecycleRequest(home.id, 'member-removal', ownerCookie, removal)).status).toBe(204);
+  expect((await expectRevoked(home.id, memberCookie))).toContainEqual({ ...other, role: 'MEMBER' });
+  expect((await acceptInvitation(pending.code)).status).toBe(404);
+  expect(await membershipRoles(home.id)).toEqual([{ user_id: users[0].id, role: 'OWNER' }]);
+  expect((await lifecycleRequest(home.id, 'member-removal', ownerCookie, removal)).status).toBe(404);
+  await addMember(home.id);
+});
+
+it('allows self-departure only for a member and invalidates their existing invitation', async () => {
+  const home = await create('Leave a household');
+  await addMember(home.id);
+  const pending = await invite(home.id);
+  expect((await lifecycleRequest(home.id, 'leave', outsiderCookie)).status).toBe(404);
+  expect((await lifecycleRequest(home.id, 'leave', ownerCookie)).status).toBe(409);
+  expect((await lifecycleRequest(home.id, 'leave', memberCookie)).status).toBe(204);
+  await expectRevoked(home.id, memberCookie);
+  expect((await acceptInvitation(pending.code)).status).toBe(404);
+  expect((await lifecycleRequest(home.id, 'leave', memberCookie)).status).toBe(404);
+  expect(await membershipRoles(home.id)).toEqual([{ user_id: users[0].id, role: 'OWNER' }]);
+
+  await addMember(home.id);
+  expect((await transferOwnership(home.id)).status).toBe(204);
+  expect((await lifecycleRequest(home.id, 'leave', ownerCookie)).status).toBe(204);
+  await expectRevoked(home.id, ownerCookie);
+  expect(await membershipRoles(home.id)).toEqual([{ user_id: users[1].id, role: 'OWNER' }]);
+});
+
+it('deletes only the confirmed household and revokes every membership and invitation', async () => {
+  const home = await create('Confirm household deletion');
+  const other = await create('Keep other household');
+  await addMember(home.id);
+  await addMember(other.id);
+  const pending = await invite(home.id, users[2].email);
+  expect((await lifecycleRequest(home.id, 'deletion-confirmation', memberCookie)).status).toBe(404);
+  expect((await lifecycleRequest(home.id, 'deletion-confirmation', ownerCookie, {}, null)).status).toBe(403);
+  const replaced = await prepareDeletion(home);
+  const { code, expiresAt } = await prepareDeletion(home);
+  expect(Date.parse(expiresAt) - Date.now()).toBeGreaterThan(290_000);
+  expect(Date.parse(expiresAt) - Date.now()).toBeLessThanOrEqual(300_000);
+  expect((await bootstrap.query(
+    'SELECT owner_id, code_hash, expires_at FROM app.household_deletion_confirmation WHERE household_id = $1', [home.id],
+  )).rows).toEqual([{ owner_id: users[0].id, code_hash: digest(code), expires_at: new Date(expiresAt) }]);
+  const confirm = { code };
+  expect((await lifecycleRequest(home.id, 'deletion', undefined, confirm)).status).toBe(401);
+  expect((await lifecycleRequest(home.id, 'deletion', ownerCookie, confirm, 'https://other.example.test')).status).toBe(403);
+  expect((await lifecycleRequest(home.id, 'deletion', ownerCookie)).status).toBe(404);
+  expect((await lifecycleRequest(home.id, 'deletion', ownerCookie, { code: replaced.code })).status).toBe(404);
+  expect((await lifecycleRequest(other.id, 'deletion', ownerCookie, confirm)).status).toBe(404);
+  expect((await lifecycleRequest(home.id, 'deletion', memberCookie, confirm)).status).toBe(404);
+  expect((await lifecycleRequest(home.id, 'deletion', outsiderCookie, confirm)).status).toBe(404);
+  const deleted = await lifecycleRequest(home.id, 'deletion', ownerCookie, confirm);
+  expect(deleted.status).toBe(204);
+  expect(deleted.headers.get('cache-control')).toBe('no-store');
+  for (const [table, column] of [
+    ['household', 'id'], ['membership', 'household_id'], ['invitation', 'household_id'],
+    ['household_deletion_confirmation', 'household_id'],
+  ]) {
+    expect((await bootstrap.query(`SELECT 1 FROM app.${table} WHERE ${column} = $1`, [home.id])).rowCount).toBe(0);
+  }
+  expect((await lifecycleRequest(home.id, 'deletion', ownerCookie, confirm)).status).toBe(404);
+  expect((await acceptInvitation(pending.code, outsiderCookie)).status).toBe(404);
+  expect(await expectRevoked(home.id, ownerCookie)).toContainEqual(other);
+  expect(await expectRevoked(home.id, memberCookie)).toContainEqual({ ...other, role: 'MEMBER' });
+});
+
+it('rejects expired confirmations and invalidates confirmation even when ownership returns', async () => {
+  const home = await create('Invalidate deletion confirmation');
+  await addMember(home.id);
+  const expired = await prepareDeletion(home);
+  await bootstrap.query(
+    "UPDATE app.household_deletion_confirmation SET expires_at = clock_timestamp() - interval '1 second' WHERE household_id = $1",
+    [home.id],
+  );
+  expect((await lifecycleRequest(home.id, 'deletion', ownerCookie, { code: expired.code })).status).toBe(404);
+  const firstOwner = await prepareDeletion(home);
+  expect((await transferOwnership(home.id)).status).toBe(204);
+  expect((await lifecycleRequest(home.id, 'deletion', memberCookie, { code: firstOwner.code })).status).toBe(404);
+  expect((await transferOwnership(home.id, users[0].id, memberCookie)).status).toBe(204);
+  expect((await lifecycleRequest(home.id, 'deletion', ownerCookie, { code: firstOwner.code })).status).toBe(404);
+  expect(await membershipRoles(home.id)).toEqual([
+    { user_id: users[1].id, role: 'MEMBER' },
+    { user_id: users[0].id, role: 'OWNER' },
+  ]);
+  expect((await bootstrap.query(
+    'SELECT 1 FROM app.household_deletion_confirmation WHERE household_id = $1', [home.id],
+  )).rowCount).toBe(0);
+});
+
+it('preserves the household, confirmation and memberships when the final deletion fails', async () => {
+  const home = await create('Rollback household deletion');
+  await addMember(home.id);
+  await invite(home.id, users[2].email);
+  const initial = await membershipRoles(home.id);
+  const { code } = await prepareDeletion(home);
+  await bootstrap.query(`
+    CREATE FUNCTION app.test_fail_household_deletion() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      RAISE EXCEPTION 'Synthetic household deletion failure';
+    END;
+    $$;
+  `);
+  try {
+    await bootstrap.query(`
+      CREATE TRIGGER test_fail_household_deletion BEFORE DELETE ON app.household
+      FOR EACH ROW EXECUTE FUNCTION app.test_fail_household_deletion();
+    `);
+    const failed = await lifecycleRequest(home.id, 'deletion', ownerCookie, { code });
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toMatchObject({ message: 'Internal server error' });
+    expect(await membershipRoles(home.id)).toEqual(initial);
+    expect((await bootstrap.query('SELECT 1 FROM app.invitation WHERE household_id = $1', [home.id])).rowCount).toBe(2);
+    expect((await request(`/${home.id}`, ownerCookie)).status).toBe(200);
+  } finally {
+    await bootstrap.query(`
+      DROP TRIGGER IF EXISTS test_fail_household_deletion ON app.household;
+      DROP FUNCTION app.test_fail_household_deletion();
+    `);
+  }
+  expect((await lifecycleRequest(home.id, 'deletion', ownerCookie, { code })).status).toBe(204);
+});
+
+it('serializes removal with redemption of a previously issued invitation', async () => {
+  const home = await create('Remove while accepting');
+  await addMember(home.id);
+  const pending = await invite(home.id);
+  const abort = new AbortController();
+  let accepting: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query('SELECT app.end_household_membership($1, $2) AS result', [
+        home.id, users[1].id,
+      ])).rows).toEqual([{ result: 'ended' }]);
+      accepting = request('/invitations/accept', memberCookie, { code: pending.code }, origin, abort.signal);
+      void accepting.catch(() => undefined);
+      await waitForBlockedQuery(pid, 'SELECT app.accept_invitation($1) AS household_id');
+    });
+    expect((await accepting)?.status).toBe(404);
+  } finally {
+    abort.abort();
+  }
+  await expectRevoked(home.id, memberCookie);
+  expect(await membershipRoles(home.id)).toEqual([{ user_id: users[0].id, role: 'OWNER' }]);
+});
+
+it('keeps acceptance bound to the household locked during scope discovery', async () => {
+  const home = await create('Original invitation household');
+  const other = await create('Different invitation household');
+  const { code } = await invite(home.id);
+  const abort = new AbortController();
+  let accepting: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query('SELECT name FROM app.prepare_household_deletion($1, $2)', [
+        home.id, digest('test confirmation'),
+      ])).rows).toEqual([{ name: home.name }]);
+      accepting = request('/invitations/accept', memberCookie, { code }, origin, abort.signal);
+      void accepting.catch(() => undefined);
+      await waitForBlockedQuery(pid, 'SELECT app.accept_invitation($1) AS household_id');
+      const changed = await bootstrap.query(
+        'UPDATE app.invitation SET household_id = $1 WHERE household_id = $2 AND email = $3',
+        [other.id, home.id, users[1].email],
+      );
+      expect(changed.rowCount).toBe(1);
+    });
+    expect((await accepting)?.status).toBe(404);
+  } finally {
+    abort.abort();
+  }
+  await expectRevoked(home.id, memberCookie);
+  await expectRevoked(other.id, memberCookie);
+});
+
+it('uses fresh owner state when deletion confirmation competes with transfer', async () => {
+  const home = await create('Delete while transferring ownership');
+  await addMember(home.id);
+  const { code } = await prepareDeletion(home);
+  const abort = new AbortController();
+  let deleting: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query(transferSql, [home.id, users[1].id])).rows).toEqual([{ transferred: true }]);
+      deleting = lifecycleRequest(home.id, 'deletion', ownerCookie, { code }, origin, abort.signal);
+      void deleting.catch(() => undefined);
+      await waitForBlockedQuery(pid, 'SELECT app.delete_household($1, $2) AS deleted');
+    });
+    expect((await deleting)?.status).toBe(404);
+  } finally {
+    abort.abort();
+  }
+  expect(await membershipRoles(home.id)).toEqual([
+    { user_id: users[1].id, role: 'OWNER' },
+    { user_id: users[0].id, role: 'MEMBER' },
+  ]);
+});
+
+it('keeps confirmations and internal mutations inaccessible to the runtime role', async () => {
+  const home = await create('Lifecycle database privileges');
+  expect((await bootstrap.query(`
+    SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class
+    WHERE oid = 'app.household_deletion_confirmation'::regclass
+  `)).rows).toEqual([{ relrowsecurity: true, relforcerowsecurity: true }]);
+  await expect(runtime.query('SELECT code_hash FROM app.household_deletion_confirmation')).rejects.toMatchObject({ code: '42501' });
+  await expect(runtime.query('DELETE FROM app.membership WHERE household_id = $1', [home.id])).rejects.toMatchObject({ code: '42501' });
+  await expect(runtime.query('DELETE FROM app.household WHERE id = $1', [home.id])).rejects.toMatchObject({ code: '42501' });
+  await expect(runtime.query('SELECT app.transfer_ownership_internal($1, $2)', [home.id, users[1].id]))
+    .rejects.toMatchObject({ code: '42501' });
+  await expect(runtime.query('SELECT app.accept_invitation_before_lifecycle($1)', ['a'.repeat(64)]))
+    .rejects.toMatchObject({ code: '42501' });
+  await expect(runtime.query('SELECT app.set_household_lifecycle_scope($1)', [home.id]))
+    .rejects.toMatchObject({ code: '42501' });
+  expect((await runtime.query('SELECT app.delete_household($1, $2) AS deleted', [home.id, 'a'.repeat(64)])).rows)
+    .toEqual([{ deleted: false }]);
+  expect(await membershipRoles(home.id)).toEqual([{ user_id: users[0].id, role: 'OWNER' }]);
 });
