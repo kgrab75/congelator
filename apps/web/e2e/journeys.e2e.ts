@@ -292,7 +292,7 @@ test('installable mobile shell caches static assets while private API and deep l
   await expect(page.getByText('Foyer hors ligne')).toHaveCount(0);
 });
 
-test('private catalog supports creating, finding and editing products', async ({ page }) => {
+test('private catalog and inventory support finding products and retrying an addition', async ({ page }) => {
   await page.goto('/');
   await signIn(page, owner);
   await newHome(page, 'Catalogue maison');
@@ -308,6 +308,7 @@ test('private catalog supports creating, finding and editing products', async ({
   await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
   await expect(page.getByText('Soupe de légumes', { exact: true })).toBeVisible();
   await assertNoAccessibilityViolations(page);
+  await verifyStockRetry(page);
 });
 
 test('catalog waits for its first list before allowing product creation', async ({ page }) => {
@@ -331,3 +332,104 @@ test('catalog waits for its first list before allowing product creation', async 
   finally { release(); }
   await expect(page.getByRole('button', { name: 'Ajouter un produit' })).toBeVisible();
 });
+
+async function verifyStockRetry(page: Page) {
+  await page.getByRole('button', { name: 'Équipements', exact: true }).click();
+  await page.getByLabel('Nom du congélateur').fill('Cuisine');
+  await page.getByLabel('Modèle').selectOption('upright');
+  const freezerCreated = page.waitForResponse((response) => response.request().method() === 'POST'
+    && new URL(response.url()).pathname.endsWith('/freezers'));
+  await page.getByRole('button', { name: 'Ajouter un congélateur' }).click();
+  const freezerResponse = await freezerCreated;
+  expect(freezerResponse.status()).toBe(201);
+  const freezer = await freezerResponse.json() as { id: string; locations: { id: string; name: string }[] };
+  for (const [name, newName] of [['Tiroir 1', 'Tiroir'], ['Tiroir 2', 'Tiroir'], ['Tiroir 3', 'Tiroir [2]']]) {
+    const parent = freezer.locations.find((location) => location.name === name);
+    expect(parent).toBeDefined();
+    const locationUrl = `${freezerResponse.url()}/${freezer.id}/locations`;
+    const headers = { origin: new URL(page.url()).origin };
+    const renamed = await page.request.patch(`${locationUrl}/${parent?.id}`, { headers, data: { name: newName } });
+    expect(renamed.status()).toBe(204);
+    const response = await page.request.post(locationUrl, { headers, data: { parentId: parent?.id, name: 'Panier' } });
+    expect(response.status()).toBe(201);
+  }
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  const location = page.getByLabel('Emplacement', { exact: true });
+  for (const name of ['Tiroir [1]', 'Tiroir [2]', '"Tiroir [2]"']) {
+    await expect(location.locator('option').filter({ hasText: `Cuisine › ${name} › Panier` })).toHaveCount(1);
+  }
+  async function fillAddition(amount: string) {
+    await location.selectOption({ label: 'Cuisine › Tiroir [2] › Panier' });
+    await page.getByLabel('Précision de la quantité').selectOption('EXACT');
+    await page.getByLabel('Quantité', { exact: true }).fill(amount);
+    await page.getByLabel('Unité', { exact: true }).selectOption('kg');
+  }
+  const original = Promise.withResolvers<void>();
+  const latest = Promise.withResolvers<void>();
+  const releaseOriginal = Promise.withResolvers<void>();
+  const abortLatest = Promise.withResolvers<void>();
+  const commands: string[] = [];
+  await page.route('**/api/households/*/stock', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    const { commandId } = route.request().postDataJSON() as { commandId: string };
+    commands.push(commandId);
+    const send = commands.length;
+    const response = await route.fetch();
+    expect(response.status()).toBe(201);
+    if (send === 1) {
+      original.resolve();
+      await releaseOriginal.promise;
+    } else if (send === 3) {
+      latest.resolve();
+      await abortLatest.promise;
+      return route.abort('failed');
+    }
+    await route.fulfill({ response });
+  });
+  const add = page.getByRole('button', { name: 'Ajouter au stock' });
+  const entries = page.getByRole('listitem').filter({ hasText: 'Soupe de légumes' });
+  const stockResponse = (method: string) => page.waitForResponse((response) => response.request().method() === method
+    && new URL(response.url()).pathname.endsWith('/stock'));
+  try {
+    await fillAddition('1,5');
+    await add.click();
+    await original.promise;
+    await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+    await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+    await fillAddition('1,50');
+    const retried = stockResponse('POST');
+    await add.click();
+    expect((await retried).status()).toBe(201);
+    await expect(add).toBeEnabled();
+    await expect(entries).toHaveCount(1);
+    await expect(entries.first()).toContainText('Cuisine › Tiroir [2] › Panier');
+    await expect(entries.first()).toContainText('1.5 kg');
+    expect(commands[1]).toBe(commands[0]);
+
+    await fillAddition('1,5');
+    await add.click();
+    await latest.promise;
+    expect(commands[2]).not.toBe(commands[0]);
+    const refreshed = stockResponse('GET');
+    releaseOriginal.resolve();
+    await refreshed;
+    abortLatest.resolve();
+    await expect(page.getByRole('alert')).toBeVisible();
+    await add.click();
+    await expect(add).toBeEnabled();
+    expect(commands[3]).toBe(commands[2]);
+    await expect(entries).toHaveCount(2);
+  } finally {
+    releaseOriginal.resolve();
+    abortLatest.resolve();
+  }
+  await location.selectOption({ label: 'Cuisine › "Tiroir [2]" › Panier' });
+  await page.getByLabel('Précision de la quantité').selectOption('UNKNOWN');
+  await add.click();
+  await expect(entries).toHaveCount(3);
+  await expect(entries.filter({ hasText: 'Quantité inconnue' })).toContainText('Cuisine › "Tiroir [2]" › Panier');
+  await assertNoAccessibilityViolations(page);
+  await page.getByRole('button', { name: 'Paramètres', exact: true }).click();
+  await page.getByRole('button', { name: 'Supprimer le foyer', exact: true }).click();
+  await expect(page.getByRole('alertdialog')).toContainText('stocks et leur historique seront définitivement supprimés');
+}

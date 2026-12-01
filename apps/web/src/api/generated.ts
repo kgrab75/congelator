@@ -92,6 +92,67 @@ export interface Product {
   name: string;
 }
 
+export type StockUnknownQuantityKind = typeof StockUnknownQuantityKind[keyof typeof StockUnknownQuantityKind];
+
+
+export const StockUnknownQuantityKind = {
+  UNKNOWN: 'UNKNOWN',
+} as const;
+
+export interface StockUnknownQuantity {
+  kind: StockUnknownQuantityKind;
+}
+
+export type StockKnownQuantityKind = typeof StockKnownQuantityKind[keyof typeof StockKnownQuantityKind];
+
+
+export const StockKnownQuantityKind = {
+  EXACT: 'EXACT',
+  ESTIMATED: 'ESTIMATED',
+} as const;
+
+export type StockKnownQuantityUnit = typeof StockKnownQuantityUnit[keyof typeof StockKnownQuantityUnit];
+
+
+export const StockKnownQuantityUnit = {
+  g: 'g',
+  kg: 'kg',
+  ml: 'ml',
+  cl: 'cl',
+  l: 'l',
+  piece: 'piece',
+  unit: 'unit',
+  portion: 'portion',
+  packet: 'packet',
+  box: 'box',
+  bag: 'bag',
+  jar: 'jar',
+} as const;
+
+export interface StockKnownQuantity {
+  kind: StockKnownQuantityKind;
+  value: string;
+  unit: StockKnownQuantityUnit;
+}
+
+export type StockQuantity = StockUnknownQuantity | StockKnownQuantity;
+
+export interface LocationPathSegment {
+  name: string;
+  /** @nullable */
+  ordinal: number | null;
+}
+
+export interface StockEntry {
+  lotId: string;
+  positionId: string;
+  productId: string;
+  freezerId: string;
+  locationId: string;
+  locationPath?: LocationPathSegment[];
+  quantity: StockQuantity;
+}
+
 export type SessionUser = {
   id: string;
   name: string;
@@ -179,6 +240,14 @@ export type CreateProductBody = {
 
 export type RenameProductBody = {
   name: string;
+};
+
+export type AddStockBody = {
+  commandId: string;
+  productId: string;
+  freezerId: string;
+  locationId: string;
+  quantity: StockQuantity;
 };
 
 export type AuthCapabilities200 = {
@@ -1168,6 +1237,87 @@ export const renameProduct = async (householdId: string,
 
   const data: renameProductResponse['data'] = body ? JSON.parse(body) : undefined
   return { data, status: res.status, headers: res.headers } as renameProductResponse
+}
+
+
+
+export type listStockResponse200 = {
+  data: StockEntry[]
+  status: 200
+}
+
+export type listStockResponseSuccess = (listStockResponse200) & {
+  headers: Headers;
+};
+;
+
+export type listStockResponse = (listStockResponseSuccess)
+
+export const getListStockUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/stock`
+}
+
+export const listStock = async (householdId: string, options?: RequestInit): Promise<listStockResponse> => {
+
+  const res = await fetch(getListStockUrl(householdId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: listStockResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as listStockResponse
+}
+
+
+
+export type addStockResponse201 = {
+  data: StockEntry
+  status: 201
+}
+
+export type addStockResponseSuccess = (addStockResponse201) & {
+  headers: Headers;
+};
+;
+
+export type addStockResponse = (addStockResponseSuccess)
+
+export const getAddStockUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/stock`
+}
+
+export const addStock = async (householdId: string,
+    addStockBody: AddStockBody, options?: RequestInit): Promise<addStockResponse> => {
+
+  const res = await fetch(getAddStockUrl(householdId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(addStockBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: addStockResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as addStockResponse
 }
 
 

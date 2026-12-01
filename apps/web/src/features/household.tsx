@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { ArrowLeft, BookOpen, Settings, Snowflake, Users } from 'lucide-react';
+import { ArrowLeft, BookOpen, Package, Settings, Snowflake, Users } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as api from '../api/generated';
@@ -9,11 +9,12 @@ import { RequestError, requestError, result } from '../api/request';
 import { ActionForm, ConfirmDialog, Loading, Notice, Panel } from '../ui/components';
 import { Equipment } from './equipment';
 import { Catalog } from './catalog';
+import { Inventory } from './inventory';
 import { useHouseholdList } from './household-home';
 import { privateOptions, useHouseholdActions } from './private-scope';
 
 type Actions = ReturnType<typeof useHouseholdActions>;
-const sections = { equipment: Snowflake, catalog: BookOpen, members: Users, settings: Settings };
+const sections = { equipment: Snowflake, inventory: Package, catalog: BookOpen, members: Users, settings: Settings };
 type Section = keyof typeof sections;
 
 export function HouseholdScreen({ id, onExit, onSwitch }: {
@@ -38,7 +39,8 @@ export function HouseholdScreen({ id, onExit, onSwitch }: {
   const lostAccess = (choices !== undefined && !membership) || status === 403 || status === 404;
 
   function exit(lost: boolean) {
-    for (const resource of ['household', 'members', 'equipment', 'catalog']) {
+    actions.pendingStockCommands.delete(id);
+    for (const resource of ['household', 'members', 'equipment', 'catalog', 'inventory']) {
       client.removeQueries({ queryKey: [resource, actions.user.id, id] });
     }
     const listKey = ['households', actions.user.id];
@@ -90,7 +92,8 @@ export function HouseholdScreen({ id, onExit, onSwitch }: {
           onClick={() => setSection(name)}><Icon aria-hidden="true" size={18} />{t(name)}</button>;
       })}
     </nav>
-    {section === 'catalog' ? <Catalog householdId={id} actions={actions} />
+    {section === 'inventory' ? <Inventory householdId={id} actions={actions} />
+      : section === 'catalog' ? <Catalog householdId={id} actions={actions} />
       : section === 'settings' ? <HouseholdSettings household={home} actions={actions} onExit={() => exit(false)} />
       : section === 'members' && owner ? <HouseholdMembers id={id} actions={actions} />
         : <Equipment householdId={id} actions={actions} />}

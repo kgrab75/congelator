@@ -6,6 +6,7 @@ import express from 'express';
 import type { RequestHandler } from 'express';
 import { AppModule } from './app.module.js';
 import { authClientIpHeader } from './auth/infrastructure/better-auth.js';
+import { InventoryModule } from './inventory/feature/inventory.module.js';
 import { CatalogModule } from './catalog/feature/catalog.module.js';
 import { FreezersModule } from './freezers/feature/freezers.module.js';
 import { HouseholdsModule } from './households/feature/households.module.js';
@@ -61,7 +62,7 @@ export async function createApp(options?: NestApplicationOptions, auth?: AuthRun
   const module = {
     module: AppModule,
     imports: access ? [
-      HouseholdsModule.register(access), FreezersModule.register(access), CatalogModule.register(access),
+      HouseholdsModule.register(access), FreezersModule.register(access), CatalogModule.register(access), InventoryModule.register(access),
     ] : [],
     providers: [{
       provide: 'API_SHUTDOWN',

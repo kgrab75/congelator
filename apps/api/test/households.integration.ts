@@ -105,7 +105,7 @@ beforeAll(async () => {
     .start();
   const endpoint = { host: db.getHost(), port: db.getPort() };
   await migrateAuth({ ...endpoint, migratorPassword, bootstrapPassword });
-  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(7);
+  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(8);
   expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toEqual([]);
   bootstrap = new Client({
     ...endpoint, database: 'congelator', user: 'congelator_bootstrap', password: bootstrapPassword,
@@ -1367,4 +1367,108 @@ it('rechecks catalog membership when a write waits for a concurrent revocation',
     expect((await editing)?.status).toBe(404);
   } finally { abort.abort(); }
   expect(await (await request(`/${home.id}/products`, ownerCookie)).json()).toEqual([{ id: product.id, name: 'Existing' }]);
+});
+
+it('adds stock once atomically, enforces tenant isolation and deletes household inventory', async () => {
+  const home = await create('Inventory household');
+  const other = await create('Foreign inventory', outsiderCookie);
+  await addMember(home.id);
+  const freezer = await createFreezer(home.id, { name: 'Stock freezer', template: 'upright' });
+  const locationId = await addLocation(home.id, freezer, 'Basket', freezer.locations[1].id);
+  await addLocation(home.id, freezer, 'Basket', freezer.locations[2].id);
+  const productResponse = await request(`/${home.id}/products`, ownerCookie, { name: 'Soup' });
+  const product = await productResponse.json() as { id: string };
+  const input = { commandId: crypto.randomUUID(), productId: product.id, freezerId: freezer.id,
+    locationId, quantity: { kind: 'EXACT', value: '1.500', unit: 'kg' } };
+  const path = `/${home.id}/stock`;
+  expect((await request(path, outsiderCookie)).status).toBe(404);
+  expect((await request(path, outsiderCookie, input)).status).toBe(404);
+  expect((await request(`/${other.id}/stock`, outsiderCookie, input)).status).toBe(404);
+  expect((await request(path, ownerCookie, input, null)).status).toBe(403);
+  const [first, retry] = await Promise.all([request(path, memberCookie, input), request(path, memberCookie, input)]);
+  expect(first.status).toBe(201);
+  expect(retry.status).toBe(201);
+  const result = await first.json() as { lotId: string; positionId: string; quantity: unknown };
+  expect(await retry.json()).toEqual(result);
+  expect(result.quantity).toEqual({ kind: 'EXACT', value: '1.5', unit: 'kg' });
+  const equivalent = await request(path, memberCookie, { ...input, productId: product.id.toUpperCase(),
+    quantity: { kind: 'EXACT', value: '1.5', unit: 'kg' } });
+  expect(equivalent.status).toBe(201);
+  expect(await equivalent.json()).toEqual(result);
+  expect((await request(path, memberCookie, { ...input, quantity: { kind: 'UNKNOWN' } })).status).toBe(409);
+  const unknown = await request(path, ownerCookie, { ...input, commandId: crypto.randomUUID(), quantity: { kind: 'UNKNOWN' } });
+  expect(unknown.status).toBe(201);
+  const list = await (await request(path, ownerCookie)).json() as { quantity: unknown }[];
+  expect(list).toHaveLength(2);
+  expect(list.map(({ quantity }) => quantity)).toContainEqual({ kind: 'UNKNOWN' });
+  expect(list).toContainEqual({ ...result, locationPath: ['Stock freezer', freezer.locations[1].name, 'Basket']
+    .map((name) => ({ name, ordinal: null })) });
+  const security = await runtime.query(`SELECT relname, relrowsecurity, relforcerowsecurity
+    FROM pg_class WHERE relnamespace = 'app'::regnamespace
+    AND relname IN ('stock_lot', 'stock_position', 'stock_movement', 'stock_command') ORDER BY relname`);
+  expect(security.rows).toEqual(['stock_command', 'stock_lot', 'stock_movement', 'stock_position'].map((relname) => ({
+    relname, relrowsecurity: true, relforcerowsecurity: true,
+  })));
+  for (const [actor, count] of [[users[1].id, 2], [users[2].id, 0]] as const) {
+    await asActor(actor, async (client) => {
+      expect((await client.query('SELECT id FROM app.stock_lot WHERE household_id = $1', [home.id])).rowCount).toBe(count);
+      expect((await client.query('SELECT id FROM app.stock_position WHERE household_id = $1', [home.id])).rowCount).toBe(count);
+    });
+  }
+  for (const table of ['stock_lot', 'stock_position', 'stock_movement', 'stock_command']) {
+    expect((await bootstrap.query(`SELECT 1 FROM app.${table} WHERE household_id = $1`, [home.id])).rowCount).toBe(2);
+  }
+  const movement = await bootstrap.query('SELECT actor_id, operation, source, details FROM app.stock_movement WHERE household_id = $1 AND lot_id = $2', [home.id, result.lotId]);
+  expect(movement.rows).toEqual([expect.objectContaining({ actor_id: users[1].id, operation: 'ADD', source: 'MANUAL', details: expect.objectContaining({ locationId: input.locationId }) })]);
+  expect((await runtime.query('SELECT id FROM app.stock_lot')).rows).toEqual([]);
+  await expect(runtime.query('UPDATE app.stock_movement SET details = $1', ['{}'])).rejects.toMatchObject({ code: '42501' });
+  const remove = await request(`${freezerPath(home.id, freezer)}/locations/${input.locationId}`, ownerCookie, undefined, origin, undefined, 'DELETE');
+  expect(remove.status).toBe(409);
+  const { code } = await prepareDeletion(home);
+  expect((await lifecycleRequest(home.id, 'deletion', ownerCookie, { code })).status).toBe(204);
+  for (const table of ['stock_lot', 'stock_position', 'stock_movement', 'stock_command', 'household_product']) {
+    expect((await bootstrap.query(`SELECT 1 FROM app.${table} WHERE household_id = $1`, [home.id])).rowCount).toBe(0);
+  }
+});
+
+it('rolls back stock state when recording the movement fails', async () => {
+  const home = await create('Failed stock movement');
+  const freezer = await createFreezer(home.id, { name: 'Freezer' });
+  const product = await (await request(`/${home.id}/products`, ownerCookie, { name: 'Soup' })).json() as { id: string };
+  const input = { commandId: crypto.randomUUID(), productId: product.id, freezerId: freezer.id,
+    locationId: freezer.rootLocationId, quantity: { kind: 'UNKNOWN' } };
+  await bootstrap.query(`CREATE FUNCTION app.test_fail_stock_movement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic failure'; END $$;
+    CREATE TRIGGER test_fail_stock_movement BEFORE INSERT ON app.stock_movement FOR EACH ROW EXECUTE FUNCTION app.test_fail_stock_movement()`);
+  try {
+    expect((await request(`/${home.id}/stock`, ownerCookie, input)).status).toBe(500);
+    for (const table of ['stock_lot', 'stock_position', 'stock_movement', 'stock_command']) {
+      expect((await bootstrap.query(`SELECT 1 FROM app.${table} WHERE household_id = $1`, [home.id])).rowCount).toBe(0);
+    }
+  } finally {
+    await bootstrap.query('DROP TRIGGER test_fail_stock_movement ON app.stock_movement; DROP FUNCTION app.test_fail_stock_movement()');
+  }
+  expect((await request(`/${home.id}/stock`, ownerCookie, input)).status).toBe(201);
+});
+
+it('rechecks stock authorization after a concurrent membership revocation', async () => {
+  const home = await create('Inventory revocation race');
+  await addMember(home.id);
+  const freezer = await createFreezer(home.id, { name: 'Freezer' });
+  const product = await (await request(`/${home.id}/products`, ownerCookie, { name: 'Soup' })).json() as { id: string };
+  const input = { commandId: crypto.randomUUID(), productId: product.id, freezerId: freezer.id,
+    locationId: freezer.rootLocationId, quantity: { kind: 'UNKNOWN' } };
+  const abort = new AbortController();
+  let adding: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query('SELECT app.end_household_membership($1, $2) AS result', [home.id, users[1].id])).rows)
+        .toEqual([{ result: 'ended' }]);
+      adding = request(`/${home.id}/stock`, memberCookie, input, origin, abort.signal);
+      void adding.catch(() => undefined);
+      await waitForBlockedQuery(pid, 'SELECT app.add_stock($1, $2, $3::jsonb) AS result');
+    });
+    expect((await adding)?.status).toBe(404);
+  } finally { abort.abort(); }
+  expect(await (await request(`/${home.id}/stock`, ownerCookie)).json()).toEqual([]);
 });

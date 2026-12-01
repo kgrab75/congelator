@@ -9,6 +9,8 @@ import { Migration20261201000400 } from './household-migrations/Migration2026120
 
 import { Migration20261201000500 } from './household-migrations/Migration20261201000500.ts';
 
+import { Migration20261201000600 } from './household-migrations/Migration20261201000600.ts';
+
 export async function migrateHouseholds(
   { host, port, password }: { host: string; port: number; password: string },
 ) {
@@ -19,7 +21,7 @@ export async function migrateHouseholds(
       tableName: 'poc_migrations.household_migrations',
       migrationsList: [
         Migration20261130000200, Migration20261201000000, Migration20261201000100, Migration20261201000200,
-        Migration20261201000300, Migration20261201000400, Migration20261201000500,
+        Migration20261201000300, Migration20261201000400, Migration20261201000500, Migration20261201000600,
       ],
       disableForeignKeys: false,
       transactional: true,

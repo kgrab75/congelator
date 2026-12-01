@@ -61,14 +61,22 @@ export class PostgresFreezerStore implements FreezerStore {
         ],
       );
       return result;
+    }, (error): ChangeResult | undefined => {
+      if (command.kind === 'removeLocation' && typeof error === 'object' && error !== null
+        && 'code' in error && error.code === '23503'
+        && 'constraint' in error && error.constraint === 'stock_position_location') {
+        return { status: 'conflict' };
+      }
     });
   }
 
-  private async edit<T>(actor: string, work: (client: PoolClient) => Promise<T>) {
+  private async edit<T>(actor: string, work: (client: PoolClient) => Promise<T>, recover?: (error: unknown) => T | undefined) {
     try {
       return await withDatabaseActor(this.pool, actor, work, 'BEGIN ISOLATION LEVEL READ COMMITTED');
-    } catch {
-      throw new Error('Freezer structure operation failed');
+    } catch (error) {
+      const recovered = recover?.(error);
+      if (recovered !== undefined) return recovered;
+      throw new Error('Freezer structure operation failed', { cause: error });
     }
   }
 
