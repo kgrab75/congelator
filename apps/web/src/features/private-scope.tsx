@@ -7,6 +7,7 @@ import { RequestError, requestOptions, result } from '../api/request';
 interface PrivateScope {
   user: SessionUser;
   signal: AbortSignal;
+  pendingStockCommands: Map<string, Map<string, string>>;
   refreshSession(): Promise<void>;
 }
 
@@ -19,14 +20,19 @@ export function newQueryClient() {
 export function PrivateWorkspace({
   user, refreshSession, children,
 }: Pick<PrivateScope, 'user' | 'refreshSession'> & { children: ReactNode }) {
-  const [scope] = useState(() => ({ client: newQueryClient(), abort: new AbortController() }));
+  const [scope] = useState(() => ({
+    client: newQueryClient(), abort: new AbortController(), pendingStockCommands: new Map<string, Map<string, string>>(),
+  }));
   useEffect(() => () => {
     scope.abort.abort();
     void scope.client.cancelQueries();
     scope.client.clear();
+    scope.pendingStockCommands.clear();
   }, [scope]);
   return <QueryClientProvider client={scope.client}>
-    <privateScope.Provider value={{ user, refreshSession, signal: scope.abort.signal }}>{children}</privateScope.Provider>
+    <privateScope.Provider value={{ user, refreshSession, signal: scope.abort.signal, pendingStockCommands: scope.pendingStockCommands }}>
+      {children}
+    </privateScope.Provider>
   </QueryClientProvider>;
 }
 
