@@ -92,6 +92,86 @@ export interface Product {
   name: string;
 }
 
+export type StockMoveInputOperation = typeof StockMoveInputOperation[keyof typeof StockMoveInputOperation];
+
+
+export const StockMoveInputOperation = {
+  MOVE: 'MOVE',
+} as const;
+
+export interface StockMoveInput {
+  commandId: string;
+  positionId: string;
+  sourceFreezerId: string;
+  sourceLocationId: string;
+  operation: StockMoveInputOperation;
+  freezerId: string;
+  locationId: string;
+}
+
+export type StockWithdrawalInputOperation = typeof StockWithdrawalInputOperation[keyof typeof StockWithdrawalInputOperation];
+
+
+export const StockWithdrawalInputOperation = {
+  CONSUME: 'CONSUME',
+  DISCARD: 'DISCARD',
+  THAW: 'THAW',
+} as const;
+
+export type StockMeasuredWithdrawalKind = typeof StockMeasuredWithdrawalKind[keyof typeof StockMeasuredWithdrawalKind];
+
+
+export const StockMeasuredWithdrawalKind = {
+  MEASURED: 'MEASURED',
+} as const;
+
+export type StockMeasuredWithdrawalUnit = typeof StockMeasuredWithdrawalUnit[keyof typeof StockMeasuredWithdrawalUnit];
+
+
+export const StockMeasuredWithdrawalUnit = {
+  g: 'g',
+  kg: 'kg',
+  ml: 'ml',
+  cl: 'cl',
+  l: 'l',
+  piece: 'piece',
+  unit: 'unit',
+  portion: 'portion',
+  packet: 'packet',
+  box: 'box',
+  bag: 'bag',
+  jar: 'jar',
+} as const;
+
+export interface StockMeasuredWithdrawal {
+  kind: StockMeasuredWithdrawalKind;
+  value: string;
+  unit: StockMeasuredWithdrawalUnit;
+}
+
+export type StockOtherWithdrawalKind = typeof StockOtherWithdrawalKind[keyof typeof StockOtherWithdrawalKind];
+
+
+export const StockOtherWithdrawalKind = {
+  ALL: 'ALL',
+  UNMEASURED: 'UNMEASURED',
+} as const;
+
+export interface StockOtherWithdrawal {
+  kind: StockOtherWithdrawalKind;
+}
+
+export type StockWithdrawalAmount = StockMeasuredWithdrawal | StockOtherWithdrawal;
+
+export interface StockWithdrawalInput {
+  commandId: string;
+  positionId: string;
+  sourceFreezerId: string;
+  sourceLocationId: string;
+  operation: StockWithdrawalInputOperation;
+  amount: StockWithdrawalAmount;
+}
+
 export type StockUnknownQuantityKind = typeof StockUnknownQuantityKind[keyof typeof StockUnknownQuantityKind];
 
 
@@ -1318,6 +1398,47 @@ export const addStock = async (householdId: string,
 
   const data: addStockResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as addStockResponse
+}
+
+
+
+export type changeStockResponse204 = {
+  data: void
+  status: 204
+}
+
+export type changeStockResponseSuccess = (changeStockResponse204) & {
+  headers: Headers;
+};
+;
+
+export type changeStockResponse = (changeStockResponseSuccess)
+
+export const getChangeStockUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/stock/changes`
+}
+
+export const changeStock = async (householdId: string,
+    stockMoveInputStockWithdrawalInput: StockMoveInput | StockWithdrawalInput, options?: RequestInit): Promise<changeStockResponse> => {
+
+  const res = await fetch(getChangeStockUrl(householdId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(stockMoveInputStockWithdrawalInput)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: changeStockResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as changeStockResponse
 }
 
 

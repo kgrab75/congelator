@@ -4,9 +4,9 @@ import type { Request } from 'express';
 import type { FreezerFeatureOptions } from '../../freezers/feature/freezers.module.js';
 import { jsonOperation, schemaRef } from '../../http/public-contract.js';
 import { Inventory } from '../application/inventory.js';
-import { InvalidStock } from '../domain/stock.js';
+import { InvalidStock, withdrawalOperations } from '../domain/stock.js';
 import { PostgresInventoryStore } from '../infrastructure/postgres-inventory-store.js';
-import { addStockInput, stockList } from './inventory-contract.js';
+import { addStockInput, changeStockInput, stockList } from './inventory-contract.js';
 
 const token = Symbol('InventoryAccess');
 @Controller('api/households/:householdId/stock')
@@ -40,6 +40,37 @@ class InventoryController {
       return result.stock;
     } catch (error) { if (error instanceof InvalidStock) throw new BadRequestException(error.message); throw error; }
   }
+  @Post('changes')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('changeStock', 204, undefined, changeStockInput)
+  async change(@Req() request: Request, @Param('householdId') id: string, @Body() body: unknown) {
+    const actor = await this.actor(request, true);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new BadRequestException();
+    const input = body as Record<string, unknown>;
+    const keys = Object.keys(input).sort().join(',');
+    const reason = withdrawalOperations.find((value) => value === input.operation);
+    if (input.operation === 'MOVE'
+      ? keys !== 'commandId,freezerId,locationId,operation,positionId,sourceFreezerId,sourceLocationId'
+      : !reason || keys !== 'amount,commandId,operation,positionId,sourceFreezerId,sourceLocationId') throw new BadRequestException();
+
+    const selection = {
+      positionId: await this.uuid(input.positionId), sourceFreezerId: await this.uuid(input.sourceFreezerId),
+      sourceLocationId: await this.uuid(input.sourceLocationId),
+    };
+    const householdId = await this.uuid(id);
+    const commandId = await this.uuid(input.commandId);
+    try {
+      const result = await this.inventory.change(actor, householdId, commandId, reason
+        ? { ...selection, operation: reason, amount: input.amount }
+        : { ...selection, operation: 'MOVE', freezerId: await this.uuid(input.freezerId), locationId: await this.uuid(input.locationId) });
+      if (result.status === 'unavailable') throw new NotFoundException();
+      if (result.status === 'conflict') throw new ConflictException();
+    } catch (error) {
+      if (error instanceof InvalidStock) throw new BadRequestException(error.message);
+      throw error;
+    }
+  }
+
   private async uuid(value: unknown) {
     if (typeof value !== 'string') throw new BadRequestException();
     const id = await this.parseUuid.transform(value, { type: 'param' });

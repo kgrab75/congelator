@@ -105,7 +105,7 @@ beforeAll(async () => {
     .start();
   const endpoint = { host: db.getHost(), port: db.getPort() };
   await migrateAuth({ ...endpoint, migratorPassword, bootstrapPassword });
-  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(8);
+  expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toHaveLength(9);
   expect(await migrateHouseholds({ ...endpoint, password: migratorPassword })).toEqual([]);
   bootstrap = new Client({
     ...endpoint, database: 'congelator', user: 'congelator_bootstrap', password: bootstrapPassword,
@@ -1471,4 +1471,151 @@ it('rechecks stock authorization after a concurrent membership revocation', asyn
     expect((await adding)?.status).toBe(404);
   } finally { abort.abort(); }
   expect(await (await request(`/${home.id}/stock`, ownerCookie)).json()).toEqual([]);
+});
+
+const changeStockSql = 'SELECT app.change_stock($1, $2, $3::jsonb, $4::jsonb) AS result';
+
+async function stockForChanges(quantity: { kind: 'UNKNOWN' } | { kind: 'EXACT' | 'ESTIMATED'; value: string; unit: string }) {
+  const home = await create('Stock changes');
+  const freezer = await createFreezer(home.id, { name: 'Source freezer' });
+  const locationId = await addLocation(home.id, freezer, 'Source', freezer.rootLocationId);
+  const addedProduct = await request(`/${home.id}/products`, ownerCookie, { name: 'Soup' });
+  expect(addedProduct.status).toBe(201);
+  const product = await addedProduct.json() as { id: string };
+  const path = `/${home.id}/stock`;
+  const addedStock = await request(path, ownerCookie, {
+    commandId: crypto.randomUUID(), productId: product.id, freezerId: freezer.id, locationId, quantity,
+  });
+  expect(addedStock.status).toBe(201);
+  const stock = await addedStock.json() as { lotId: string; positionId: string; productId: string; quantity: unknown };
+  const selection = { positionId: stock.positionId, sourceFreezerId: freezer.id, sourceLocationId: locationId };
+  return { home, product, freezer, locationId, path, stock, selection };
+}
+
+it('serializes competing withdrawals and replays a thaw without decrementing twice', async () => {
+  const { home, product, freezer, locationId, path, stock, selection } = await stockForChanges({ kind: 'ESTIMATED', value: '1', unit: 'kg' });
+  const changes = `${path}/changes`;
+  const thaw = { ...selection, commandId: crypto.randomUUID(), operation: 'THAW', amount: { kind: 'MEASURED', value: '0.6', unit: 'kg' } };
+  const discard = { ...thaw, commandId: crypto.randomUUID(), operation: 'DISCARD' };
+  const abort = new AbortController();
+  let competing: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      const { commandId, ...payload } = thaw;
+      const after = { freezerId: freezer.id, locationId, quantity: { kind: 'ESTIMATED', value: '0.4', unit: 'kg' } };
+      expect((await client.query(changeStockSql, [home.id, commandId, payload, after])).rows).toEqual([{ result: { status: 'applied' } }]);
+      competing = request(changes, ownerCookie, discard, origin, abort.signal);
+      void competing.catch(() => undefined);
+      await waitForBlockedQuery(pid, changeStockSql);
+    });
+    expect((await competing)?.status).toBe(409);
+  } finally { abort.abort(); }
+  expect((await request(changes, ownerCookie, { ...thaw, amount: { ...thaw.amount, value: '0.6000' } })).status).toBe(204);
+  expect((await request(changes, ownerCookie, { ...thaw, operation: 'CONSUME' })).status).toBe(409);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({
+    ...stock, quantity: { kind: 'ESTIMATED', value: '0.4', unit: 'kg' },
+  })]);
+  const exhaust = { ...selection, commandId: crypto.randomUUID(), operation: 'CONSUME', amount: { kind: 'ALL' } };
+  expect((await request(changes, ownerCookie, exhaust)).status).toBe(204);
+  expect((await request(changes, ownerCookie, exhaust)).status).toBe(204);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([]);
+  expect((await request(locationPath(home.id, freezer, locationId), ownerCookie, undefined, origin, undefined, 'DELETE')).status).toBe(204);
+  expect(await (await request(`/${home.id}/products`, ownerCookie)).json()).toEqual([product]);
+  const history = await bootstrap.query(
+    'SELECT operation, position_id, details FROM app.stock_movement WHERE household_id = $1 AND lot_id = $2 ORDER BY id', [home.id, stock.lotId],
+  );
+  expect(history.rows).toEqual([
+    expect.objectContaining({ operation: 'ADD', position_id: stock.positionId }),
+    expect.objectContaining({ operation: 'THAW', position_id: stock.positionId, details: {
+      amount: thaw.amount, before: { freezerId: freezer.id, locationId, quantity: stock.quantity },
+      after: { freezerId: freezer.id, locationId, quantity: { kind: 'ESTIMATED', value: '0.4', unit: 'kg' } },
+    } }),
+    expect.objectContaining({ operation: 'CONSUME', position_id: stock.positionId,
+      details: expect.objectContaining({ after: null }) }),
+  ]);
+});
+
+it('preserves unknown stock while moving it and serializes moves with location removal in either order', async () => {
+  const { home, path, stock, selection } = await stockForChanges({ kind: 'UNKNOWN' });
+  const freezer = await createFreezer(home.id, { name: 'Destination freezer' });
+  const target = await addLocation(home.id, freezer, 'Destination', freezer.rootLocationId);
+  const disappearing = await addLocation(home.id, freezer, 'To be removed', freezer.rootLocationId);
+  const changes = `${path}/changes`;
+  const partial = { ...selection, commandId: crypto.randomUUID(), operation: 'DISCARD', amount: { kind: 'UNMEASURED' } };
+  expect((await request(changes, ownerCookie, partial)).status).toBe(204);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining(stock)]);
+
+  const move = { ...selection, operation: 'MOVE', freezerId: freezer.id, locationId: target };
+  const commandId = crypto.randomUUID();
+  const after = { freezerId: freezer.id, locationId: target, quantity: { kind: 'UNKNOWN' } };
+  const abort = new AbortController();
+  let removing: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query(changeStockSql, [home.id, commandId, move, after])).rows).toEqual([{ result: { status: 'applied' } }]);
+      removing = request(locationPath(home.id, freezer, target), ownerCookie, undefined, origin, abort.signal, 'DELETE');
+      void removing.catch(() => undefined);
+      await waitForBlockedQuery(pid, freezerChangeSql);
+    });
+    expect((await removing)?.status).toBe(409);
+
+    let moving: Promise<Response> | undefined;
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query(freezerChangeSql, [home.id, freezer.id, 'removeLocation', disappearing, null, null])).rows)
+        .toEqual([{ result: { status: 'done' } }]);
+      moving = request(changes, ownerCookie, {
+        ...move, commandId: crypto.randomUUID(), sourceFreezerId: freezer.id, sourceLocationId: target, locationId: disappearing,
+      }, origin, abort.signal);
+      void moving.catch(() => undefined);
+      await waitForBlockedQuery(pid, changeStockSql);
+    });
+    expect((await moving)?.status).toBe(404);
+  } finally { abort.abort(); }
+  expect((await request(changes, ownerCookie, { ...move, commandId })).status).toBe(204);
+  expect((await request(changes, ownerCookie, { ...partial, commandId: crypto.randomUUID() })).status).toBe(409);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({ ...stock, ...after })]);
+});
+
+it('rolls back a withdrawal and refuses unauthorized changes or replays even with a known command', async () => {
+  const { home, path, stock, selection } = await stockForChanges({ kind: 'EXACT', value: '2', unit: 'piece' });
+  const foreign = await create('Foreign stock changes', outsiderCookie);
+  await addMember(home.id);
+  const changes = `${path}/changes`;
+  const command = { ...selection, commandId: crypto.randomUUID(), operation: 'THAW', amount: { kind: 'MEASURED', value: '1', unit: 'piece' } };
+  expect((await request(changes, outsiderCookie, command)).status).toBe(404);
+  expect((await request(`/${foreign.id}/stock/changes`, outsiderCookie, command)).status).toBe(404);
+  expect((await request(changes, memberCookie, command, null)).status).toBe(403);
+  await bootstrap.query(`CREATE FUNCTION app.test_fail_stock_change() RETURNS trigger LANGUAGE plpgsql
+    AS $$ BEGIN RAISE EXCEPTION 'synthetic failure'; END $$;
+    CREATE TRIGGER test_fail_stock_change BEFORE INSERT ON app.stock_command FOR EACH ROW EXECUTE FUNCTION app.test_fail_stock_change()`);
+  try {
+    expect((await request(changes, memberCookie, command)).status).toBe(500);
+    expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining(stock)]);
+    expect((await bootstrap.query('SELECT operation FROM app.stock_movement WHERE household_id = $1', [home.id])).rows).toEqual([{ operation: 'ADD' }]);
+    expect((await bootstrap.query('SELECT 1 FROM app.stock_command WHERE household_id = $1 AND command_id = $2', [home.id, command.commandId])).rowCount).toBe(0);
+    expect((await bootstrap.query('SELECT version FROM app.stock_lot WHERE household_id = $1 AND id = $2', [home.id, stock.lotId])).rows)
+      .toEqual([{ version: 1 }]);
+  } finally {
+    await bootstrap.query('DROP TRIGGER test_fail_stock_change ON app.stock_command; DROP FUNCTION app.test_fail_stock_change()');
+  }
+  expect((await request(changes, memberCookie, command)).status).toBe(204);
+  const abort = new AbortController();
+  let replay: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query('SELECT app.end_household_membership($1, $2) AS result', [home.id, users[1].id])).rows)
+        .toEqual([{ result: 'ended' }]);
+      replay = request(changes, memberCookie, command, origin, abort.signal);
+      void replay.catch(() => undefined);
+      await waitForBlockedQuery(pid, changeStockSql);
+    });
+    expect((await replay)?.status).toBe(404);
+  } finally { abort.abort(); }
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({
+    ...stock, quantity: { kind: 'EXACT', value: '1', unit: 'piece' },
+  })]);
 });

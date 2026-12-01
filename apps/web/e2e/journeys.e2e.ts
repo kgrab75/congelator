@@ -292,7 +292,7 @@ test('installable mobile shell caches static assets while private API and deep l
   await expect(page.getByText('Foyer hors ligne')).toHaveCount(0);
 });
 
-test('private catalog and inventory support finding products and retrying an addition', async ({ page }) => {
+test('finds catalog products, retries stock commands and changes selected stock', async ({ page }) => {
   await page.goto('/');
   await signIn(page, owner);
   await newHome(page, 'Catalogue maison');
@@ -309,6 +309,7 @@ test('private catalog and inventory support finding products and retrying an add
   await expect(page.getByText('Soupe de légumes', { exact: true })).toBeVisible();
   await assertNoAccessibilityViolations(page);
   await verifyStockRetry(page);
+  await verifyStockChanges(page);
 });
 
 test('catalog waits for its first list before allowing product creation', async ({ page }) => {
@@ -432,4 +433,154 @@ async function verifyStockRetry(page: Page) {
   await page.getByRole('button', { name: 'Paramètres', exact: true }).click();
   await page.getByRole('button', { name: 'Supprimer le foyer', exact: true }).click();
   await expect(page.getByRole('alertdialog')).toContainText('stocks et leur historique seront définitivement supprimés');
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Annuler' }).click();
+  await page.unroute('**/api/households/*/stock');
+}
+
+async function verifyStockChanges(page: Page) {
+  await page.getByRole('link', { name: 'Mes foyers' }).click();
+  await newHome(page, 'Retraits de stock');
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await page.getByLabel('Nom du produit').fill('Compote');
+  await page.getByRole('button', { name: 'Ajouter un produit' }).click();
+  await expect(page.getByText('Compote', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Équipements', exact: true }).click();
+  await page.getByLabel('Nom du congélateur').fill('Cuisine');
+  await page.getByLabel('Modèle').selectOption('upright');
+  await page.getByRole('button', { name: 'Ajouter un congélateur' }).click();
+  await expect(page.getByText('Cuisine', { exact: true }).first()).toBeVisible();
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  const addition = page.getByRole('region', { name: 'Inventaire' });
+  const entries = addition.getByRole('listitem');
+  const location = addition.getByLabel('Emplacement', { exact: true });
+  const changes = page.getByRole('region', { name: 'Retirer ou déplacer un stock' });
+  const source = changes.getByLabel('Lot et emplacement de départ');
+  const action = changes.getByLabel('Action sur le stock');
+  const amount = changes.getByLabel('Quantité à retirer');
+
+  await location.selectOption({ label: 'Cuisine › Tiroir 1' });
+  await addition.getByLabel('Précision de la quantité').selectOption('EXACT');
+  await addition.getByLabel('Quantité', { exact: true }).fill('2');
+  await addition.getByRole('button', { name: 'Ajouter au stock' }).click();
+  await expect(entries).toHaveCount(1);
+  await expect(source.locator('option:checked')).toHaveText('Cuisine › Tiroir 1 · 2 pièce');
+  await location.selectOption({ label: 'Cuisine › Tiroir 2' });
+  await addition.getByLabel('Précision de la quantité').selectOption('UNKNOWN');
+  await addition.getByRole('button', { name: 'Ajouter au stock' }).click();
+  await expect(entries).toHaveCount(2);
+  await expect(source).toHaveValue('');
+  await expect(action).toHaveCount(0);
+  const stockUrl = new URL(`/api${new URL(page.url()).pathname}/stock`, page.url());
+  const initial = await page.request.get(stockUrl.href);
+  expect(initial.status()).toBe(200);
+  const items = await initial.json() as { positionId: string; freezerId: string; locationId: string }[];
+  const movedLocation = await location.locator('option', { hasText: 'Tiroir 3' }).getAttribute('value');
+  const knownPosition = await source.locator('option', { hasText: '2 pièce' }).getAttribute('value');
+  const original = items.find(({ positionId }) => positionId === knownPosition);
+  if (!original || !movedLocation) throw new Error('Expected the known lot and destination');
+  await source.selectOption(original.positionId);
+  await action.selectOption('CONSUME');
+  await amount.selectOption('ALL');
+  await expect(changes.getByRole('button', { name: 'Consommer' })).toBeVisible();
+
+  const moved = await page.request.post(`${stockUrl.href}/changes`, {
+    headers: { origin: stockUrl.origin },
+    data: {
+      commandId: crypto.randomUUID(), positionId: original.positionId,
+      sourceFreezerId: original.freezerId, sourceLocationId: original.locationId,
+      operation: 'MOVE', freezerId: original.freezerId, locationId: movedLocation,
+    },
+  });
+  expect(moved.status()).toBe(204);
+  await refreshInventoryInPlace(page);
+  await expect(source.locator('option:checked')).toHaveText('Cuisine › Tiroir 3 · 2 pièce');
+  await expect(action).toHaveValue('');
+  await expect(changes.getByRole('button', { name: 'Consommer' })).toHaveCount(0);
+
+  await action.selectOption('THAW');
+  await amount.selectOption('MEASURED');
+  await changes.getByLabel('Quantité retirée (pièce)').fill('1');
+  await changes.getByRole('button', { name: 'Sortir pour décongélation' }).click();
+  await expect(entries.filter({ hasText: 'Tiroir 3' })).toContainText('1 pièce');
+  await expect(changes.getByRole('status')).toContainText('Modification enregistrée');
+
+  const requests: unknown[] = [];
+  await page.route('**/api/households/*/stock/changes', async (route) => {
+    requests.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    expect(response.status()).toBe(204);
+    if (requests.length === 1) return route.abort('failed');
+    await route.fulfill({ response });
+  });
+
+  await source.selectOption({ label: 'Cuisine › Tiroir 3 · 1 pièce' });
+  await action.selectOption('CONSUME');
+  await amount.selectOption('ALL');
+  await changes.getByRole('button', { name: 'Consommer' }).click();
+  await expect(changes.getByRole('alert')).toBeVisible();
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  await expect(entries).toHaveCount(1);
+  await expect(entries.first()).toContainText('Cuisine › Tiroir 2 · Quantité inconnue');
+  await expect(changes.getByRole('button', { name: 'Consommer' })).toHaveCount(0);
+  await changes.getByRole('button', { name: 'Réessayer cette action' }).click();
+  await expect(changes.getByRole('status')).toContainText('Modification enregistrée');
+  expect(requests[1]).toEqual(requests[0]);
+  await expect(source.locator('option:checked')).toHaveText('Cuisine › Tiroir 2 · Quantité inconnue');
+
+  await action.selectOption('DISCARD');
+  await amount.selectOption('UNMEASURED');
+  await changes.getByRole('button', { name: 'Jeter' }).click();
+  await expect(changes.getByRole('status')).toContainText('Modification enregistrée');
+  await expect(entries.first()).toContainText('Quantité inconnue');
+
+  await action.selectOption('MOVE');
+  await changes.getByLabel('Congélateur de destination').selectOption({ label: 'Cuisine' });
+  await changes.getByLabel('Emplacement de destination').selectOption({ label: 'Cuisine › Tiroir 3' });
+  await changes.getByRole('button', { name: 'Déplacer le stock' }).click();
+  await expect(entries.first()).toContainText('Cuisine › Tiroir 3 · Quantité inconnue');
+  await expect(changes.getByRole('status')).toContainText('Modification enregistrée');
+
+  const newStock = page.waitForResponse((response) =>
+    response.request().method() === 'POST' && response.url() === stockUrl.href);
+  await location.selectOption({ label: 'Cuisine › Tiroir 1' });
+  await addition.getByRole('button', { name: 'Ajouter au stock' }).click();
+  const added = await newStock;
+  expect(added.status()).toBe(201);
+  const addedPosition = await added.json() as { positionId: string; freezerId: string; locationId: string };
+  await expect(entries).toHaveCount(2);
+  await source.selectOption(addedPosition.positionId);
+  await action.selectOption('DISCARD');
+  await amount.selectOption('ALL');
+  await expect(changes.getByRole('button', { name: 'Jeter' })).toBeVisible();
+
+  const exhausted = await page.request.post(`${stockUrl.href}/changes`, {
+    headers: { origin: stockUrl.origin },
+    data: {
+      commandId: crypto.randomUUID(), positionId: addedPosition.positionId,
+      sourceFreezerId: addedPosition.freezerId, sourceLocationId: addedPosition.locationId,
+      operation: 'DISCARD', amount: { kind: 'ALL' },
+    },
+  });
+  expect(exhausted.status()).toBe(204);
+  await refreshInventoryInPlace(page);
+  await expect(entries).toHaveCount(1);
+  await expect(source.locator('option:checked')).toHaveText('Cuisine › Tiroir 3 · Quantité inconnue');
+  await expect(action).toHaveValue('');
+  await expect(changes.getByRole('button', { name: 'Jeter' })).toHaveCount(0);
+  await assertNoAccessibilityViolations(page);
+}
+
+
+async function refreshInventoryInPlace(page: Page) {
+  const refreshed = page.waitForResponse((response) =>
+    response.request().method() === 'GET' && new URL(response.url()).pathname.endsWith('/stock'));
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    window.dispatchEvent(new Event('visibilitychange'));
+    Reflect.deleteProperty(document, 'visibilityState');
+    window.dispatchEvent(new Event('visibilitychange'));
+  });
+  expect((await refreshed).status()).toBe(200);
 }

@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
-import type { AddResult, InventoryStore, StockEntry } from '../application/inventory.js';
-import type { StockAdded } from '../domain/stock.js';
+import type { AddResult, ChangeResult, InventoryStore, StockEntry } from '../application/inventory.js';
+import type { PositionCommand, StockAdded, StockPosition, StockPositionChanged } from '../domain/stock.js';
 
 export class PostgresInventoryStore implements InventoryStore {
   constructor(private readonly pool: Pool) {}
@@ -14,6 +14,23 @@ export class PostgresInventoryStore implements InventoryStore {
       return result;
     }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
   }
+  change(actor: string, householdId: string, commandId: string, command: PositionCommand,
+    decide: (before: StockPosition) => StockPositionChanged | null,
+  ): Promise<ChangeResult> {
+    return withDatabaseActor(this.pool, actor, async (client) => {
+      const sql = 'SELECT app.change_stock($1, $2, $3::jsonb, $4::jsonb) AS result';
+      const params = [householdId, commandId, JSON.stringify(command)];
+      const { rows: [{ result }] } = await client.query<{ result: ChangeResult | { status: 'ready'; before: StockPosition } }>(
+        sql, [...params, null],
+      );
+      if (result.status !== 'ready') return result;
+      const event = decide(result.before);
+      if (!event) return { status: 'conflict' };
+      const { rows: [applied] } = await client.query<{ result: ChangeResult }>(sql, [...params, JSON.stringify(event.after)]);
+      return applied.result;
+    }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
+  }
+
   list(actor: string, householdId: string) {
     return withDatabaseActor(this.pool, actor, async (client) => {
       const { rows: [result] } = await client.query<{ stock: StockEntry[] }>(`
