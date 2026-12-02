@@ -181,7 +181,26 @@ export interface CorrectStockInput {
   quantity: StockUnknownQuantity | StockKnownQuantity | null;
 }
 
+export interface UndoStockInput {
+  commandId: string;
+  movementId: string;
+}
+
 export type StockQuantity = StockUnknownQuantity | StockKnownQuantity;
+
+export interface ReconcileMissingInput {
+  commandId: string;
+  movementId: string;
+  /**
+     * @minimum 1
+     * @maximum 2147483647
+     */
+  expectedVersion: number;
+  freezerId: string;
+  locationId: string;
+  quantity: StockQuantity;
+  individualContainer: boolean;
+}
 
 export interface StockHistoryState {
   freezerId: string;
@@ -207,6 +226,7 @@ export const StockHistoryEntryOperation = {
   MOVE: 'MOVE',
   SPLIT: 'SPLIT',
   CORRECT: 'CORRECT',
+  UNDO: 'UNDO',
 } as const;
 
 export type StockHistoryEntrySource = typeof StockHistoryEntrySource[keyof typeof StockHistoryEntrySource];
@@ -319,10 +339,18 @@ export interface StockHistoryEntry {
   source: StockHistoryEntrySource;
   occurredAt: string;
   /** @nullable */
+  reverseOf: string | null;
+  /** @nullable */
+  reconciles: string | null;
+  /** @minimum 1 */
+  lotVersion: number;
+  positionPresent: boolean;
+  /** @nullable */
   before: StockHistoryEntryBefore;
   /** @nullable */
   after: StockHistoryEntryAfter;
   children: StockHistoryChild[];
+  removedChildren: StockHistoryChild[];
   amount?: StockWithdrawalAmount;
 }
 
@@ -2039,6 +2067,88 @@ export const correctStock = async (householdId: string,
 
   const data: correctStockResponse['data'] = body ? JSON.parse(body) : undefined
   return { data, status: res.status, headers: res.headers } as correctStockResponse
+}
+
+
+
+export type undoStockResponse204 = {
+  data: void
+  status: 204
+}
+
+export type undoStockResponseSuccess = (undoStockResponse204) & {
+  headers: Headers;
+};
+;
+
+export type undoStockResponse = (undoStockResponseSuccess)
+
+export const getUndoStockUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/stock/undo`
+}
+
+export const undoStock = async (householdId: string,
+    undoStockInput: UndoStockInput, options?: RequestInit): Promise<undoStockResponse> => {
+
+  const res = await fetch(getUndoStockUrl(householdId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(undoStockInput)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: undoStockResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as undoStockResponse
+}
+
+
+
+export type reconcileMissingStockResponse204 = {
+  data: void
+  status: 204
+}
+
+export type reconcileMissingStockResponseSuccess = (reconcileMissingStockResponse204) & {
+  headers: Headers;
+};
+;
+
+export type reconcileMissingStockResponse = (reconcileMissingStockResponseSuccess)
+
+export const getReconcileMissingStockUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/stock/reconcile-missing`
+}
+
+export const reconcileMissingStock = async (householdId: string,
+    reconcileMissingInput: ReconcileMissingInput, options?: RequestInit): Promise<reconcileMissingStockResponse> => {
+
+  const res = await fetch(getReconcileMissingStockUrl(householdId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(reconcileMissingInput)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: reconcileMissingStockResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as reconcileMissingStockResponse
 }
 
 

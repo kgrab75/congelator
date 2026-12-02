@@ -1,10 +1,33 @@
 import type { Pool } from 'pg';
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
-import type { AddResult, ChangeResult, CorrectStock, EquivalenceScope, InventoryStore, RawHistoryEntry, ScopedEquivalence, SplitStock, StockProjection } from '../application/inventory.js';
-import type { Equivalence, PositionCommand, PositionQuantityContext, Quantity, StockAdded, StockPosition, StockPositionChanged } from '../domain/stock.js';
+import type { AddResult, ChangeResult, CorrectStock, EquivalenceScope, InventoryStore, RawHistoryEntry, ReconcileMissing, ScopedEquivalence, SplitStock, StockProjection } from '../application/inventory.js';
+import type { Equivalence, PositionCommand, PositionQuantityContext, Quantity, StockAdded, StockPosition, StockPositionChanged, UndoSnapshot } from '../domain/stock.js';
 
 export class PostgresInventoryStore implements InventoryStore {
   constructor(private readonly pool: Pool) {}
+  reconcileMissing(actor: string, householdId: string, commandId: string, input: ReconcileMissing) {
+    return withDatabaseActor(this.pool, actor, async (client) => {
+      const { rows: [{ result }] } = await client.query<{ result: ChangeResult }>(
+        'SELECT app.correct_missing_stock($1, $2, $3::jsonb) AS result', [householdId, commandId, JSON.stringify(input)],
+      );
+      return result;
+    }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
+  }
+  undo(actor: string, householdId: string, commandId: string, movementId: string,
+    decide: (before: UndoSnapshot[], after: UndoSnapshot[], version: number, currentVersion: number) => UndoSnapshot[] | null) {
+    return withDatabaseActor(this.pool, actor, async (client) => {
+      const sql = 'SELECT app.undo_stock($1, $2, $3, $4::jsonb) AS result';
+      const args = [householdId, commandId, movementId];
+      const { rows: [{ result }] } = await client.query<{ result: ChangeResult | {
+        status: 'ready'; before: UndoSnapshot[]; after: UndoSnapshot[]; version: number; currentVersion: number;
+      } }>(sql, [...args, null]);
+      if (result.status !== 'ready') return result;
+      const proposed = decide(result.before, result.after, result.version, result.currentVersion);
+      if (!proposed) return { status: 'conflict' as const };
+      const { rows: [applied] } = await client.query<{ result: ChangeResult }>(sql, [...args, JSON.stringify(proposed)]);
+      return applied.result;
+    }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
+  }
   correct(actor: string, householdId: string, commandId: string, input: CorrectStock, decide: (source: StockPosition) => StockPosition | null) {
     return withDatabaseActor(this.pool, actor, async (client) => {
       const sql = 'SELECT app.correct_stock($1, $2, $3::jsonb, $4::jsonb) AS result';

@@ -1,20 +1,23 @@
-import { addStock, changePosition, correctPosition, quantity, splitPosition, stockEquivalence, summarizeStock, withdrawalAmount } from '../domain/stock.js';
-import type { Equivalence, MovePosition, PositionCommand, PositionQuantityContext, Quantity, StockAdded, StockPosition, StockPositionChanged, WithdrawPosition, WithdrawalAmount } from '../domain/stock.js';
+import { addStock, changePosition, correctPosition, quantity, reconcileMissingPosition, splitPosition, stockEquivalence, summarizeStock, undoSnapshots, withdrawalAmount } from '../domain/stock.js';
+import type { Equivalence, MovePosition, PositionCommand, PositionQuantityContext, Quantity, StockAdded, StockPosition, StockPositionChanged, UndoSnapshot, WithdrawPosition, WithdrawalAmount } from '../domain/stock.js';
 export interface AddStock { productId: string; freezerId: string; locationId: string; quantity: Quantity }
 export interface LocationPathSegment { name: string; ordinal: number | null }
 export interface StockEntry extends AddStock { lotId: string; positionId: string; version: number; individualContainer: boolean; locationPath?: LocationPathSegment[] }
 export interface SplitStock { positionId: string; sourceFreezerId: string; sourceLocationId: string; quantities: string[] }
 export interface CorrectStock { positionId: string; expectedVersion: number; quantity: Quantity | null }
+export interface ReconcileMissing { movementId: string; expectedVersion: number; freezerId: string; locationId: string; quantity: Quantity; individualContainer: boolean }
 export interface HistoryState { freezerId: string; locationId: string; quantity: Quantity }
 export interface HistoryChild extends HistoryState { positionId: string }
 export interface RawHistoryEntry {
   id: string; lotId: string; positionId: string; productId: string; actorId: string; operation: string;
   source: string; occurredAt: string;
+  reverseOf: string | null;
+  reconciles: string | null; lotVersion: number; positionPresent: boolean;
   details: { before?: HistoryState | null; after?: HistoryState | null; quantity?: Quantity; freezerId?: string;
-    locationId?: string; amount?: WithdrawalAmount; containers?: HistoryChild[] };
+    locationId?: string; amount?: WithdrawalAmount; containers?: HistoryChild[]; removedContainers?: HistoryChild[] };
 }
 export interface HistoryEntry extends Omit<RawHistoryEntry, 'details'> {
-  before: HistoryState | null; after: HistoryState | null; children: HistoryChild[]; amount?: WithdrawalAmount;
+  before: HistoryState | null; after: HistoryState | null; children: HistoryChild[]; removedChildren: HistoryChild[]; amount?: WithdrawalAmount;
 }
 export type AddResult = { status: 'created'; stock: StockEntry } | { status: 'unavailable' } | { status: 'conflict' };
 export type ChangeResult = { status: 'applied' | 'unavailable' | 'conflict' };
@@ -24,6 +27,9 @@ export type EquivalenceScope = typeof equivalenceScopes[number];
 export interface ScopedEquivalence { scope: EquivalenceScope; targetId: string; rule: Equivalence }
 export interface StockProjection { entry: StockEntry; equivalence?: Equivalence }
 export interface InventoryStore {
+  reconcileMissing(actor: string, householdId: string, commandId: string, input: ReconcileMissing): Promise<ChangeResult>;
+  undo(actor: string, householdId: string, commandId: string, movementId: string,
+    decide: (before: UndoSnapshot[], after: UndoSnapshot[], version: number, currentVersion: number) => UndoSnapshot[] | null): Promise<ChangeResult>;
   correct(actor: string, householdId: string, commandId: string, input: CorrectStock,
     decide: (source: StockPosition) => StockPosition | null): Promise<ChangeResult>;
   history(actor: string, householdId: string): Promise<RawHistoryEntry[] | null>;
@@ -36,6 +42,25 @@ export interface InventoryStore {
 }
 export class Inventory {
   constructor(private readonly store: InventoryStore) {}
+  reconcileMissing(actor: string, householdId: string, commandId: string,
+    input: Omit<ReconcileMissing, 'quantity'> & { quantity: unknown }) {
+    const observed = reconcileMissingPosition(input.freezerId, input.locationId, input.quantity);
+    return this.store.reconcileMissing(actor, householdId, commandId, { ...input, quantity: observed.quantity });
+  }
+  undo(actor: string, householdId: string, commandId: string, movementId: string) {
+    return this.store.undo(actor, householdId, commandId, movementId, (before, after, version, currentVersion) => {
+      const ids = [...new Set([...before, ...after].map((snapshot) => snapshot.positionId))].sort();
+      if (new Set(before.map((snapshot) => snapshot.positionId)).size !== before.length
+        || new Set(after.map((snapshot) => snapshot.positionId)).size !== after.length) return null;
+      const changes = ids.map((positionId) => {
+        const previous = before.find((snapshot) => snapshot.positionId === positionId) ?? null;
+        const current = after.find((snapshot) => snapshot.positionId === positionId) ?? null;
+        return { positionId, before: previous, after: current, current };
+      });
+      const result = undoSnapshots(changes, version, currentVersion);
+      return result ? result.flatMap(({ after: snapshot }) => snapshot ? [snapshot] : []) : null;
+    });
+  }
   correct(actor: string, householdId: string, commandId: string, input: Omit<CorrectStock, 'quantity'> & { quantity: unknown }) {
     const observed = input.quantity === null ? null : quantity(input.quantity);
     const command: CorrectStock = { ...input, quantity: observed };
@@ -51,6 +76,7 @@ export class Inventory {
         ? { freezerId: details.freezerId, locationId: details.locationId, quantity: details.quantity } : null;
       return { ...entry, before: state(details.before), after: state(details.after) ?? added,
         children: (details.containers ?? []).map((child) => ({ positionId: child.positionId, ...state(child)! })),
+        removedChildren: (details.removedContainers ?? []).map((child) => ({ positionId: child.positionId, ...state(child)! })),
         ...(details.amount ? { amount: details.amount } : {}) };
     });
   }

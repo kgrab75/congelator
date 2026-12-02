@@ -71,7 +71,8 @@ describe('fractions of known stock', () => {
 const { Inventory } = await import(new URL('../dist/inventory/application/inventory.js', import.meta.url).href) as typeof import('../src/inventory/application/inventory.js');
 const unusedEquivalences = { listEquivalences: async () => [], setEquivalence: async () => false,
   split: async () => ({ status: 'unavailable' as const }), correct: async () => ({ status: 'unavailable' as const }),
-  history: async () => [] };
+  history: async () => [], undo: async () => ({ status: 'unavailable' as const }),
+  reconcileMissing: async () => ({ status: 'unavailable' as const }) };
 it('normalizes the command and passes its domain event to the transactional port', async () => {
   const calls: unknown[] = [];
   const store = {
@@ -253,4 +254,51 @@ it('normalizes a correction before sending it to the transactional port', async 
     positionId: 'position', expectedVersion: 3, quantity: { kind: 'ESTIMATED', value: '1.500', unit: 'kg' },
   })).toEqual({ status: 'applied' });
   expect(correct).toHaveBeenCalledOnce();
+});
+
+describe('compensating a stock movement', () => {
+  it('restores the recorded positions only when their current states and revision still match', async () => {
+    const stock = await import(new URL('../dist/inventory/domain/stock.js', import.meta.url).href);
+    const before = { freezerId: 'f', locationId: 'l', quantity: { kind: 'EXACT', value: '2', unit: 'piece' } };
+    const after = { ...before, quantity: { ...before.quantity, value: '1' } };
+    const changes = [{ positionId: 'p', before, after, current: after }];
+    expect(stock.undoSnapshots(changes, 3, 3)).toEqual([{ positionId: 'p', after: before }]);
+    expect(stock.undoSnapshots(changes, 3, 4)).toBeNull();
+    expect(stock.undoSnapshots([{ ...changes[0], current: before }], 3, 3)).toBeNull();
+  });
+  it('handles added, removed and split positions together without duplicate IDs', async () => {
+    const stock = await import(new URL('../dist/inventory/domain/stock.js', import.meta.url).href);
+    const position = { freezerId: 'f', locationId: 'l', quantity: { kind: 'UNKNOWN' } };
+    const changes = [{ positionId: 'original', before: position, after: null, current: null },
+      { positionId: 'child', before: null, after: position, current: position }];
+    expect(stock.undoSnapshots(changes, 2, 2)).toEqual([{ positionId: 'original', after: position }, { positionId: 'child', after: null }]);
+    expect(stock.undoSnapshots([...changes, changes[0]], 2, 2)).toBeNull();
+    expect(stock.undoSnapshots([{ positionId: 'unknown', before: position, after: position, current: position }], 2, 2))
+      .toEqual([{ positionId: 'unknown', after: position }]);
+  });
+});
+
+it('prepares compensation through the transactional port with the recorded revision', async () => {
+  const snapshot = { positionId: 'p', freezerId: 'f', locationId: 'l', quantity: { kind: 'UNKNOWN' },
+    initialQuantity: { kind: 'UNKNOWN' }, individualContainer: false } as const;
+  const undo = vi.fn<InventoryStore['undo']>(async (_actor, _home, _id, _movement, decide) => {
+    expect(decide([snapshot], [], 4, 4)).toEqual([snapshot]);
+    expect(decide([snapshot], [], 4, 5)).toBeNull();
+    return { status: 'applied' };
+  });
+  const store = { ...unusedEquivalences, undo, add: async () => ({ status: 'unavailable' as const }),
+    change: async () => ({ status: 'unavailable' as const }), list: async () => [] };
+  expect(await new Inventory(store).undo('actor', 'home', 'command', 'movement')).toEqual({ status: 'applied' });
+  expect(undo).toHaveBeenCalledOnce();
+});
+
+describe('recording an observed position after historical stock is absent', () => {
+  it('creates a new explicit observation, preserving unknown and normalizing known quantities', async () => {
+    const stock = await import(new URL('../dist/inventory/domain/stock.js', import.meta.url).href);
+    expect(stock.reconcileMissingPosition('f', 'l', { kind: 'ESTIMATED', value: '1.500', unit: 'kg' }))
+      .toEqual({ freezerId: 'f', locationId: 'l', quantity: { kind: 'ESTIMATED', value: '1.5', unit: 'kg' } });
+    expect(stock.reconcileMissingPosition('f', 'l', { kind: 'UNKNOWN' }))
+      .toEqual({ freezerId: 'f', locationId: 'l', quantity: { kind: 'UNKNOWN' } });
+    expect(() => stock.reconcileMissingPosition('f', 'l', { kind: 'EXACT', value: '0', unit: 'piece' })).toThrow();
+  });
 });

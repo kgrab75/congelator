@@ -68,6 +68,18 @@ interface PendingCorrection {
   status: 'sending' | 'retry';
   error?: string;
 }
+interface PendingUndo {
+  request: api.UndoStockInput;
+  label: string;
+  status: 'sending' | 'retry';
+  error?: string;
+}
+interface PendingReconcile {
+  request: api.ReconcileMissingInput;
+  label: string;
+  status: 'sending' | 'retry';
+  error?: string;
+}
 
 function normalizeDecimal(value: string) {
   return value.trim().replace(',', '.').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
@@ -103,6 +115,8 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
   const pendingKey = [...prefix, 'pending-change'];
   const pendingSplitKey = [...prefix, 'pending-split'];
   const pendingCorrectionKey = [...prefix, 'pending-correction'];
+  const pendingUndoKey = [...prefix, 'pending-undo'];
+  const pendingReconcileKey = [...prefix, 'pending-reconcile'];
   const { data: pending } = useQuery<PendingStockChange | null>({
     queryKey: pendingKey, initialData: null, enabled: false, gcTime: Infinity,
   });
@@ -111,6 +125,12 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
   });
   const { data: pendingCorrection } = useQuery<PendingCorrection | null>({
     queryKey: pendingCorrectionKey, initialData: null, enabled: false, gcTime: Infinity,
+  });
+  const { data: pendingUndo } = useQuery<PendingUndo | null>({
+    queryKey: pendingUndoKey, initialData: null, enabled: false, gcTime: Infinity,
+  });
+  const { data: pendingReconcile } = useQuery<PendingReconcile | null>({
+    queryKey: pendingReconcileKey, initialData: null, enabled: false, gcTime: Infinity,
   });
   const stock = useQuery({ queryKey: [...prefix, 'stock'], queryFn: ({ signal }) => result(api.listStock(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
   const totals = useQuery({ queryKey: [...prefix, 'totals'], queryFn: ({ signal }) => result(api.listStockTotals(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
@@ -224,6 +244,41 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
     }
     try { await refreshStock(); } finally { updatePending(null); }
   }
+  async function sendUndo(request: api.UndoStockInput, label: string, retry: boolean) {
+    const current = client.getQueryData<PendingUndo | null>(pendingUndoKey);
+    if (retry ? current?.status !== 'retry' || current.request.commandId !== request.commandId : !!current) throw new RequestError(409);
+    client.setQueryData<PendingUndo>(pendingUndoKey, { request, label, status: 'sending' });
+    function updatePending(value: PendingUndo | null) {
+      const current = client.getQueryData<PendingUndo | null>(pendingUndoKey);
+      if (current?.request.commandId === request.commandId) client.setQueryData(pendingUndoKey, value);
+    }
+    try {
+      await actions.run((options) => api.undoStock(householdId, request, options), false);
+    } catch (error) {
+      const rejected = error instanceof RequestError && [400, 404, 409].includes(error.status);
+      updatePending(rejected ? null : { request, label, status: 'retry', error: requestError(error) });
+      if (rejected && error instanceof RequestError && error.status === 409) await refreshStock();
+      throw error;
+    }
+    try { await refreshStock(); } finally { updatePending(null); }
+  }
+  async function sendReconcile(request: api.ReconcileMissingInput, label: string, retry: boolean) {
+    const current = client.getQueryData<PendingReconcile | null>(pendingReconcileKey);
+    if (retry ? current?.status !== 'retry' || current.request.commandId !== request.commandId : !!current) throw new RequestError(409);
+    client.setQueryData<PendingReconcile>(pendingReconcileKey, { request, label, status: 'sending' });
+    function updatePending(value: PendingReconcile | null) {
+      const current = client.getQueryData<PendingReconcile | null>(pendingReconcileKey);
+      if (current?.request.commandId === request.commandId) client.setQueryData(pendingReconcileKey, value);
+    }
+    try { await actions.run((options) => api.reconcileMissingStock(householdId, request, options), false); }
+    catch (error) {
+      const rejected = error instanceof RequestError && [400, 404, 409].includes(error.status);
+      updatePending(rejected ? null : { request, label, status: 'retry', error: requestError(error) });
+      if (rejected && error instanceof RequestError && error.status === 409) await refreshStock();
+      throw error;
+    }
+    try { await refreshStock(); } finally { updatePending(null); }
+  }
   return <div className="panels"><Panel title={t('inventory')}>
     {stock.data.length === 0 ? <p className="muted">{t('emptyInventory')}</p> : <ul>
       {stock.data.map((item) => <li key={item.positionId}>
@@ -281,7 +336,12 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
       save={(source, quantity) => sendCorrection({ positionId: source.positionId, expectedVersion: source.version,
         quantity, commandId: crypto.randomUUID() }, [productNames.get(source.productId), stockLabel.get(source.positionId)].filter(Boolean).join(' · '), false)}
       retry={(command) => sendCorrection(command.request, command.sourceLabel, true)} />
-    {history.data && <StockHistory entries={history.data} products={products.data} stock={stock.data} format={formatQuantity} />}
+    {history.data && <StockHistory entries={history.data} products={products.data} stock={stock.data} format={formatQuantity}
+      householdId={householdId} actions={actions} freezers={availableFreezers} freezerLabels={freezerLabels}
+      pending={pendingUndo} undo={(movementId, label) => sendUndo({ movementId, commandId: crypto.randomUUID() }, label, false)}
+      retry={(command) => sendUndo(command.request, command.label, true)} pendingReconcile={pendingReconcile}
+      reconcile={(input, label) => sendReconcile({ ...input, commandId: crypto.randomUUID() }, label, false)}
+      retryReconcile={(command) => sendReconcile(command.request, command.label, true)} />}
     {products.data.length > 0 && equivalences.data && <StockEquivalences
       products={products.data} stock={stock.data} labels={stockLabel} rules={equivalences.data}
       save={async (scope, target, rule) => {
@@ -346,11 +406,21 @@ function CorrectStock({ stock, products, labels, save, pending, retry }: {
   </Panel>;
 }
 
-function StockHistory({ entries, products, stock, format }: {
+function StockHistory({ entries, products, stock, format, pending, undo, retry, householdId, actions,
+  freezers, freezerLabels, pendingReconcile, reconcile, retryReconcile }: {
   entries: api.StockHistoryEntry[]; products: Product[]; stock: StockEntry[]; format(quantity: StockQuantity): string;
+  pending: PendingUndo | null; undo(movementId: string, label: string): Promise<void>; retry(command: PendingUndo): Promise<void>;
+  householdId: string; actions: Actions; freezers: Freezer[]; freezerLabels: Map<string, string>; pendingReconcile: PendingReconcile | null;
+  reconcile(input: Omit<api.ReconcileMissingInput, 'commandId'>, label: string): Promise<void>; retryReconcile(command: PendingReconcile): Promise<void>;
 }) {
   const { t } = useTranslation();
+  const [undoError, setUndoError] = useState('');
+  const [done, setDone] = useState(false);
+  const [selectedMissing, setSelectedMissing] = useState<api.StockHistoryEntry | null>(null);
+  const errorMessage = (error: unknown) => error instanceof RequestError && error.status === 409 ? t('undoConflict') : requestError(error);
   const names = new Map(products.map(({ id, name }) => [id, name]));
+  const undone = new Set(entries.flatMap((entry) => entry.reverseOf ? [entry.reverseOf] : []));
+  const reconciled = new Set(entries.flatMap((entry) => entry.reconciles && !undone.has(entry.id) ? [entry.reconciles] : []));
   const describe = (state: api.StockHistoryState | null) => {
     if (!state) return t('historyAbsent');
     const path = stock.find((item) => item.locationId === state.locationId && item.freezerId === state.freezerId)?.locationPath;
@@ -363,6 +433,17 @@ function StockHistory({ entries, products, stock, format }: {
     return t(value.kind);
   }
   return <Panel title={t('stockHistory')}>
+    <p>{t('undoHelp')}</p>
+    {done && <Notice>{t('success')}</Notice>}
+    {pending && <><p>{t('undoPending', { label: pending.label })}</p>
+      {pending.status === 'retry' && <><Notice error>{undoError || pending.error}</Notice>
+        <button type="button" className="button" onClick={() => {
+          setUndoError(''); setDone(false);
+          void retry(pending).then(() => setDone(true)).catch((error: unknown) => setUndoError(errorMessage(error)));
+        }}>{t('stockRetry')}</button></>}
+      {pending.status === 'sending' && <Loading />}
+    </>}
+    {!pending && undoError && <Notice error>{undoError}</Notice>}
     {!entries.length ? <p>{t('historyEmpty')}</p> : <ol>{entries.map((entry) => <li key={entry.id}>
       <strong>{t(`historyOperation_${entry.operation}`)}</strong>{' · '}{new Intl.DateTimeFormat('fr-FR', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(entry.occurredAt))}
       {' · '}{names.get(entry.productId) ?? t('unavailable')} · {t('historyActor', { id: entry.actorId })} · {t('historyManual')}
@@ -370,8 +451,85 @@ function StockHistory({ entries, products, stock, format }: {
       <div>{t('historyBefore')}: {describe(entry.before)} · {t('historyAfter')}: {describe(entry.after)}</div>
       {entry.amount && <div>{t('historyAmount')}: {amount(entry.amount)}</div>}
       {entry.children.map((child) => <div key={child.positionId}>{t('stockContainerId', { id: child.positionId })}: {describe(child)}</div>)}
+      {entry.removedChildren.map((child) => <div key={child.positionId}>{t('undoRemovedContainer', { id: child.positionId })}: {describe(child)}</div>)}
+      {entry.reverseOf && <div>{t('undoOriginal', { id: entry.reverseOf })}</div>}
+      {entry.reconciles && <div>{t('reconcileOriginal', { id: entry.reconciles })}</div>}
+      {undone.has(entry.id) && <div>{t('undoAlreadyApplied')}</div>}
+      {entry.operation !== 'UNDO' && !undone.has(entry.id) && <button type="button" className="button button-secondary"
+        disabled={Boolean(pending)} onClick={() => {
+          setUndoError(''); setDone(false);
+          const label = `${t(`historyOperation_${entry.operation}`)} · ${names.get(entry.productId) ?? t('unavailable')}`;
+          void undo(entry.id, label).then(() => setDone(true)).catch((error: unknown) => setUndoError(errorMessage(error)));
+        }}>{t('undoAction')}</button>}
+      {!entry.positionPresent && entry.after === null && ['CONSUME', 'DISCARD', 'THAW', 'CORRECT'].includes(entry.operation)
+        && !undone.has(entry.id) && !reconciled.has(entry.id) && <button type="button" className="button button-secondary"
+          disabled={Boolean(pendingReconcile)} onClick={() => setSelectedMissing(entry)}>{t('reconcileSelect')}</button>}
     </li>)}</ol>}
+    <ReconcileMissing householdId={householdId} actions={actions} selected={selectedMissing} products={products}
+      freezers={freezers} freezerLabels={freezerLabels} pending={pendingReconcile} save={reconcile} retry={retryReconcile}
+      close={() => setSelectedMissing(null)} />
   </Panel>;
+}
+
+function ReconcileMissing({ householdId, actions, selected, products, freezers, freezerLabels, pending, save, retry, close }: {
+  householdId: string; actions: Actions; selected: api.StockHistoryEntry | null; products: Product[]; freezers: Freezer[];
+  freezerLabels: Map<string, string>; pending: PendingReconcile | null;
+  save(input: Omit<api.ReconcileMissingInput, 'commandId'>, label: string): Promise<void>;
+  retry(command: PendingReconcile): Promise<void>; close(): void;
+}) {
+  const { t } = useTranslation();
+  const [freezerId, setFreezerId] = useState('');
+  const [error, setError] = useState('');
+  const [saved, setSaved] = useState(false);
+  const freezer = freezers.find((item) => item.id === freezerId);
+  const details = useQuery({ queryKey: ['inventory', actions.user.id, householdId, 'freezer', freezer?.id],
+    enabled: Boolean(freezer), queryFn: ({ signal }) => {
+      if (!freezer) throw new Error('Freezer required');
+      return result(api.getFreezer(householdId, freezer.id, privateOptions(actions, signal)));
+    } });
+  if (!selected && !pending && !error && !saved) return null;
+  const label = selected ? [products.find((item) => item.id === selected.productId)?.name, selected.positionId].filter(Boolean).join(' · ') : '';
+  return <div className="form">
+    <h3>{t('reconcileTitle')}</h3>
+    <p>{t('reconcileHelp')}</p>
+    {saved && <Notice>{t('success')}</Notice>}
+    {pending && <><p>{t('reconcilePending', { label: pending.label })}</p>
+      {pending.status === 'retry' && <><Notice error>{error || pending.error}</Notice>
+        <button type="button" className="button" onClick={() => {
+          setError(''); setSaved(false);
+          void retry(pending).then(() => { close(); setSaved(true); }).catch((failure: unknown) => setError(requestError(failure)));
+        }}>{t('stockRetry')}</button></>}
+      {pending.status === 'sending' && <Loading />}
+    </>}
+    {!pending && error && <Notice error>{error}</Notice>}
+    {selected && <>
+      <p>{label}</p>
+      <label className="field">{t('selectFreezer')}<select value={freezer?.id ?? ''} disabled={Boolean(pending)} onChange={(event) => setFreezerId(event.target.value)}>
+        <option value="">{t('stockChoose')}</option>
+        {freezers.map((item) => <option key={item.id} value={item.id}>{freezerLabels.get(item.id)}</option>)}
+      </select></label>
+      {freezer && (details.error ? <Notice error>{requestError(details.error)}</Notice> : !details.data ? <Loading />
+        : <div hidden={Boolean(pending)}><ActionForm key={`${selected.id}:${selected.lotVersion}:${freezer.id}`} disabled={Boolean(pending)}
+          submit={t('stockCorrectionSave')} fields={[
+            { name: 'locationId', label: t('stockLocation'), options: locationOptions(details.data.locations, freezerLabels.get(freezer.id) ?? freezer.name), value: details.data.rootLocationId },
+            { name: 'kind', label: t('quantityKind'), options: ['UNKNOWN', 'EXACT', 'ESTIMATED'].map((value) => ({ value, label: t(value) })), value: 'UNKNOWN' },
+            { name: 'value', label: t('quantityValue'), optional: true },
+            { name: 'unit', label: t('quantityUnit'), options: units.map((value) => ({ value, label: t(`unit_${value}`) })), value: 'piece' },
+            { name: 'container', label: t('reconcileTracking'), options: [{ value: 'false', label: t('reconcileUntracked') }, { value: 'true', label: t('reconcileContainer') }], value: 'false' },
+          ]} onSubmit={async ({ locationId, kind, value, unit, container }) => {
+            const selectedUnit = units.find((item) => item === unit);
+            if (!selectedUnit) throw new RequestError(400);
+            const quantity: StockQuantity = kind === 'UNKNOWN' ? { kind } : { kind: kind === 'ESTIMATED' ? kind : 'EXACT', value: normalizeDecimal(value), unit: selectedUnit };
+            setError(''); setSaved(false);
+            try {
+              await save({ movementId: selected.id, expectedVersion: selected.lotVersion, freezerId: freezer.id,
+                locationId, quantity, individualContainer: container === 'true' }, label);
+              close(); setSaved(true);
+            } catch (failure) { setError(requestError(failure)); throw failure; }
+          }} /></div>)}
+      {!pending && <button type="button" className="button button-secondary" onClick={() => { close(); setError(''); }}>{t('cancel')}</button>}
+    </>}
+  </div>;
 }
 
 function SplitContainers({ stock, products, labels, save, pending, retry }: {

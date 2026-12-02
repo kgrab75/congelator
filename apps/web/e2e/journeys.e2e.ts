@@ -293,7 +293,7 @@ test('installable mobile shell caches static assets while private API and deep l
 });
 
 test('finds catalog products, retries stock commands and changes selected stock', async ({ page }) => {
-  test.setTimeout(60_000);
+  test.setTimeout(90_000);
   await page.goto('/');
   await signIn(page, owner);
   await newHome(page, 'Catalogue maison');
@@ -312,6 +312,7 @@ test('finds catalog products, retries stock commands and changes selected stock'
   await verifyStockRetry(page);
   await verifyStockChanges(page);
   await verifyGlobalCatalog(page);
+  await verifyUndo(page);
 });
 
 test('catalog waits for its first list before allowing product creation', async ({ page }) => {
@@ -770,4 +771,62 @@ async function refreshInventoryInPlace(page: Page) {
     window.dispatchEvent(new Event('visibilitychange'));
   });
   expect((await refreshed).status()).toBe(200);
+}
+
+async function verifyUndo(page: Page) {
+  await page.getByRole('link', { name: 'Mes foyers' }).click();
+  await newHome(page, 'Annulations');
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await page.getByLabel('Nom du produit').fill('Soupe');
+  await page.getByRole('button', { name: 'Ajouter un produit' }).click();
+  await page.getByRole('button', { name: 'Équipements', exact: true }).click();
+  await page.getByLabel('Nom du congélateur').fill('Cuisine');
+  await page.getByLabel('Modèle').selectOption('upright');
+  await page.getByRole('button', { name: 'Ajouter un congélateur' }).click();
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  const inventory = page.getByRole('region', { name: 'Inventaire' });
+  await inventory.getByLabel('Précision de la quantité').selectOption('EXACT');
+  await inventory.getByLabel('Quantité', { exact: true }).fill('2');
+  await inventory.getByRole('button', { name: 'Ajouter au stock' }).click();
+  const changes = page.getByRole('region', { name: 'Retirer ou déplacer un stock' });
+  await changes.getByLabel('Action sur le stock').selectOption('CONSUME');
+  await changes.getByLabel('Quantité à retirer').selectOption('MEASURED');
+  await changes.getByLabel('Quantité retirée').fill('1');
+  await changes.getByRole('button', { name: 'Consommer' }).click();
+  await expect(inventory).toContainText('1 pièce');
+  const history = page.getByRole('region', { name: 'Historique des mouvements' });
+  const consumption = history.getByRole('listitem').filter({ hasText: 'Consommation' });
+  const requests: unknown[] = [];
+  await page.route('**/api/households/*/stock/undo', async (route) => {
+    requests.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    expect(response.status()).toBe(204);
+    if (requests.length === 1) return route.abort('failed');
+    await route.fulfill({ response });
+  });
+  await consumption.getByRole('button', { name: 'Annuler ce mouvement' }).click();
+  await expect(history.getByRole('alert')).toBeVisible();
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  const retryResponse = page.waitForResponse((response) => response.request().method() === 'POST' && response.url().endsWith('/stock/undo'));
+  await history.getByRole('button', { name: 'Réessayer cette action' }).click();
+  expect((await retryResponse).status()).toBe(204);
+  expect(requests[1]).toEqual(requests[0]);
+  await page.unroute('**/api/households/*/stock/undo');
+  await expect(inventory).toContainText('2 pièce');
+  await expect(consumption).toContainText('Mouvement annulé');
+  await expect(history).toContainText('Annulation du mouvement');
+  await changes.getByLabel('Action sur le stock').selectOption('CONSUME');
+  await changes.getByLabel('Quantité à retirer').selectOption('ALL');
+  await changes.getByRole('button', { name: 'Consommer' }).click();
+  await expect(inventory).toContainText('Aucun stock enregistré');
+  const fullRemoval = history.getByRole('listitem').filter({ hasText: 'Consommation' }).first();
+  await fullRemoval.getByRole('button', { name: 'Corriger ce stock absent' }).click();
+  await history.getByRole('combobox', { name: 'Congélateur', exact: true }).selectOption({ label: 'Cuisine' });
+  await history.getByLabel('Précision de la quantité').selectOption('ESTIMATED');
+  await history.getByLabel('Quantité', { exact: true }).fill('3');
+  await history.getByRole('button', { name: 'Enregistrer la correction' }).click();
+  await expect(inventory).toContainText('≈ 3 pièce');
+  await expect(history).toContainText('Correction liée au mouvement');
+  await assertNoAccessibilityViolations(page);
 }

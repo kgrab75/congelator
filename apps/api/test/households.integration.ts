@@ -88,6 +88,7 @@ async function signIn(email: string) {
 }
 
 let stockBeforeInv003: Awaited<ReturnType<typeof stockForChanges>>;
+let legacyRemoval: { path: string; movementId: string; freezerId: string; locationId: string; lotVersion: number };
 
 beforeAll(async () => {
   const bootstrapPassword = randomBytes(24).toString('hex');
@@ -149,8 +150,26 @@ beforeAll(async () => {
     await expect(migrateHouseholds(migrationConnection)).rejects.toThrow('Catalog maintainer role has unsafe memberships');
     expect((await bootstrap.query("SELECT to_regclass('app.global_product') AS catalog")).rows).toEqual([{ catalog: null }]);
   } finally { await bootstrap.query('REVOKE congelator_catalog_maintainer FROM congelator_runtime'); }
-  expect(await migrateHouseholds(migrationConnection)).toHaveLength(3);
+  expect(await migrateHouseholds(migrationConnection, { to: 'Migration20261201001100' })).toHaveLength(3);
+  const legacy = await stockForChanges({ kind: 'EXACT', value: '2', unit: 'packet' });
+  expect((await request(`${legacy.path}/corrections`, ownerCookie, { commandId: crypto.randomUUID(), positionId: legacy.stock.positionId,
+    expectedVersion: 1, quantity: null })).status).toBe(204);
+  expect((await request(`${legacy.path}/equivalences/PRODUCT/${legacy.product.id}`, ownerCookie,
+    { fromUnit: 'packet', toUnit: 'g', value: '250' }, origin, undefined, 'PUT')).status).toBe(204);
+  const { rows: [old] } = await bootstrap.query<{ id: string }>(
+    "SELECT id FROM app.stock_movement WHERE household_id = $1 AND lot_id = $2 AND operation = 'CORRECT'", [legacy.home.id, legacy.stock.lotId],
+  );
+  legacyRemoval = { path: legacy.path, movementId: old.id, freezerId: legacy.freezer.id, locationId: legacy.locationId, lotVersion: 2 };
+  expect(await migrateHouseholds(migrationConnection)).toHaveLength(1);
   expect(await migrateHouseholds(migrationConnection)).toEqual([]);
+});
+
+it('refuses unsafe legacy undo but allows an explicit observed correction linked to its removal', async () => {
+  expect((await request(`${legacyRemoval.path}/undo`, ownerCookie, { commandId: crypto.randomUUID(), movementId: legacyRemoval.movementId })).status).toBe(409);
+  expect((await request(`${legacyRemoval.path}/reconcile-missing`, ownerCookie, { commandId: crypto.randomUUID(),
+    movementId: legacyRemoval.movementId, expectedVersion: legacyRemoval.lotVersion, freezerId: legacyRemoval.freezerId,
+    locationId: legacyRemoval.locationId, quantity: { kind: 'UNKNOWN' }, individualContainer: false })).status).toBe(204);
+  expect(await (await request(legacyRemoval.path, ownerCookie)).json()).toEqual([expect.objectContaining({ quantity: { kind: 'UNKNOWN' } })]);
 });
 
 afterAll(async () => {
@@ -2052,4 +2071,151 @@ it('orders movements by actual application time when an older transaction writes
   });
   const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ operation: string }>;
   expect(history.map((entry) => entry.operation)).toEqual(['CONSUME', 'CORRECT', 'ADD']);
+});
+
+it('compensates a withdrawal once, including for another member, and preserves both movements', async () => {
+  const { home, path, stock, selection } = await stockForChanges({ kind: 'EXACT', value: '2', unit: 'piece' });
+  await addMember(home.id);
+  expect((await request(`${path}/changes`, ownerCookie, { ...selection, commandId: crypto.randomUUID(),
+    operation: 'CONSUME', amount: { kind: 'MEASURED', value: '1', unit: 'piece' } })).status).toBe(204);
+  const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ id: string; operation: string }>;
+  const movement = history.find((entry) => entry.operation === 'CONSUME');
+  expect(movement).toBeDefined();
+  const command = { commandId: crypto.randomUUID(), movementId: movement!.id };
+  expect((await request(`${path}/undo`, outsiderCookie, command)).status).toBe(404);
+  expect((await request(`${path}/undo`, memberCookie, command)).status).toBe(204);
+  expect((await request(`${path}/undo`, memberCookie, command)).status).toBe(204);
+  expect((await request(`${path}/undo`, memberCookie, { ...command, commandId: crypto.randomUUID() })).status).toBe(409);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({ positionId: stock.positionId,
+    quantity: { kind: 'EXACT', value: '2', unit: 'piece' } })]);
+  const result = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ id: string; operation: string; reverseOf: string | null; actorId: string }>;
+  expect(result.filter((entry) => entry.reverseOf === movement!.id)).toEqual([
+    expect.objectContaining({ operation: 'UNDO', actorId: users[1].id }),
+  ]);
+  expect(result.some((entry) => entry.id === movement!.id && entry.operation === 'CONSUME')).toBe(true);
+});
+
+it('rejects compensation when later changes return stock to the same apparent state', async () => {
+  const { path, selection } = await stockForChanges({ kind: 'EXACT', value: '3', unit: 'piece' });
+  const change = { ...selection, commandId: crypto.randomUUID(), operation: 'CONSUME',
+    amount: { kind: 'MEASURED', value: '1', unit: 'piece' } };
+  expect((await request(`${path}/changes`, ownerCookie, change)).status).toBe(204);
+  const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ id: string; operation: string }>;
+  const target = history.find((entry) => entry.operation === 'CONSUME')!;
+  const current = await (await request(path, ownerCookie)).json() as Array<{ positionId: string; version: number }>;
+  expect((await request(`${path}/corrections`, ownerCookie, { commandId: crypto.randomUUID(), positionId: current[0].positionId,
+    expectedVersion: current[0].version, quantity: { kind: 'EXACT', value: '1', unit: 'piece' } })).status).toBe(204);
+  const next = await (await request(path, ownerCookie)).json() as Array<{ positionId: string; version: number }>;
+  expect((await request(`${path}/corrections`, ownerCookie, { commandId: crypto.randomUUID(), positionId: next[0].positionId,
+    expectedVersion: next[0].version, quantity: { kind: 'EXACT', value: '2', unit: 'piece' } })).status).toBe(204);
+  expect((await request(`${path}/undo`, ownerCookie, { commandId: crypto.randomUUID(), movementId: target.id })).status).toBe(409);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({ quantity: { kind: 'EXACT', value: '2', unit: 'piece' } })]);
+});
+
+it('undoes an unmeasured partial withdrawal without inventing a quantity', async () => {
+  const { path, selection } = await stockForChanges({ kind: 'UNKNOWN' });
+  expect((await request(`${path}/changes`, ownerCookie, { ...selection, commandId: crypto.randomUUID(),
+    operation: 'CONSUME', amount: { kind: 'UNMEASURED' } })).status).toBe(204);
+  const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ id: string; operation: string }>;
+  const target = history.find((entry) => entry.operation === 'CONSUME')!;
+  expect((await request(`${path}/undo`, ownerCookie, { commandId: crypto.randomUUID(), movementId: target.id })).status).toBe(204);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({ quantity: { kind: 'UNKNOWN' } })]);
+});
+
+it('undoes a split atomically without changing the total or losing the source equivalence', async () => {
+  const { path, stock, selection } = await stockForChanges({ kind: 'EXACT', value: '2', unit: 'packet' });
+  const rule = { fromUnit: 'packet', toUnit: 'g', value: '250' };
+  expect((await request(`${path}/equivalences/POSITION/${stock.positionId}`, ownerCookie, rule, origin, undefined, 'PUT')).status).toBe(204);
+  expect((await request(`${path}/split`, ownerCookie, { ...selection, commandId: crypto.randomUUID(), quantities: ['1', '1'] })).status).toBe(204);
+  const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ id: string; operation: string }>;
+  const split = history.find((entry) => entry.operation === 'SPLIT')!;
+  expect((await request(`${path}/undo`, ownerCookie, { movementId: split.id, commandId: crypto.randomUUID() })).status).toBe(204);
+  const active = await (await request(path, ownerCookie)).json();
+  expect(active).toEqual([expect.objectContaining({ positionId: stock.positionId, individualContainer: false,
+    quantity: { kind: 'EXACT', value: '2', unit: 'packet' } })]);
+  expect(await (await request(`${path}/equivalences`, ownerCookie)).json()).toContainEqual({ scope: 'POSITION', targetId: stock.positionId, rule });
+  const after = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ reverseOf: string | null; removedChildren: unknown[] }>;
+  expect(after.find((entry) => entry.reverseOf === split.id)?.removedChildren).toHaveLength(2);
+});
+
+it('enforces the 30-day window and serializes simultaneous undo commands', async () => {
+  const { home, path, stock } = await stockForChanges({ kind: 'EXACT', value: '2', unit: 'piece' });
+  const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ id: string }>;
+  const movementId = history[0].id;
+  await bootstrap.query("UPDATE app.stock_movement SET occurred_at = clock_timestamp() - interval '30 days 1 second' WHERE household_id = $1 AND id = $2", [home.id, movementId]);
+  expect((await request(`${path}/undo`, ownerCookie, { movementId, commandId: crypto.randomUUID() })).status).toBe(409);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({ positionId: stock.positionId })]);
+  await bootstrap.query("UPDATE app.stock_movement SET occurred_at = clock_timestamp() - interval '29 days' WHERE household_id = $1 AND id = $2", [home.id, movementId]);
+  const [a, b] = await Promise.all([
+    request(`${path}/undo`, ownerCookie, { movementId, commandId: crypto.randomUUID() }),
+    request(`${path}/undo`, ownerCookie, { movementId, commandId: crypto.randomUUID() }),
+  ]);
+  expect([a.status, b.status].sort()).toEqual([204, 409]);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([]);
+});
+
+it('rechecks membership after an undo waits for concurrent revocation', async () => {
+  const { home, path } = await stockForChanges({ kind: 'EXACT', value: '1', unit: 'piece' });
+  await addMember(home.id);
+  const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ id: string }>;
+  const command = { movementId: history[0].id, commandId: crypto.randomUUID() };
+  const abort = new AbortController();
+  let pending: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query('SELECT app.end_household_membership($1, $2) AS result', [home.id, users[1].id])).rows)
+        .toEqual([{ result: 'ended' }]);
+      pending = request(`${path}/undo`, memberCookie, command, origin, abort.signal);
+      void pending.catch(() => undefined);
+      await waitForBlockedQuery(pid, 'SELECT app.undo_stock($1, $2, $3, $4::jsonb) AS result');
+    });
+    expect((await pending)?.status).toBe(404);
+  } finally { abort.abort(); }
+  expect(await (await request(path, ownerCookie)).json()).toHaveLength(1);
+});
+
+it('restores a fully withdrawn position with its initial quantity and private equivalence', async () => {
+  const { path, stock, selection } = await stockForChanges({ kind: 'ESTIMATED', value: '2', unit: 'packet' });
+  const rule = { fromUnit: 'packet', toUnit: 'g', value: '250' };
+  expect((await request(`${path}/equivalences/POSITION/${stock.positionId}`, ownerCookie, rule, origin, undefined, 'PUT')).status).toBe(204);
+  expect((await request(`${path}/changes`, ownerCookie, { ...selection, commandId: crypto.randomUUID(),
+    operation: 'THAW', amount: { kind: 'ALL' } })).status).toBe(204);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([]);
+  const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ id: string; operation: string }>;
+  const thaw = history.find((entry) => entry.operation === 'THAW')!;
+  expect((await request(`${path}/undo`, ownerCookie, { movementId: thaw.id, commandId: crypto.randomUUID() })).status).toBe(204);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({ positionId: stock.positionId,
+    quantity: { kind: 'ESTIMATED', value: '2', unit: 'packet' } })]);
+  expect(await (await request(`${path}/equivalences`, ownerCookie)).json()).toContainEqual({ scope: 'POSITION', targetId: stock.positionId, rule });
+  expect((await request(`${path}/changes`, ownerCookie, { ...selection, commandId: crypto.randomUUID(), operation: 'CONSUME',
+    amount: { kind: 'FRACTION', basis: 'INITIAL', numerator: 1, denominator: 2 } })).status).toBe(204);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({ quantity: { kind: 'ESTIMATED', value: '1', unit: 'packet' } })]);
+});
+
+it('records an explicit correction for missing stock after the undo window without duplicating it', async () => {
+  const { home, path, stock, selection, freezer, locationId, product } = await stockForChanges({ kind: 'EXACT', value: '2', unit: 'piece' });
+  expect((await request(`${path}/changes`, ownerCookie, { ...selection, commandId: crypto.randomUUID(), operation: 'CONSUME', amount: { kind: 'ALL' } })).status).toBe(204);
+  const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ id: string; operation: string; lotVersion: number; positionPresent: boolean }>;
+  const removal = history.find((entry) => entry.operation === 'CONSUME')!;
+  expect(removal.positionPresent).toBe(false);
+  await bootstrap.query("UPDATE app.stock_movement SET occurred_at = clock_timestamp() - interval '31 days' WHERE household_id = $1 AND id = $2", [home.id, removal.id]);
+  expect((await request(`${path}/undo`, ownerCookie, { commandId: crypto.randomUUID(), movementId: removal.id })).status).toBe(409);
+  const input = { commandId: crypto.randomUUID(), movementId: removal.id, expectedVersion: removal.lotVersion,
+    freezerId: freezer.id, locationId, individualContainer: true, quantity: { kind: 'ESTIMATED', value: '1.500', unit: 'kg' } };
+  expect((await request(`${path}/reconcile-missing`, outsiderCookie, input)).status).toBe(404);
+  expect((await request(`${path}/reconcile-missing`, ownerCookie, input)).status).toBe(204);
+  expect((await request(`${path}/reconcile-missing`, ownerCookie, { ...input, quantity: { ...input.quantity, value: '1.5' } })).status).toBe(204);
+  expect((await request(`${path}/reconcile-missing`, ownerCookie, { ...input, commandId: crypto.randomUUID() })).status).toBe(409);
+  const active = await (await request(path, ownerCookie)).json() as Array<{ lotId: string; positionId: string; productId: string; individualContainer: boolean; quantity: unknown }>;
+  expect(active).toHaveLength(1);
+  expect(active[0]).toEqual(expect.objectContaining({ productId: product.id, individualContainer: true,
+    quantity: { kind: 'ESTIMATED', value: '1.5', unit: 'kg' } }));
+  expect(active[0].positionId).not.toBe(stock.positionId);
+  expect(active[0].lotId).not.toBe(stock.lotId);
+  const updated = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ id: string; operation: string; reconciles: string | null; after: unknown }>;
+  const correction = updated.find((entry) => entry.reconciles === removal.id)!;
+  expect(correction.operation).toBe('CORRECT');
+  expect((await request(`${path}/undo`, ownerCookie, { commandId: crypto.randomUUID(), movementId: correction.id })).status).toBe(204);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([]);
 });
