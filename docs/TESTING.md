@@ -72,6 +72,36 @@ The Compose invocation supplied a nonexistent `DOCKER_CONTEXT`, a loopback TCP p
 | `pnpm exec nx run-many -t test-integration test-auth-poc test-auth --skip-nx-cache` | 11 PostgreSQL, 5 authenticated pool and 10 Better Auth checks passed, exit 0. |
 | `pnpm exec nx run-many -t lint typecheck test build test-households api-contract-check build-stories test-browser --skip-nx-cache` | 45 API unit tests, 2 web component tests, 37 household and freezer integration checks, and 4 Chromium journeys passed. Both applications passed lint, type checking and builds. Orval and Storybook passed, exit 0. |
 
+## INV-007 integrated V0.2 verification
+
+[INV-007](https://github.com/kgrab75/congelator/issues/44) checks the manual inventory journey across the delivered V0.2 slices. The browser test `finds catalog products, retries stock commands and changes selected stock` exercises one product through catalog search, addition, split, move, withdrawal, history, undo and correction in a 1280 × 800 desktop viewport and a 390 × 844 Chromium mobile context using Playwright's Pixel 7 emulation. It checks totals after each relevant transition and runs axe-core on both views. The mobile case is emulated; it is not a physical device or an OS/browser compatibility matrix.
+
+The household PostgreSQL suite uses the runtime role and synthetic identities. `keeps an integrated split, move, withdrawal and undo isolated and idempotent` checks repeated commands, totals and access across two households. `rejects an undo waiting behind a concurrent stock mutation without overwriting it` observes the PostgreSQL lock wait and checks the committed stock and history after the conflict. Existing tests cover runtime grants, forced RLS, revocation, unknown quantities, compensation and migration from earlier schema versions.
+
+The desktop browser journey also switches households after loading inventory, returns to the stocked household, then signs out and signs in as another account in the same browser context. It checks that stock, totals and movement history do not carry over and that the other account cannot open the original household.
+
+The stock list supports case-insensitive search by product name, household synonym or displayed position, and filtering by freezer. Filters affect only the list; product totals cover the whole household. The desktop and emulated mobile journeys check matching and empty search results, freezer filtering and unchanged totals.
+
+### INV-007 local run record
+
+Local verification on 2 December 2026 used Git base `c613937042ae1eb39169bfb3f6452e1761deb40c` with the INV-007 changes in the worktree, Node `24.22.3`, pnpm `12.23.0`, Docker and Playwright Chromium. The fixtures used disposable databases and synthetic accounts. Results below describe this local run; the reviewed PR tree and its CI result are separate evidence.
+
+| Command | Observed result |
+|---|---|
+| `pnpm exec nx run @congelator/api:test-households` | 73 passed, including the two integrated HTTP/PostgreSQL cases. |
+| `pnpm exec nx run @congelator/web:test-browser --skip-nx-cache` | 6 passed, including the desktop and emulated mobile inventory journeys and their accessibility checks. |
+| `pnpm exec nx run-many -t test-integration test-auth-poc test-auth -p @congelator/api --skip-nx-cache --parallel=1` | 11 PostgreSQL, 5 authenticated pool and 10 authentication checks passed. |
+| `pnpm exec nx run-many -t lint typecheck test build --skip-nx-cache --parallel=2` | Both builds, both lint and type checks, 76 API unit tests and 2 web tests passed on the final uncached run. API lint initially failed on an unused test variable, which was removed before this run. |
+| `pnpm exec nx run @congelator/api:api-contract-check --skip-nx-cache` and `pnpm exec nx run @congelator/web:build-stories --skip-nx-cache` | Both passed. |
+| `node --test tools/check-build-output.test.mjs` | 11 passed. |
+| `node --test apps/api/test/database-compose.mjs` | 4 passed using disposable Compose projects and volumes. |
+
+After the first independent review, `pnpm exec nx run @congelator/api:test-households --skip-nx-cache` passed all 73 tests again. The updated browser suite passed all 6 tests with `pnpm exec playwright test` from `apps/web`, after separately building both applications; direct ESLint on the changed browser test and the web TypeScript check also passed. Two Nx browser launches were interrupted while their API build task appeared stalled, and a third was interrupted before the browser task started.
+
+After the approved addition of stock search and freezer filtering, the web production build, web TypeScript check and ESLint on the changed web files passed. The full direct Playwright suite passed all 6 tests again. Earlier browser runs exposed ambiguous test selectors and a missing wait for freezer creation; the selectors and wait were corrected before the successful run.
+
+These tests do not establish daily pilot use, production deployment readiness, physical-device behavior or a public-release security and accessibility audit. Undo of movements predating snapshot capture remains unavailable; explicit correction of a fully removed position is available as documented in [DATA_MODEL](DATA_MODEL.md). Review findings about an undo button that may be offered for an expired movement, lack of a dedicated undo-versus-mutation race test in INV-006, and reselecting a stale correction form were previously recorded; this gate adds the race test, while the two interface limitations remain. PR-specific CI and post-merge evidence remain pending.
+
 ## Cas critiques minimum
 
 ```typescript

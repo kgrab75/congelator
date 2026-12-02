@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test } from '@playwright/test';
+import { devices, expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 
 const password = 'Synthetic-password-1!';
@@ -10,7 +10,10 @@ const outsider = 'outsider@example.test';
 async function signIn(page: Page, email: string, credential = password) {
   await page.getByLabel('Adresse e-mail').fill(email);
   await page.getByLabel('Mot de passe', { exact: true }).fill(credential);
+  const signedIn = page.waitForResponse((response) => response.request().method() === 'POST'
+    && new URL(response.url()).pathname === '/api/auth/sign-in/email');
   await page.getByRole('button', { name: 'Se connecter' }).click();
+  expect((await signedIn).status()).toBe(200);
 }
 
 async function newHome(page: Page, name: string) {
@@ -293,11 +296,11 @@ test('installable mobile shell caches static assets while private API and deep l
 });
 
 test('finds catalog products, retries stock commands and changes selected stock', async ({ page }) => {
-  test.setTimeout(90_000);
+  test.setTimeout(180_000);
   await page.goto('/');
   await signIn(page, owner);
   await newHome(page, 'Catalogue maison');
-  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await verifyCatalogInitialLoad(page);
   await page.getByLabel('Nom du produit').fill('Soupe maison');
   await page.getByRole('button', { name: 'Ajouter un produit' }).click();
   await expect(page.getByText('Soupe maison', { exact: true })).toBeVisible();
@@ -313,12 +316,20 @@ test('finds catalog products, retries stock commands and changes selected stock'
   await verifyStockChanges(page);
   await verifyGlobalCatalog(page);
   await verifyUndo(page);
+  await verifyIntegratedInventory(page, 'ordinateur', { width: 1280, height: 800 });
+  const browser = page.context().browser();
+  if (!browser) throw new Error('Browser required for mobile context');
+  const mobile = await browser.newContext({ ...devices['Pixel 7'], viewport: { width: 390, height: 844 },
+    storageState: await page.context().storageState() });
+  try {
+    const mobilePage = await mobile.newPage();
+    await mobilePage.goto(page.url());
+    await verifyIntegratedInventory(mobilePage, 'mobile', { width: 390, height: 844 });
+  } finally { await mobile.close(); }
+  await verifyInventoryIsolation(page);
 });
 
-test('catalog waits for its first list before allowing product creation', async ({ page }) => {
-  await page.goto('/');
-  await signIn(page, owner);
-  await newHome(page, 'Chargement du catalogue');
+async function verifyCatalogInitialLoad(page: Page) {
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   let observed!: () => void;
@@ -335,7 +346,8 @@ test('catalog waits for its first list before allowing product creation', async 
   try { await expect(page.getByRole('button', { name: 'Ajouter un produit' })).toHaveCount(0); }
   finally { release(); }
   await expect(page.getByRole('button', { name: 'Ajouter un produit' })).toBeVisible();
-});
+  await page.unroute('**/api/households/*/products');
+}
 
 async function verifyGlobalCatalog(page: Page) {
   await page.getByRole('link', { name: 'Mes foyers' }).click();
@@ -716,7 +728,7 @@ async function verifyStockChanges(page: Page) {
   await correction.getByLabel('Quantité', { exact: true }).fill('2');
   await correction.getByLabel('Unité', { exact: true }).selectOption('piece');
   await correction.getByRole('button', { name: 'Enregistrer la correction' }).click();
-  await expect(correction.getByRole('status')).toContainText('Modification enregistrée');
+  await expect(correction.getByRole('status').filter({ hasText: 'Modification enregistrée' })).toBeVisible();
   await expect(addition).toContainText('Cuisine › Tiroir 3 · ≈ 2 pièce');
   const history = page.getByRole('region', { name: 'Historique des mouvements' });
   await expect(history).toContainText('Correction');
@@ -829,4 +841,110 @@ async function verifyUndo(page: Page) {
   await expect(inventory).toContainText('≈ 3 pièce');
   await expect(history).toContainText('Correction liée au mouvement');
   await assertNoAccessibilityViolations(page);
+}
+
+async function verifyIntegratedInventory(page: Page, device: string, viewport: { width: number; height: number }) {
+  await page.setViewportSize(viewport);
+  await page.getByRole('link', { name: 'Mes foyers' }).click();
+  await newHome(page, `Inventaire intégré ${device}`);
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await page.getByLabel('Nom du produit').fill('Ratatouille');
+  await page.getByRole('button', { name: 'Ajouter un produit' }).click();
+  await page.getByLabel('Rechercher un produit').fill('ratat');
+  await expect(page.getByText('Ratatouille', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Équipements', exact: true }).click();
+  await page.getByLabel('Nom du congélateur').fill('Cuisine');
+  await page.getByLabel('Modèle').selectOption('upright');
+  await page.getByRole('button', { name: 'Ajouter un congélateur' }).click();
+  await expect(page.getByRole('region', { name: 'Cuisine' })).toBeVisible();
+  const freezerForm = page.getByRole('region', { name: 'Congélateurs' });
+  await freezerForm.getByLabel('Nom du congélateur').fill('Réserve vide');
+  await freezerForm.getByLabel('Modèle').selectOption('upright');
+  await freezerForm.getByRole('button', { name: 'Ajouter un congélateur' }).click();
+  await expect(page.getByRole('region', { name: 'Réserve vide' })).toBeVisible();
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  const inventory = page.getByRole('region', { name: 'Inventaire' });
+  await inventory.getByLabel('Emplacement', { exact: true }).selectOption({ label: 'Cuisine › Tiroir 1' });
+  await inventory.getByLabel('Précision de la quantité').selectOption('EXACT');
+  await inventory.getByLabel('Quantité', { exact: true }).fill('4');
+  await inventory.getByRole('button', { name: 'Ajouter au stock' }).click();
+  const totals = page.getByRole('region', { name: 'Totaux par produit' });
+  await expect(totals).toContainText('4 pièce');
+  await inventory.getByLabel('Rechercher dans le stock').fill('RATAT');
+  await expect(inventory.locator('strong').filter({ hasText: 'Ratatouille' })).toBeVisible();
+  await inventory.getByLabel('Rechercher dans le stock').fill('absent');
+  await expect(inventory).toContainText('Aucun stock ne correspond aux filtres.');
+  await expect(totals).toContainText('4 pièce');
+  await inventory.getByLabel('Rechercher dans le stock').fill('');
+  await inventory.getByLabel('Filtrer par congélateur').selectOption({ label: 'Réserve vide' });
+  await expect(inventory).toContainText('Aucun stock ne correspond aux filtres.');
+  await inventory.getByLabel('Filtrer par congélateur').selectOption({ label: 'Tous les congélateurs' });
+  await expect(inventory.locator('strong').filter({ hasText: 'Ratatouille' })).toBeVisible();
+  const split = page.getByRole('region', { name: 'Détailler en conditionnements' });
+  await split.getByLabel('Lot et emplacement de départ').selectOption({ label: 'Ratatouille · Cuisine › Tiroir 1 · 4 pièce' });
+  await split.getByLabel('Quantités (par exemple : 0,25 ; 0,75)').fill('2 ; 2');
+  await split.getByRole('button', { name: 'Détailler en conditionnements' }).click();
+  await expect(inventory.getByText('2 pièce · Conditionnement', { exact: false })).toHaveCount(2);
+  await expect(totals).toContainText('4 pièce');
+  const stockUrl = new URL(`/api${new URL(page.url()).pathname}/stock`, page.url());
+  const stockResponse = await page.request.get(stockUrl.href);
+  expect(stockResponse.status()).toBe(200);
+  const positions = await stockResponse.json() as Array<{ positionId: string }>;
+  expect(positions).toHaveLength(2);
+  const target = positions[0].positionId;
+  const changes = page.getByRole('region', { name: 'Retirer ou déplacer un stock' });
+  const source = changes.getByLabel('Lot et emplacement de départ');
+  await source.selectOption(target);
+  await changes.getByLabel('Action sur le stock').selectOption('MOVE');
+  await changes.getByLabel('Congélateur de destination').selectOption({ label: 'Cuisine' });
+  await changes.getByLabel('Emplacement de destination').selectOption({ label: 'Cuisine › Tiroir 2' });
+  await changes.getByRole('button', { name: 'Déplacer le stock' }).click();
+  await expect(inventory).toContainText(`Cuisine › Tiroir 2 · 2 pièce · Conditionnement ${target}`);
+  await source.selectOption(target);
+  await changes.getByLabel('Action sur le stock').selectOption('CONSUME');
+  await changes.getByLabel('Quantité à retirer').selectOption('MEASURED');
+  await changes.getByLabel('Quantité retirée').fill('1');
+  await changes.getByRole('button', { name: 'Consommer' }).click();
+  await expect(totals).toContainText('3 pièce');
+  const history = page.getByRole('region', { name: 'Historique des mouvements' });
+  const consumption = history.getByRole('listitem').filter({ hasText: 'Consommation' }).first();
+  await consumption.getByRole('button', { name: 'Annuler ce mouvement' }).click();
+  await expect(consumption).toContainText('Mouvement annulé');
+  await expect(totals).toContainText('4 pièce');
+  const correction = page.getByRole('region', { name: 'Corriger le stock observé' });
+  await correction.getByLabel('Lot et emplacement de départ').selectOption(target);
+  await correction.getByLabel('Quantité', { exact: true }).fill('3');
+  await correction.getByRole('button', { name: 'Enregistrer la correction' }).click();
+  await expect(totals).toContainText('5 pièce');
+  await expect(history).toContainText('Correction');
+  await expect(history).toContainText('Annulation du mouvement');
+  await assertNoAccessibilityViolations(page);
+}
+
+async function verifyInventoryIsolation(page: Page) {
+  const stockedHome = page.url();
+  await page.getByRole('link', { name: 'Mes foyers' }).click();
+  await newHome(page, 'Inventaire isolé');
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Inventaire' })).toContainText('Aucun stock enregistré');
+  await expect(page.getByText('Ratatouille')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Totaux par produit' })).toHaveCount(0);
+  await expect(page.getByText('Annulation du mouvement')).toHaveCount(0);
+  await page.getByLabel('Changer de foyer').selectOption({ label: 'Inventaire intégré ordinateur' });
+  await expect(page).toHaveURL(stockedHome);
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Totaux par produit' })).toContainText('5 pièce');
+  await expect(page.getByText('Annulation du mouvement')).toBeVisible();
+  await page.getByRole('link', { name: 'Mon compte' }).click();
+  await page.getByRole('button', { name: 'Se déconnecter' }).click();
+  await signIn(page, outsider);
+  await newHome(page, 'Inventaire autre compte');
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Inventaire' })).toContainText('Aucun stock enregistré');
+  await expect(page.getByText('Ratatouille')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Totaux par produit' })).toHaveCount(0);
+  await expect(page.getByText('Annulation du mouvement')).toHaveCount(0);
+  await page.goto(stockedHome);
+  await expect(page.getByRole('alert')).toContainText('Ce foyer n’est plus accessible');
+  await expect(page.getByText('Ratatouille')).toHaveCount(0);
 }

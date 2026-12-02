@@ -111,6 +111,9 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
   const { t } = useTranslation();
   const client = useQueryClient();
   const [selectedFreezer, setSelectedFreezer] = useState('');
+  const [stockSearch, setStockSearch] = useState('');
+  const [stockFreezer, setStockFreezer] = useState('');
+  useEffect(() => { setStockSearch(''); setStockFreezer(''); }, [householdId, actions.user.id]);
   const prefix = ['inventory', actions.user.id, householdId];
   const pendingKey = [...prefix, 'pending-change'];
   const pendingSplitKey = [...prefix, 'pending-split'];
@@ -162,6 +165,13 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
     : `${quantity.kind === 'ESTIMATED' ? '≈ ' : ''}${quantity.value} ${t(`unit_${quantity.unit}`)}`;
   const stockLabel = stockLabels(stock.data, formatQuantity, t('unavailable'), (number) => t('stockLotNumber', { number }),
     (id) => t('stockContainerId', { id }));
+  const searchTerm = stockSearch.trim().toLocaleLowerCase();
+  const visibleStock = stock.data.filter((item) => {
+    const product = products.data.find(({ id }) => id === item.productId);
+    return (!stockFreezer || item.freezerId === stockFreezer)
+      && (!searchTerm || [product?.name ?? '', ...(product?.aliases ?? []), stockLabel.get(item.positionId) ?? '']
+        .some((value) => value.toLocaleLowerCase().includes(searchTerm)));
+  });
   async function refreshStock() {
     await Promise.all(['stock', 'totals', 'history', 'equivalences'].map((key) => client.invalidateQueries({ queryKey: [...prefix, key] })));
     actions.signal.throwIfAborted();
@@ -280,8 +290,14 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
     try { await refreshStock(); } finally { updatePending(null); }
   }
   return <div className="panels"><Panel title={t('inventory')}>
-    {stock.data.length === 0 ? <p className="muted">{t('emptyInventory')}</p> : <ul>
-      {stock.data.map((item) => <li key={item.positionId}>
+    <label className="field">{t('searchStock')}<input value={stockSearch} onChange={(event) => setStockSearch(event.target.value)} /></label>
+    <label className="field">{t('filterStockFreezer')}<select value={stockFreezer} onChange={(event) => setStockFreezer(event.target.value)}>
+      <option value="">{t('allStockFreezers')}</option>
+      {availableFreezers.map((item) => <option key={item.id} value={item.id}>{freezerLabels.get(item.id)}</option>)}
+    </select></label>
+    {stock.data.length === 0 ? <p className="muted">{t('emptyInventory')}</p> : visibleStock.length === 0
+      ? <p className="muted">{t('noMatchingStock')}</p> : <ul>
+      {visibleStock.map((item) => <li key={item.positionId}>
         <strong>{productNames.get(item.productId) ?? t('unavailable')}</strong>{' · '}
         {stockLabel.get(item.positionId)}
       </li>)}
@@ -313,6 +329,7 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
         </>}
   </Panel>
     {!!totals.data?.length && <Panel title={t('stockTotals')}>
+      <p className="muted">{t('stockTotalsScope')}</p>
       <dl>
         {totals.data.map(({ productId, quantities, hasUnknown }) => <div key={productId}>
           <dt><strong>{productNames.get(productId) ?? t('unavailable')}</strong></dt>
