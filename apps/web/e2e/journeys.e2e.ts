@@ -10,7 +10,10 @@ const outsider = 'outsider@example.test';
 async function signIn(page: Page, email: string, credential = password) {
   await page.getByLabel('Adresse e-mail').fill(email);
   await page.getByLabel('Mot de passe', { exact: true }).fill(credential);
+  const signedIn = page.waitForResponse((response) => response.request().method() === 'POST'
+    && new URL(response.url()).pathname === '/api/auth/sign-in/email');
   await page.getByRole('button', { name: 'Se connecter' }).click();
+  expect((await signedIn).status()).toBe(200);
 }
 
 async function newHome(page: Page, name: string) {
@@ -297,7 +300,7 @@ test('finds catalog products, retries stock commands and changes selected stock'
   await page.goto('/');
   await signIn(page, owner);
   await newHome(page, 'Catalogue maison');
-  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await verifyCatalogInitialLoad(page);
   await page.getByLabel('Nom du produit').fill('Soupe maison');
   await page.getByRole('button', { name: 'Ajouter un produit' }).click();
   await expect(page.getByText('Soupe maison', { exact: true })).toBeVisible();
@@ -326,10 +329,7 @@ test('finds catalog products, retries stock commands and changes selected stock'
   await verifyInventoryIsolation(page);
 });
 
-test('catalog waits for its first list before allowing product creation', async ({ page }) => {
-  await page.goto('/');
-  await signIn(page, owner);
-  await newHome(page, 'Chargement du catalogue');
+async function verifyCatalogInitialLoad(page: Page) {
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   let observed!: () => void;
@@ -346,7 +346,8 @@ test('catalog waits for its first list before allowing product creation', async 
   try { await expect(page.getByRole('button', { name: 'Ajouter un produit' })).toHaveCount(0); }
   finally { release(); }
   await expect(page.getByRole('button', { name: 'Ajouter un produit' })).toBeVisible();
-});
+  await page.unroute('**/api/households/*/products');
+}
 
 async function verifyGlobalCatalog(page: Page) {
   await page.getByRole('link', { name: 'Mes foyers' }).click();
