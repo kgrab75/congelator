@@ -149,7 +149,7 @@ beforeAll(async () => {
     await expect(migrateHouseholds(migrationConnection)).rejects.toThrow('Catalog maintainer role has unsafe memberships');
     expect((await bootstrap.query("SELECT to_regclass('app.global_product') AS catalog")).rows).toEqual([{ catalog: null }]);
   } finally { await bootstrap.query('REVOKE congelator_catalog_maintainer FROM congelator_runtime'); }
-  expect(await migrateHouseholds(migrationConnection)).toHaveLength(1);
+  expect(await migrateHouseholds(migrationConnection)).toHaveLength(2);
   expect(await migrateHouseholds(migrationConnection)).toEqual([]);
 });
 
@@ -1936,4 +1936,34 @@ it('links to the canonical reference after a concurrent global merge', async () 
     await bootstrap.query('ROLLBACK');
     abort.abort();
   }
+});
+
+it('splits known stock atomically, retains its history and permits independent use', async () => {
+  const { home, freezer, locationId, path, stock, selection, product } = await stockForChanges({ kind: 'ESTIMATED', value: '1', unit: 'kg' });
+  const command = { ...selection, commandId: crypto.randomUUID(), quantities: ['0.25', '0.75'] };
+  const other = { ...command, commandId: crypto.randomUUID() };
+  expect((await request(`${path}/split`, outsiderCookie, command)).status).toBe(404);
+  expect((await request(`${path}/split`, ownerCookie, { ...command, quantities: ['0.2', '0.7'] })).status).toBe(409);
+  const responses = await Promise.all([request(`${path}/split`, ownerCookie, command), request(`${path}/split`, ownerCookie, other)]);
+  expect(responses.map((response) => response.status).sort()).toEqual([204, 404]);
+  const successful = responses[0].status === 204 ? command : other;
+  expect((await request(`${path}/split`, ownerCookie, successful)).status).toBe(204);
+  const entries = await (await request(path, ownerCookie)).json() as Array<{ positionId: string; individualContainer: boolean; quantity: { value: string; kind: string } }>;
+  expect(entries).toHaveLength(2);
+  expect(entries.every((entry) => entry.individualContainer && entry.quantity.kind === 'ESTIMATED')).toBe(true);
+  expect(entries.map((entry) => entry.quantity.value).sort()).toEqual(['0.25', '0.75']);
+  expect(await (await request(`${path}/totals`, ownerCookie)).json()).toEqual([{ productId: product.id, hasUnknown: false,
+    quantities: [{ kind: 'ESTIMATED', value: '1000', unit: 'g' }] }]);
+  const picked = entries.find((entry) => entry.quantity.value === '0.25');
+  expect(picked).toBeDefined();
+  expect((await request(`${path}/changes`, ownerCookie, { commandId: crypto.randomUUID(), positionId: picked!.positionId,
+    sourceFreezerId: freezer.id, sourceLocationId: locationId, operation: 'CONSUME', amount: { kind: 'ALL' } })).status).toBe(204);
+  expect((await (await request(path, ownerCookie)).json())).toHaveLength(1);
+  const history = await bootstrap.query('SELECT operation FROM app.stock_movement WHERE household_id = $1 AND lot_id = $2 ORDER BY id', [home.id, stock.lotId]);
+  expect(history.rows.map((row) => row.operation)).toEqual(['ADD', 'SPLIT', 'CONSUME']);
+});
+
+it('refuses to split an unknown quantity', async () => {
+  const { path, selection } = await stockForChanges({ kind: 'UNKNOWN' });
+  expect((await request(`${path}/split`, ownerCookie, { ...selection, commandId: crypto.randomUUID(), quantities: ['1', '1'] })).status).toBe(409);
 });

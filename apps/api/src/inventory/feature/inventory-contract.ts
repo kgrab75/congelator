@@ -9,13 +9,14 @@ const knownQuantity = objectSchema({
 });
 const stock = objectSchema({
   lotId: textField, positionId: textField, productId: textField, freezerId: textField, locationId: textField,
-  locationPath: arraySchema(schemaRef('LocationPathSegment')), quantity: schemaRef('StockQuantity'),
-}, ['lotId', 'positionId', 'productId', 'freezerId', 'locationId', 'quantity']);
+  locationPath: arraySchema(schemaRef('LocationPathSegment')), quantity: schemaRef('StockQuantity'), individualContainer: { type: 'boolean' },
+}, ['lotId', 'positionId', 'productId', 'freezerId', 'locationId', 'quantity', 'individualContainer']);
 const commandFields = { commandId: textField, positionId: textField, sourceFreezerId: textField, sourceLocationId: textField };
 export const inventorySchemas = {
   StockMoveInput: objectSchema({
     ...commandFields, operation: { type: 'string', enum: ['MOVE'] }, freezerId: textField, locationId: textField,
   }),
+  SplitStockInput: objectSchema({ ...commandFields, quantities: arraySchema(textField) }),
   StockWithdrawalInput: objectSchema({
     ...commandFields, operation: { type: 'string', enum: [...withdrawalOperations] }, amount: schemaRef('StockWithdrawalAmount'),
   }),

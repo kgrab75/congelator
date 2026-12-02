@@ -69,7 +69,8 @@ describe('fractions of known stock', () => {
 });
 
 const { Inventory } = await import(new URL('../dist/inventory/application/inventory.js', import.meta.url).href) as typeof import('../src/inventory/application/inventory.js');
-const unusedEquivalences = { listEquivalences: async () => [], setEquivalence: async () => false };
+const unusedEquivalences = { listEquivalences: async () => [], setEquivalence: async () => false,
+  split: async () => ({ status: 'unavailable' as const }) };
 it('normalizes the command and passes its domain event to the transactional port', async () => {
   const calls: unknown[] = [];
   const store = {
@@ -206,4 +207,16 @@ it('normalizes withdrawals before opening the transaction and evaluates the posi
   await expect(inventory.change('actor', 'home', 'invalid', { ...input, amount: { ...measured, value: '0' } }))
     .rejects.toThrow(InvalidStock);
   expect(change).toHaveBeenCalledTimes(1);
+});
+
+describe('splitting a stock position', () => {
+  it('conserves a known estimated quantity and rejects unknown or inconsistent splits', async () => {
+    const stock = await import(new URL('../dist/inventory/domain/stock.js', import.meta.url).href);
+    expect(stock.splitPosition({ kind: 'ESTIMATED', value: '1', unit: 'kg' }, ['0.25', '0.750'])).toEqual([
+      { kind: 'ESTIMATED', value: '0.25', unit: 'kg' }, { kind: 'ESTIMATED', value: '0.75', unit: 'kg' },
+    ]);
+    expect(stock.splitPosition({ kind: 'UNKNOWN' }, ['1', '1'])).toBeNull();
+    expect(stock.splitPosition({ kind: 'EXACT', value: '2', unit: 'piece' }, ['1', '2'])).toBeNull();
+    expect(stock.splitPosition({ kind: 'EXACT', value: '2', unit: 'piece' }, ['0.5', '1.5'])).toBeNull();
+  });
 });

@@ -110,6 +110,24 @@ class InventoryController {
     }
   }
 
+  @Post('split')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('splitStock', 204, undefined, schemaRef('SplitStockInput'))
+  async split(@Req() request: Request, @Param('householdId') id: string, @Body() body: unknown) {
+    const actor = await this.actor(request, true);
+    if (!body || typeof body !== 'object' || Array.isArray(body)
+      || Object.keys(body).sort().join(',') !== 'commandId,positionId,quantities,sourceFreezerId,sourceLocationId') throw new BadRequestException();
+    const input = body as Record<string, unknown>;
+    if (!Array.isArray(input.quantities) || input.quantities.length < 2 || input.quantities.length > 100
+      || !input.quantities.every((value: unknown) => typeof value === 'string')) throw new BadRequestException();
+    const result = await this.inventory.split(actor, await this.uuid(id), await this.uuid(input.commandId), {
+      positionId: await this.uuid(input.positionId), sourceFreezerId: await this.uuid(input.sourceFreezerId),
+      sourceLocationId: await this.uuid(input.sourceLocationId), quantities: input.quantities,
+    });
+    if (result.status === 'unavailable') throw new NotFoundException();
+    if (result.status === 'conflict') throw new ConflictException();
+  }
+
   private scope(value: string) {
     const scope = equivalenceScopes.find((candidate) => value === candidate);
     if (!scope) throw new BadRequestException();

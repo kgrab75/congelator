@@ -119,6 +119,14 @@ export interface StockMoveInput {
   locationId: string;
 }
 
+export interface SplitStockInput {
+  commandId: string;
+  positionId: string;
+  sourceFreezerId: string;
+  sourceLocationId: string;
+  quantities: string[];
+}
+
 export type StockWithdrawalInputOperation = typeof StockWithdrawalInputOperation[keyof typeof StockWithdrawalInputOperation];
 
 
@@ -271,6 +279,7 @@ export interface StockEntry {
   locationId: string;
   locationPath?: LocationPathSegment[];
   quantity: StockQuantity;
+  individualContainer: boolean;
 }
 
 export interface StockTotal {
@@ -1827,6 +1836,47 @@ export const changeStock = async (householdId: string,
 
   const data: changeStockResponse['data'] = body ? JSON.parse(body) : undefined
   return { data, status: res.status, headers: res.headers } as changeStockResponse
+}
+
+
+
+export type splitStockResponse204 = {
+  data: void
+  status: 204
+}
+
+export type splitStockResponseSuccess = (splitStockResponse204) & {
+  headers: Headers;
+};
+;
+
+export type splitStockResponse = (splitStockResponseSuccess)
+
+export const getSplitStockUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/stock/split`
+}
+
+export const splitStock = async (householdId: string,
+    splitStockInput: SplitStockInput, options?: RequestInit): Promise<splitStockResponse> => {
+
+  const res = await fetch(getSplitStockUrl(householdId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(splitStockInput)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: splitStockResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as splitStockResponse
 }
 
 
