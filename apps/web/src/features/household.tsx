@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { ArrowLeft, BookOpen, Package, Settings, Snowflake, Users } from 'lucide-react';
+import { ArrowLeft, BookOpen, MessageCircle, Package, Settings, Snowflake, Users } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as api from '../api/generated';
@@ -10,11 +10,12 @@ import { ActionForm, ConfirmDialog, Loading, Notice, Panel } from '../ui/compone
 import { Equipment } from './equipment';
 import { Catalog } from './catalog';
 import { Inventory } from './inventory';
+import { AssistantConversation } from './assistant';
 import { useHouseholdList } from './household-home';
 import { privateOptions, useHouseholdActions } from './private-scope';
 
 type Actions = ReturnType<typeof useHouseholdActions>;
-const sections = { equipment: Snowflake, inventory: Package, catalog: BookOpen, members: Users, settings: Settings };
+const sections = { equipment: Snowflake, inventory: Package, assistant: MessageCircle, catalog: BookOpen, members: Users, settings: Settings };
 type Section = keyof typeof sections;
 
 export function HouseholdScreen({ id, onExit, onSwitch }: {
@@ -93,6 +94,7 @@ export function HouseholdScreen({ id, onExit, onSwitch }: {
       })}
     </nav>
     {section === 'inventory' ? <Inventory householdId={id} actions={actions} />
+      : section === 'assistant' ? <AssistantConversation householdId={id} actions={actions} />
       : section === 'catalog' ? <Catalog householdId={id} actions={actions} />
       : section === 'settings' ? <HouseholdSettings household={home} actions={actions} onExit={() => exit(false)} />
       : section === 'members' && owner ? <HouseholdMembers id={id} actions={actions} />

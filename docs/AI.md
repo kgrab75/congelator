@@ -1,5 +1,11 @@
 # Assistant IA et dictée
 
+## First V0.3 text slice (AST-001)
+
+The first text screen uses one OpenAI Agents SDK agent and a versioned prompt. It exposes one strict, read-only `consulter_stock` tool. The controller supplies the authenticated actor and active household outside model-controlled arguments; the tool calls existing inventory and catalog application use cases, which enforce household authorization. The model receives only a short read-completed receipt, while the API constructs the French answer from verified application facts. A missing tool call yields a fixed clarification and provider failures return a generic unavailable response; the manual inventory screen stays available.
+
+Set `CONGELATOR_AI_API_KEY` and optionally `CONGELATOR_AI_FAST_MODEL` in the ignored runtime environment to enable the assistant. The default `gpt-5.6-luna` is OpenAI’s [efficient, high-volume API model](https://developers.openai.com/api/docs/models/gpt-5.6-luna). SDK tracing is disabled for this slice, provider response storage is disabled, output tokens and turns are bounded, and the run has a 60-second timeout. Fake SDK tests require no key or paid request. Conversation persistence, quotas, streaming, mutations, preferences and dictation are delivered by later V0.3 tickets.
+
 ## Architecture
 
 Agents SDK TypeScript, un agent avec tools par domaine. Adapter infrastructure derrière un port applicatif ; domaine sans dépendance SDK. Prompt versionné et profils FAST/REASONING/CULINARY configurables ; modèles sélectionnés après mesures qualité/coût/latence. Pas de RAG initial. Le LLM interprète et propose ; les cas d’utilisation déterminent droits, calculs, confirmations et mutation. Pas d’accès SQL direct pour le LLM.

@@ -43,6 +43,8 @@ The POC uses the minimal `app.tenant_probe` table and `app.household_id` transac
 
 For local development, copy the authentication settings from [the example](../.env.example) into the ignored `.env`. Generate the authentication secret with a cryptographically secure generator and percent-encode the runtime password in the database URL. Set the approved addresses explicitly. An empty list denies enrollment. To configure Google, supply both credentials and register the exact same-origin `/api/auth/callback/google` redirect URI.
 
+The optional V0.3 text assistant requires `CONGELATOR_AI_API_KEY`; `CONGELATOR_AI_FAST_MODEL` selects its economical model profile. Keep the key in the ignored runtime environment and never expose it to the browser. Without a configured key, the assistant endpoint reports unavailable while manual inventory features remain usable.
+
 ```sh
 docker compose --profile mail up -d --wait postgres mailpit
 NX_LOAD_DOT_ENV_FILES=false pnpm exec nx run @congelator/api:db-migrate-auth
