@@ -2219,3 +2219,62 @@ it('records an explicit correction for missing stock after the undo window witho
   expect((await request(`${path}/undo`, ownerCookie, { commandId: crypto.randomUUID(), movementId: correction.id })).status).toBe(204);
   expect(await (await request(path, ownerCookie)).json()).toEqual([]);
 });
+
+it('rejects an undo waiting behind a concurrent stock mutation without overwriting it', async () => {
+  const { home, path, stock, selection, freezer, locationId } = await stockForChanges({ kind: 'EXACT', value: '3', unit: 'piece' });
+  const consume = { ...selection, commandId: crypto.randomUUID(), operation: 'CONSUME',
+    amount: { kind: 'MEASURED', value: '1', unit: 'piece' } };
+  expect((await request(`${path}/changes`, ownerCookie, consume)).status).toBe(204);
+  const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ id: string; operation: string }>;
+  const movementId = history.find((entry) => entry.operation === 'CONSUME')!.id;
+  const otherChange = { ...selection, operation: 'CONSUME', amount: { kind: 'MEASURED', value: '1', unit: 'piece' } };
+  const after = { freezerId: freezer.id, locationId, quantity: { kind: 'EXACT', value: '1', unit: 'piece' } };
+  const abort = new AbortController();
+  let waiting: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query(changeStockSql, [home.id, crypto.randomUUID(), otherChange, after])).rows).toEqual([{ result: { status: 'applied' } }]);
+      waiting = request(`${path}/undo`, ownerCookie, { commandId: crypto.randomUUID(), movementId }, origin, abort.signal);
+      void waiting.catch(() => undefined);
+      await waitForBlockedQuery(pid, 'SELECT app.undo_stock($1, $2, $3, $4::jsonb) AS result');
+    });
+    expect((await waiting)?.status).toBe(409);
+  } finally { abort.abort(); }
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({ positionId: stock.positionId, quantity: after.quantity })]);
+  const afterHistory = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ operation: string; reverseOf: string | null }>;
+  expect(afterHistory.filter((entry) => entry.reverseOf === movementId)).toEqual([]);
+  expect(afterHistory.filter((entry) => entry.operation === 'CONSUME')).toHaveLength(2);
+});
+
+it('keeps an integrated split, move, withdrawal and undo isolated and idempotent', async () => {
+  const { home, path, product, freezer, selection } = await stockForChanges({ kind: 'EXACT', value: '4', unit: 'piece' });
+  const other = await create('Inventory isolation gate', outsiderCookie);
+  const targetLocation = await addLocation(home.id, freezer, 'Gate destination', freezer.rootLocationId);
+  const split = { ...selection, commandId: crypto.randomUUID(), quantities: ['2', '2'] };
+  const [first, retry] = await Promise.all([request(`${path}/split`, ownerCookie, split), request(`${path}/split`, ownerCookie, split)]);
+  expect([first.status, retry.status]).toEqual([204, 204]);
+  expect((await request(`${path}/split`, outsiderCookie, split)).status).toBe(404);
+  const initial = await (await request(path, ownerCookie)).json() as Array<{ positionId: string; freezerId: string; locationId: string }>;
+  expect(initial).toHaveLength(2);
+  const selected = initial[0];
+  const move = { commandId: crypto.randomUUID(), operation: 'MOVE', positionId: selected.positionId,
+    sourceFreezerId: selected.freezerId, sourceLocationId: selected.locationId, freezerId: freezer.id, locationId: targetLocation };
+  expect((await request(`/${other.id}/stock/changes`, outsiderCookie, move)).status).toBe(404);
+  expect((await request(`${path}/changes`, ownerCookie, move)).status).toBe(204);
+  const withdraw = { commandId: crypto.randomUUID(), operation: 'CONSUME', positionId: selected.positionId,
+    sourceFreezerId: freezer.id, sourceLocationId: targetLocation, amount: { kind: 'MEASURED', value: '1', unit: 'piece' } };
+  expect((await request(`${path}/changes`, ownerCookie, withdraw)).status).toBe(204);
+  expect((await request(`${path}/changes`, ownerCookie, withdraw)).status).toBe(204);
+  expect(await (await request(`${path}/totals`, ownerCookie)).json()).toEqual([{ productId: product.id, hasUnknown: false,
+    quantities: [{ kind: 'EXACT', value: '3', unit: 'piece' }] }]);
+  const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ id: string; operation: string }>;
+  const target = history.find((entry) => entry.operation === 'CONSUME')!;
+  const undo = { commandId: crypto.randomUUID(), movementId: target.id };
+  expect((await request(`/${other.id}/stock/undo`, outsiderCookie, undo)).status).toBe(404);
+  expect((await request(`${path}/undo`, ownerCookie, undo)).status).toBe(204);
+  expect((await request(`${path}/undo`, ownerCookie, undo)).status).toBe(204);
+  expect(await (await request(`${path}/totals`, ownerCookie)).json()).toEqual([{ productId: product.id, hasUnknown: false,
+    quantities: [{ kind: 'EXACT', value: '4', unit: 'piece' }] }]);
+  expect(await (await request(`/${other.id}/stock`, outsiderCookie)).json()).toEqual([]);
+});
