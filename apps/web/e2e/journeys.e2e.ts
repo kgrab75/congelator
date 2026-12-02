@@ -561,9 +561,12 @@ async function verifyStockChanges(page: Page) {
   await amount.selectOption('MEASURED');
   await changes.getByLabel('Quantité retirée', { exact: true }).fill('1');
   await expect(changes.getByLabel('Unité', { exact: true })).toHaveValue('piece');
+  const thawResponse = page.waitForResponse((response) => response.request().method() === 'POST'
+    && response.url() === `${stockUrl.href}/changes` && response.request().postDataJSON().operation === 'THAW');
   await changes.getByRole('button', { name: 'Sortir pour décongélation' }).click();
+  expect((await thawResponse).status()).toBe(204);
   await expect(entries.filter({ hasText: 'Tiroir 3' })).toContainText('1 pièce');
-  await expect(changes.getByRole('status')).toContainText('Modification enregistrée');
+  await expect(changes.getByRole('status').filter({ hasText: 'Modification enregistrée' })).toBeVisible();
 
   const requests: unknown[] = [];
   await page.route('**/api/households/*/stock/changes', async (route) => {
@@ -584,23 +587,32 @@ async function verifyStockChanges(page: Page) {
   await expect(entries).toHaveCount(1);
   await expect(entries.first()).toContainText('Cuisine › Tiroir 2 · Quantité inconnue');
   await expect(changes.getByRole('button', { name: 'Consommer' })).toHaveCount(0);
+  const retryResponse = page.waitForResponse((response) => response.request().method() === 'POST'
+    && response.url() === `${stockUrl.href}/changes` && response.request().postDataJSON().operation === 'CONSUME');
   await changes.getByRole('button', { name: 'Réessayer cette action' }).click();
-  await expect(changes.getByRole('status')).toContainText('Modification enregistrée');
+  expect((await retryResponse).status()).toBe(204);
+  await expect(changes.getByRole('status').filter({ hasText: 'Modification enregistrée' })).toBeVisible();
   expect(requests[1]).toEqual(requests[0]);
   await expect(source.locator('option:checked')).toHaveText('Cuisine › Tiroir 2 · Quantité inconnue');
 
   await action.selectOption('DISCARD');
   await amount.selectOption('UNMEASURED');
+  const discardResponse = page.waitForResponse((response) => response.request().method() === 'POST'
+    && response.url() === `${stockUrl.href}/changes` && response.request().postDataJSON().operation === 'DISCARD');
   await changes.getByRole('button', { name: 'Jeter' }).click();
-  await expect(changes.getByRole('status')).toContainText('Modification enregistrée');
+  expect((await discardResponse).status()).toBe(204);
+  await expect(changes.getByRole('status').filter({ hasText: 'Modification enregistrée' })).toBeVisible();
   await expect(entries.first()).toContainText('Quantité inconnue');
 
   await action.selectOption('MOVE');
   await changes.getByLabel('Congélateur de destination').selectOption({ label: 'Cuisine' });
   await changes.getByLabel('Emplacement de destination').selectOption({ label: 'Cuisine › Tiroir 3' });
+  const moveResponse = page.waitForResponse((response) => response.request().method() === 'POST'
+    && response.url() === `${stockUrl.href}/changes` && response.request().postDataJSON().operation === 'MOVE');
   await changes.getByRole('button', { name: 'Déplacer le stock' }).click();
+  expect((await moveResponse).status()).toBe(204);
   await expect(entries.first()).toContainText('Cuisine › Tiroir 3 · Quantité inconnue');
-  await expect(changes.getByRole('status')).toContainText('Modification enregistrée');
+  await expect(changes.getByRole('status').filter({ hasText: 'Modification enregistrée' })).toBeVisible();
 
   const newStock = page.waitForResponse((response) =>
     response.request().method() === 'POST' && response.url() === stockUrl.href);
