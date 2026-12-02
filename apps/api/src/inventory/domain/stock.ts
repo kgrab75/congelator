@@ -90,6 +90,17 @@ function millionths(value: string) {
   return BigInt(whole + fraction.padEnd(6, '0'));
 }
 
+export function splitPosition(source: Quantity, values: readonly string[]): KnownQuantity[] | null {
+  if (source.kind === 'UNKNOWN' || values.length < 2 || values.length > 100) return null;
+  try {
+    const parts = values.map((value) => quantity({ ...source, value }) as KnownQuantity);
+    return parts.reduce((sum, part) => sum + millionths(part.value), 0n) === millionths(source.value) ? parts : null;
+  } catch (error) {
+    if (error instanceof InvalidStock) return null;
+    throw error;
+  }
+}
+
 const scale = 1000000n;
 
 function decimal(value: bigint, places = 6) {

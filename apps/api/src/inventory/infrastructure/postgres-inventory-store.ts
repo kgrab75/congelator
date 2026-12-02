@@ -1,17 +1,29 @@
 import type { Pool } from 'pg';
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
-import type { AddResult, ChangeResult, EquivalenceScope, InventoryStore, ScopedEquivalence, StockProjection } from '../application/inventory.js';
-import type { Equivalence, PositionCommand, PositionQuantityContext, StockAdded, StockPosition, StockPositionChanged } from '../domain/stock.js';
+import type { AddResult, ChangeResult, EquivalenceScope, InventoryStore, ScopedEquivalence, SplitStock, StockProjection } from '../application/inventory.js';
+import type { Equivalence, PositionCommand, PositionQuantityContext, Quantity, StockAdded, StockPosition, StockPositionChanged } from '../domain/stock.js';
 
 export class PostgresInventoryStore implements InventoryStore {
   constructor(private readonly pool: Pool) {}
+  split(actor: string, householdId: string, commandId: string, input: SplitStock, decide: (source: Quantity) => string[] | null) {
+    return withDatabaseActor(this.pool, actor, async (client) => {
+      const sql = 'SELECT app.split_stock($1, $2, $3::jsonb, $4::jsonb) AS result';
+      const args = [householdId, commandId, JSON.stringify(input)];
+      const { rows: [{ result }] } = await client.query<{ result: ChangeResult | { status: 'ready'; quantity: Quantity } }>(sql, [...args, null]);
+      if (result.status !== 'ready') return result;
+      const values = decide(result.quantity);
+      if (!values) return { status: 'conflict' as const };
+      const { rows: [applied] } = await client.query<{ result: ChangeResult }>(sql, [...args, JSON.stringify(values)]);
+      return applied.result;
+    }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
+  }
   add(actor: string, householdId: string, commandId: string, { lot }: StockAdded) {
     const payload = { productId: lot.productId, ...lot.initialPosition };
     return withDatabaseActor(this.pool, actor, async (client) => {
       const { rows: [{ result }] } = await client.query<{ result: AddResult }>(
         'SELECT app.add_stock($1, $2, $3::jsonb) AS result', [householdId, commandId, JSON.stringify(payload)],
       );
-      return result;
+      return result.status === 'created' ? { ...result, stock: { ...result.stock, individualContainer: false } } : result;
     }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
   }
   change(actor: string, householdId: string, commandId: string, command: PositionCommand,
@@ -57,7 +69,7 @@ export class PostgresInventoryStore implements InventoryStore {
         )
         SELECT (SELECT coalesce(jsonb_agg(jsonb_build_object(
           'entry', jsonb_build_object(
-          'lotId', lot.id, 'positionId', position.id, 'productId', lot.product_id,
+          'lotId', lot.id, 'positionId', position.id, 'productId', lot.product_id, 'individualContainer', position.individual_container,
           'freezerId', position.freezer_id, 'locationId', position.location_id, 'locationPath', location.path,
           'quantity', CASE WHEN position.quantity_kind = 'UNKNOWN' THEN jsonb_build_object('kind', 'UNKNOWN')
             ELSE jsonb_build_object('kind', position.quantity_kind, 'value', trim_scale(position.quantity_value)::text, 'unit', position.unit) END

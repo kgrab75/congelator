@@ -674,6 +674,40 @@ async function verifyStockChanges(page: Page) {
   await addition.getByLabel('Unité', { exact: true }).selectOption('packet');
   await addition.getByRole('button', { name: 'Ajouter au stock' }).click();
   await expect(totals).toContainText('≈ 875 g · Une partie du stock est de quantité inconnue');
+  const split = page.getByRole('region', { name: 'Détailler en conditionnements' });
+  await split.getByLabel('Lot et emplacement de départ').selectOption({ label: 'Compote · Cuisine · 2 paquet' });
+  await split.getByLabel('Quantités (par exemple : 0,25 ; 0,75)').fill('1 ; 2');
+  await split.getByRole('button', { name: 'Détailler en conditionnements' }).click();
+  await expect(split.getByRole('alert')).toBeVisible();
+  await expect(split.getByLabel('Quantités (par exemple : 0,25 ; 0,75)')).toHaveValue('1 ; 2');
+  const splitRequests: unknown[] = [];
+  await page.route('**/api/households/*/stock/split', async (route) => {
+    splitRequests.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    expect(response.status()).toBe(204);
+    if (splitRequests.length === 1) return route.abort('failed');
+    await route.fulfill({ response });
+  });
+  await split.getByLabel('Quantités (par exemple : 0,25 ; 0,75)').fill('1 ; 1');
+  await split.getByRole('button', { name: 'Détailler en conditionnements' }).click();
+  await expect(split.getByRole('alert')).toBeVisible();
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  const splitRetry = page.waitForResponse((response) => response.request().method() === 'POST' && response.url().endsWith('/stock/split'));
+  await split.getByRole('button', { name: 'Réessayer cette action' }).click();
+  expect((await splitRetry).status()).toBe(204);
+  expect(splitRequests[1]).toEqual(splitRequests[0]);
+  await page.unroute('**/api/households/*/stock/split');
+  await expect(addition.getByText('Cuisine · 1 paquet · Conditionnement', { exact: false })).toHaveCount(2);
+  await expect(totals).toContainText('≈ 875 g · Une partie du stock est de quantité inconnue');
+  const containerLabel = await source.locator('option').filter({ hasText: 'Cuisine · 1 paquet · Conditionnement' }).first().textContent();
+  expect(containerLabel).toBeTruthy();
+  await source.selectOption({ label: containerLabel! });
+  await action.selectOption('MOVE');
+  await changes.getByLabel('Congélateur de destination').selectOption({ label: 'Cuisine' });
+  await changes.getByLabel('Emplacement de destination').selectOption({ label: 'Cuisine › Tiroir 1' });
+  await changes.getByRole('button', { name: 'Déplacer le stock' }).click();
+  await expect(addition.getByText(containerLabel!.replace('Cuisine ·', 'Cuisine › Tiroir 1 ·'), { exact: false })).toHaveCount(1);
   await assertNoAccessibilityViolations(page);
 }
 

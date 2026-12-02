@@ -56,19 +56,25 @@ interface PendingStockChange {
   status: 'sending' | 'retry';
   error?: string;
 }
+interface PendingSplit {
+  request: api.SplitStockInput;
+  sourceLabel: string;
+  status: 'sending' | 'retry';
+  error?: string;
+}
 
 function normalizeDecimal(value: string) {
   return value.trim().replace(',', '.').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
 }
 
 function stockLabels(stock: StockEntry[], format: (quantity: StockQuantity) => string, fallback: string,
-  lotLabel: (number: number) => string,
+  lotLabel: (number: number) => string, containerLabel: (id: string) => string,
 ) {
   const groups = new Map<string, StockEntry[]>();
   const labels = new Map<string, string>();
   for (const item of stock) {
     const path = item.locationPath?.map(formatSegment).join(' › ') ?? fallback;
-    const label = `${path} · ${format(item.quantity)}`;
+    const label = `${path} · ${format(item.quantity)}${item.individualContainer ? ` · ${containerLabel(item.positionId)}` : ''}`;
     labels.set(item.positionId, label);
     const key = JSON.stringify([item.productId, label]);
     const group = groups.get(key) ?? [];
@@ -89,8 +95,12 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
   const [selectedFreezer, setSelectedFreezer] = useState('');
   const prefix = ['inventory', actions.user.id, householdId];
   const pendingKey = [...prefix, 'pending-change'];
+  const pendingSplitKey = [...prefix, 'pending-split'];
   const { data: pending } = useQuery<PendingStockChange | null>({
     queryKey: pendingKey, initialData: null, enabled: false, gcTime: Infinity,
+  });
+  const { data: pendingSplit } = useQuery<PendingSplit | null>({
+    queryKey: pendingSplitKey, initialData: null, enabled: false, gcTime: Infinity,
   });
   const stock = useQuery({ queryKey: [...prefix, 'stock'], queryFn: ({ signal }) => result(api.listStock(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
   const totals = useQuery({ queryKey: [...prefix, 'totals'], queryFn: ({ signal }) => result(api.listStockTotals(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
@@ -119,7 +129,8 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
   }));
   const formatQuantity = (quantity: StockQuantity) => quantity.kind === 'UNKNOWN' ? t('quantityUnknown')
     : `${quantity.kind === 'ESTIMATED' ? '≈ ' : ''}${quantity.value} ${t(`unit_${quantity.unit}`)}`;
-  const stockLabel = stockLabels(stock.data, formatQuantity, t('unavailable'), (number) => t('stockLotNumber', { number }));
+  const stockLabel = stockLabels(stock.data, formatQuantity, t('unavailable'), (number) => t('stockLotNumber', { number }),
+    (id) => t('stockContainerId', { id }));
   async function refreshStock() {
     await Promise.all(['stock', 'totals', 'equivalences'].map((key) => client.invalidateQueries({ queryKey: [...prefix, key] })));
     actions.signal.throwIfAborted();
@@ -164,6 +175,25 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
     } finally {
       updatePending(null);
     }
+  }
+  async function sendSplit(request: api.SplitStockInput, sourceLabel: string, retry: boolean) {
+    const current = client.getQueryData<PendingSplit | null>(pendingSplitKey);
+    if (retry ? current?.status !== 'retry' || current.request.commandId !== request.commandId : !!current) {
+      throw new RequestError(409);
+    }
+    client.setQueryData<PendingSplit>(pendingSplitKey, { request, sourceLabel, status: 'sending' });
+    function updatePending(value: PendingSplit | null) {
+      const current = client.getQueryData<PendingSplit | null>(pendingSplitKey);
+      if (current?.request.commandId === request.commandId) client.setQueryData(pendingSplitKey, value);
+    }
+    try {
+      await actions.run((options) => api.splitStock(householdId, request, options), false);
+    } catch (error) {
+      const rejected = error instanceof RequestError && [400, 404, 409].includes(error.status);
+      updatePending(rejected ? null : { request, sourceLabel, status: 'retry', error: requestError(error) });
+      throw error;
+    }
+    try { await refreshStock(); } finally { updatePending(null); }
   }
   return <div className="panels"><Panel title={t('inventory')}>
     {stock.data.length === 0 ? <p className="muted">{t('emptyInventory')}</p> : <ul>
@@ -213,6 +243,11 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
       products={products.data} freezers={availableFreezers} freezerLabels={freezerLabels}
       submit={(input, label) => sendChange({ ...input, commandId: crypto.randomUUID() }, label, false)}
       pending={pending} retry={(command) => sendChange(command.request, command.sourceLabel, true)} />
+    <SplitContainers stock={stock.data} products={products.data} labels={stockLabel} pending={pendingSplit}
+      save={(source, quantities) => sendSplit({ positionId: source.positionId, sourceFreezerId: source.freezerId,
+        sourceLocationId: source.locationId, quantities, commandId: crypto.randomUUID() },
+      [productNames.get(source.productId), stockLabel.get(source.positionId)].filter(Boolean).join(' · '), false)}
+      retry={(command) => sendSplit(command.request, command.sourceLabel, true)} />
     {products.data.length > 0 && equivalences.data && <StockEquivalences
       products={products.data} stock={stock.data} labels={stockLabel} rules={equivalences.data}
       save={async (scope, target, rule) => {
@@ -221,6 +256,47 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
         await refreshStock();
       }} />}
   </div>;
+}
+
+function SplitContainers({ stock, products, labels, save, pending, retry }: {
+  stock: StockEntry[]; products: Product[]; labels: Map<string, string>;
+  save(source: StockEntry, quantities: string[]): Promise<void>;
+  pending: PendingSplit | null;
+  retry(command: PendingSplit): Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [selected, setSelected] = useState('');
+  const [retryError, setRetryError] = useState('');
+  const candidates = stock.filter((item) => !item.individualContainer && item.quantity.kind !== 'UNKNOWN');
+  const source = candidates.find((item) => item.positionId === selected);
+  if (!candidates.length && !pending && !retryError) return null;
+  return <Panel title={t('splitStock')}>
+    <p>{t('splitStockHelp')}</p>
+    {pending && <>
+      <p>{t('splitStockPending', { source: pending.sourceLabel })}</p>
+      {pending.status === 'retry' && <><Notice error>{pending.error}</Notice>
+        <button type="button" className="button" onClick={() => {
+          setRetryError('');
+          void retry(pending).catch((error: unknown) => setRetryError(requestError(error)));
+        }}>{t('stockRetry')}</button></>}
+      {pending.status === 'sending' && <Loading />}
+    </>}
+    {!pending && retryError && <Notice error>{retryError}</Notice>}
+    <label className="field">{t('stockSource')}<select value={source?.positionId ?? ''} disabled={Boolean(pending)} onChange={(event) => setSelected(event.target.value)}>
+      <option value="">{t('stockChoose')}</option>
+      {candidates.map((item) => <option key={item.positionId} value={item.positionId}>
+        {products.find((product) => product.id === item.productId)?.name} · {labels.get(item.positionId)}
+      </option>)}
+    </select></label>
+    {source && <div hidden={Boolean(pending)}><ActionForm key={source.positionId} disabled={Boolean(pending)} submit={t('splitStock')} fields={[
+      { name: 'quantities', label: t('splitStockQuantities') },
+    ]} onSubmit={async ({ quantities }) => {
+      const values = quantities.split(';').map(normalizeDecimal);
+      if (values.length < 2 || values.some((value) => !value)) throw new RequestError(400);
+      await save(source, values);
+      setSelected('');
+    }} /></div>}
+  </Panel>;
 }
 
 const operations = [...Object.values(api.StockWithdrawalInputOperation), api.StockMoveInputOperation.MOVE];
