@@ -159,6 +159,43 @@ class InventoryController {
     }
   }
 
+  @Post('undo')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('undoStock', 204, undefined, schemaRef('UndoStockInput'))
+  async undo(@Req() request: Request, @Param('householdId') id: string, @Body() body: unknown) {
+    const actor = await this.actor(request, true);
+    if (!body || typeof body !== 'object' || Array.isArray(body)
+      || Object.keys(body).sort().join(',') !== 'commandId,movementId') throw new BadRequestException();
+    const input = body as Record<string, unknown>;
+    const result = await this.inventory.undo(actor, await this.uuid(id), await this.uuid(input.commandId), await this.uuid(input.movementId));
+    if (result.status === 'unavailable') throw new NotFoundException();
+    if (result.status === 'conflict') throw new ConflictException();
+  }
+
+  @Post('reconcile-missing')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('reconcileMissingStock', 204, undefined, schemaRef('ReconcileMissingInput'))
+  async reconcileMissing(@Req() request: Request, @Param('householdId') id: string, @Body() body: unknown) {
+    const actor = await this.actor(request, true);
+    if (!body || typeof body !== 'object' || Array.isArray(body)
+      || Object.keys(body).sort().join(',') !== 'commandId,expectedVersion,freezerId,individualContainer,locationId,movementId,quantity') throw new BadRequestException();
+    const input = body as Record<string, unknown>;
+    if (typeof input.expectedVersion !== 'number' || !Number.isInteger(input.expectedVersion)
+      || input.expectedVersion < 1 || input.expectedVersion > 2147483647 || typeof input.individualContainer !== 'boolean') throw new BadRequestException();
+    try {
+      const result = await this.inventory.reconcileMissing(actor, await this.uuid(id), await this.uuid(input.commandId), {
+        movementId: await this.uuid(input.movementId), expectedVersion: input.expectedVersion,
+        freezerId: await this.uuid(input.freezerId), locationId: await this.uuid(input.locationId),
+        quantity: input.quantity, individualContainer: input.individualContainer,
+      });
+      if (result.status === 'unavailable') throw new NotFoundException();
+      if (result.status === 'conflict') throw new ConflictException();
+    } catch (error) {
+      if (error instanceof InvalidStock) throw new BadRequestException(error.message);
+      throw error;
+    }
+  }
+
   private scope(value: string) {
     const scope = equivalenceScopes.find((candidate) => value === candidate);
     if (!scope) throw new BadRequestException();

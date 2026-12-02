@@ -30,8 +30,42 @@ export interface StockPosition {
   quantity: Quantity;
 }
 
+export interface UndoSnapshot extends StockPosition {
+  positionId: string;
+  initialQuantity: Quantity;
+  individualContainer: boolean;
+  equivalence?: Equivalence;
+}
+export interface UndoChange<T extends StockPosition> {
+  positionId: string;
+  before: T | null;
+  after: T | null;
+  current: T | null;
+}
+function sameSnapshot(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+  const a = left as Record<string, unknown>;
+  const b = right as Record<string, unknown>;
+  const keys = Object.keys(a).sort();
+  return keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && sameSnapshot(a[key], b[key]));
+}
+export function undoSnapshots<T extends StockPosition>(changes: readonly UndoChange<T>[], version: number, currentVersion: number) {
+  if (!Number.isSafeInteger(version) || version < 1 || version !== currentVersion || !changes.length) return null;
+  const ids = new Set<string>();
+  for (const change of changes) {
+    if (!change.positionId || ids.has(change.positionId) || !sameSnapshot(change.current, change.after)) return null;
+    ids.add(change.positionId);
+  }
+  return changes.map(({ positionId, before }) => ({ positionId, after: before }));
+}
+
 export function correctPosition(before: StockPosition, observed: unknown): StockPosition | null {
   return observed === null ? null : { ...before, quantity: quantity(observed) };
+}
+
+export function reconcileMissingPosition(freezerId: string, locationId: string, observed: unknown): StockPosition {
+  return { freezerId, locationId, quantity: quantity(observed) };
 }
 
 export interface StockLot {
