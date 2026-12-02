@@ -6,7 +6,7 @@ import { jsonOperation, schemaRef } from '../../http/public-contract.js';
 import { equivalenceScopes, Inventory } from '../application/inventory.js';
 import { InvalidStock, withdrawalOperations } from '../domain/stock.js';
 import { PostgresInventoryStore } from '../infrastructure/postgres-inventory-store.js';
-import { addStockInput, changeStockInput, stockEquivalences, stockList, stockTotals } from './inventory-contract.js';
+import { addStockInput, changeStockInput, stockEquivalences, stockHistory, stockList, stockTotals } from './inventory-contract.js';
 
 const token = Symbol('InventoryAccess');
 @Controller('api/households/:householdId/stock')
@@ -30,6 +30,15 @@ class InventoryController {
     const totals = await this.inventory.totals(actor, await this.uuid(id));
     if (!totals) throw new NotFoundException();
     return totals;
+  }
+  @Get('history')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('listStockHistory', 200, stockHistory)
+  async history(@Req() request: Request, @Param('householdId') id: string) {
+    const actor = await this.actor(request);
+    const entries = await this.inventory.history(actor, await this.uuid(id));
+    if (!entries) throw new NotFoundException();
+    return entries;
   }
   @Get('equivalences')
   @Header('Cache-Control', 'no-store')
@@ -126,6 +135,28 @@ class InventoryController {
     });
     if (result.status === 'unavailable') throw new NotFoundException();
     if (result.status === 'conflict') throw new ConflictException();
+  }
+
+  @Post('corrections')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('correctStock', 204, undefined, schemaRef('CorrectStockInput'))
+  async correct(@Req() request: Request, @Param('householdId') id: string, @Body() body: unknown) {
+    const actor = await this.actor(request, true);
+    if (!body || typeof body !== 'object' || Array.isArray(body)
+      || Object.keys(body).sort().join(',') !== 'commandId,expectedVersion,positionId,quantity') throw new BadRequestException();
+    const input = body as Record<string, unknown>;
+    if (typeof input.expectedVersion !== 'number' || !Number.isInteger(input.expectedVersion)
+      || input.expectedVersion < 1 || input.expectedVersion > 2147483647) throw new BadRequestException();
+    try {
+      const result = await this.inventory.correct(actor, await this.uuid(id), await this.uuid(input.commandId), {
+        positionId: await this.uuid(input.positionId), expectedVersion: input.expectedVersion, quantity: input.quantity,
+      });
+      if (result.status === 'unavailable') throw new NotFoundException();
+      if (result.status === 'conflict') throw new ConflictException();
+    } catch (error) {
+      if (error instanceof InvalidStock) throw new BadRequestException(error.message);
+      throw error;
+    }
   }
 
   private scope(value: string) {

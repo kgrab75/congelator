@@ -149,7 +149,7 @@ beforeAll(async () => {
     await expect(migrateHouseholds(migrationConnection)).rejects.toThrow('Catalog maintainer role has unsafe memberships');
     expect((await bootstrap.query("SELECT to_regclass('app.global_product') AS catalog")).rows).toEqual([{ catalog: null }]);
   } finally { await bootstrap.query('REVOKE congelator_catalog_maintainer FROM congelator_runtime'); }
-  expect(await migrateHouseholds(migrationConnection)).toHaveLength(2);
+  expect(await migrateHouseholds(migrationConnection)).toHaveLength(3);
   expect(await migrateHouseholds(migrationConnection)).toEqual([]);
 });
 
@@ -1614,7 +1614,7 @@ it('serializes competing withdrawals and replays a thaw without decrementing twi
   expect((await request(changes, ownerCookie, { ...thaw, amount: { ...thaw.amount, value: '0.6000' } })).status).toBe(204);
   expect((await request(changes, ownerCookie, { ...thaw, operation: 'CONSUME' })).status).toBe(409);
   expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({
-    ...stock, quantity: { kind: 'ESTIMATED', value: '0.4', unit: 'kg' },
+    ...stock, version: 2, quantity: { kind: 'ESTIMATED', value: '0.4', unit: 'kg' },
   })]);
   const exhaust = { ...selection, commandId: crypto.randomUUID(), operation: 'CONSUME', amount: { kind: 'ALL' } };
   expect((await request(changes, ownerCookie, exhaust)).status).toBe(204);
@@ -1644,7 +1644,7 @@ it('preserves unknown stock while moving it and serializes moves with location r
   const changes = `${path}/changes`;
   const partial = { ...selection, commandId: crypto.randomUUID(), operation: 'DISCARD', amount: { kind: 'UNMEASURED' } };
   expect((await request(changes, ownerCookie, partial)).status).toBe(204);
-  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining(stock)]);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({ ...stock, version: 2 })]);
 
   const move = { ...selection, operation: 'MOVE', freezerId: freezer.id, locationId: target };
   const commandId = crypto.randomUUID();
@@ -1676,7 +1676,7 @@ it('preserves unknown stock while moving it and serializes moves with location r
   } finally { abort.abort(); }
   expect((await request(changes, ownerCookie, { ...move, commandId })).status).toBe(204);
   expect((await request(changes, ownerCookie, { ...partial, commandId: crypto.randomUUID() })).status).toBe(409);
-  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({ ...stock, ...after })]);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({ ...stock, ...after, version: 3 })]);
 });
 
 it('rolls back a withdrawal and refuses unauthorized changes or replays even with a known command', async () => {
@@ -1716,7 +1716,7 @@ it('rolls back a withdrawal and refuses unauthorized changes or replays even wit
     expect((await replay)?.status).toBe(404);
   } finally { abort.abort(); }
   expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({
-    ...stock, quantity: { kind: 'EXACT', value: '1', unit: 'piece' },
+    ...stock, version: 2, quantity: { kind: 'EXACT', value: '1', unit: 'piece' },
   })]);
 });
 
@@ -1966,4 +1966,90 @@ it('splits known stock atomically, retains its history and permits independent u
 it('refuses to split an unknown quantity', async () => {
   const { path, selection } = await stockForChanges({ kind: 'UNKNOWN' });
   expect((await request(`${path}/split`, ownerCookie, { ...selection, commandId: crypto.randomUUID(), quantities: ['1', '1'] })).status).toBe(409);
+});
+
+it('corrects observed stock with version checks and retains attributable history', async () => {
+  const { home, path, stock, selection, product } = await stockForChanges({ kind: 'UNKNOWN' });
+  await addMember(home.id);
+  expect((await request(`${path}/history`, outsiderCookie)).status).toBe(404);
+  const initial = await (await request(path, ownerCookie)).json() as Array<{ positionId: string; version: number }>;
+  expect(initial[0].version).toBe(1);
+  const first = { positionId: stock.positionId, expectedVersion: initial[0].version, commandId: crypto.randomUUID(),
+    quantity: { kind: 'ESTIMATED', value: '1.500', unit: 'kg' } };
+  expect((await request(`${path}/corrections`, outsiderCookie, first)).status).toBe(404);
+  expect((await request(`${path}/corrections`, memberCookie, first)).status).toBe(204);
+  expect((await request(`${path}/corrections`, memberCookie, { ...first, quantity: { ...first.quantity, value: '1.5' } })).status).toBe(204);
+  expect((await request(`${path}/corrections`, memberCookie, { ...first, quantity: { ...first.quantity, value: '2' } })).status).toBe(409);
+  const after = await (await request(path, ownerCookie)).json() as Array<{ version: number; quantity: unknown }>;
+  expect(after[0]).toEqual(expect.objectContaining({ version: 2, quantity: { kind: 'ESTIMATED', value: '1.5', unit: 'kg' } }));
+  const concurrent = { positionId: stock.positionId, expectedVersion: 2, quantity: { kind: 'EXACT', value: '1', unit: 'kg' } };
+  const [a, b] = await Promise.all([
+    request(`${path}/corrections`, ownerCookie, { ...concurrent, commandId: crypto.randomUUID() }),
+    request(`${path}/corrections`, ownerCookie, { ...concurrent, quantity: { kind: 'EXACT', value: '0.5', unit: 'kg' }, commandId: crypto.randomUUID() }),
+  ]);
+  expect([a.status, b.status].sort()).toEqual([204, 409]);
+  const winnerValue = a.status === 204 ? '1' : '0.5';
+  const resulting = await (await request(path, ownerCookie)).json() as Array<{ quantity: unknown }>;
+  expect(resulting[0].quantity).toEqual({ kind: 'EXACT', value: winnerValue, unit: 'kg' });
+  const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{
+    operation: string; actorId: string; productId: string; before: { quantity: unknown } | null; after: { quantity: unknown } | null;
+  }>;
+  expect(history).toHaveLength(3);
+  expect(history.map((item) => item.operation)).toEqual(['CORRECT', 'CORRECT', 'ADD']);
+  expect(history[0].after?.quantity).toEqual({ kind: 'EXACT', value: winnerValue, unit: 'kg' });
+  expect(history[1]).toEqual(expect.objectContaining({ actorId: users[1].id, productId: product.id,
+    before: expect.objectContaining({ quantity: { kind: 'UNKNOWN' } }),
+    after: expect.objectContaining({ quantity: { kind: 'ESTIMATED', value: '1.5', unit: 'kg' } }) }));
+  expect(history[2].after).toEqual(expect.objectContaining({ quantity: { kind: 'UNKNOWN' }, locationId: selection.sourceLocationId }));
+  await expect(runtime.query('UPDATE app.stock_movement SET details = details')).rejects.toMatchObject({ code: '42501' });
+});
+
+it('rechecks membership after a correction or history read waits for revocation', async () => {
+  const { home, path, stock } = await stockForChanges({ kind: 'EXACT', value: '2', unit: 'piece' });
+  await addMember(home.id);
+  const correction = { positionId: stock.positionId, expectedVersion: 1, commandId: crypto.randomUUID(),
+    quantity: { kind: 'EXACT', value: '1', unit: 'piece' } };
+  const abort = new AbortController();
+  let writing: Promise<Response> | undefined;
+  let reading: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query('SELECT app.end_household_membership($1, $2) AS result', [home.id, users[1].id])).rows)
+        .toEqual([{ result: 'ended' }]);
+      writing = request(`${path}/corrections`, memberCookie, correction, origin, abort.signal);
+      reading = request(`${path}/history`, memberCookie, undefined, origin, abort.signal);
+      void writing.catch(() => undefined);
+      void reading.catch(() => undefined);
+      await waitForBlockedQuery(pid, 'SELECT app.correct_stock($1, $2, $3::jsonb, $4::jsonb) AS result');
+      await waitForBlockedQuery(pid, 'SELECT app.list_stock_history($1) AS result');
+    });
+    expect((await writing)?.status).toBe(404);
+    expect((await reading)?.status).toBe(404);
+  } finally { abort.abort(); }
+  expect((await (await request(`${path}/history`, ownerCookie)).json())).toHaveLength(1);
+});
+
+it('withdraws a fraction of the original amount after correcting its unit', async () => {
+  const { path, stock, selection } = await stockForChanges({ kind: 'EXACT', value: '1', unit: 'kg' });
+  expect((await request(`${path}/corrections`, ownerCookie, { positionId: stock.positionId, expectedVersion: 1,
+    commandId: crypto.randomUUID(), quantity: { kind: 'EXACT', value: '900', unit: 'g' } })).status).toBe(204);
+  expect((await request(`${path}/changes`, ownerCookie, { ...selection, commandId: crypto.randomUUID(), operation: 'CONSUME',
+    amount: { kind: 'FRACTION', basis: 'INITIAL', numerator: 1, denominator: 2 } })).status).toBe(204);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({ quantity: { kind: 'EXACT', value: '400', unit: 'g' } })]);
+});
+
+it('orders movements by actual application time when an older transaction writes later', async () => {
+  const { home, path, stock, selection, freezer, locationId } = await stockForChanges({ kind: 'EXACT', value: '2', unit: 'piece' });
+  await asActor(users[0].id, async (client) => {
+    await client.query('SELECT now()');
+    const correction = { positionId: stock.positionId, expectedVersion: 1, commandId: crypto.randomUUID(),
+      quantity: { kind: 'EXACT', value: '3', unit: 'piece' } };
+    expect((await request(`${path}/corrections`, ownerCookie, correction)).status).toBe(204);
+    const change = { ...selection, operation: 'CONSUME', amount: { kind: 'MEASURED', value: '1', unit: 'piece' } };
+    const after = { freezerId: freezer.id, locationId, quantity: { kind: 'EXACT', value: '2', unit: 'piece' } };
+    expect((await client.query(changeStockSql, [home.id, crypto.randomUUID(), change, after])).rows).toEqual([{ result: { status: 'applied' } }]);
+  });
+  const history = await (await request(`${path}/history`, ownerCookie)).json() as Array<{ operation: string }>;
+  expect(history.map((entry) => entry.operation)).toEqual(['CONSUME', 'CORRECT', 'ADD']);
 });

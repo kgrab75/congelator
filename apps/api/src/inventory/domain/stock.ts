@@ -30,6 +30,10 @@ export interface StockPosition {
   quantity: Quantity;
 }
 
+export function correctPosition(before: StockPosition, observed: unknown): StockPosition | null {
+  return observed === null ? null : { ...before, quantity: quantity(observed) };
+}
+
 export interface StockLot {
   productId: string;
   initialPosition: StockPosition;
