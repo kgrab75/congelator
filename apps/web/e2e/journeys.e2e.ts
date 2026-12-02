@@ -310,6 +310,7 @@ test('finds catalog products, retries stock commands and changes selected stock'
   await assertNoAccessibilityViolations(page);
   await verifyStockRetry(page);
   await verifyStockChanges(page);
+  await verifyGlobalCatalog(page);
 });
 
 test('catalog waits for its first list before allowing product creation', async ({ page }) => {
@@ -333,6 +334,64 @@ test('catalog waits for its first list before allowing product creation', async 
   finally { release(); }
   await expect(page.getByRole('button', { name: 'Ajouter un produit' })).toBeVisible();
 });
+
+async function verifyGlobalCatalog(page: Page) {
+  await page.getByRole('link', { name: 'Mes foyers' }).click();
+  const first = await newHome(page, 'Référence première cuisine');
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await page.getByLabel('Rechercher une référence commune').fill('petits pois');
+  await page.getByText('Petits pois', { exact: true }).click();
+  await expect(page.getByText('Marque : Marque exemple')).toBeVisible();
+  await page.getByRole('button', { name: 'Ajouter au catalogue du foyer' }).click();
+  const local = page.locator('details').filter({ has: page.getByLabel('Synonymes du foyer (séparés par des virgules)') });
+  await local.locator('summary').click();
+  await local.getByLabel('Nom du produit').fill('Pois de la maison');
+  await local.getByLabel('Synonymes du foyer (séparés par des virgules)').fill('légumes verts');
+  await local.getByRole('button', { name: 'Enregistrer' }).click();
+  await page.getByLabel('Rechercher un produit').fill('légumes verts');
+  await expect(page.getByText('Pois de la maison', { exact: true })).toBeVisible();
+
+  await page.getByRole('link', { name: 'Mes foyers' }).click();
+  await newHome(page, 'Référence deuxième cuisine');
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await expect(page.getByText('Pois de la maison', { exact: true })).toHaveCount(0);
+  await page.getByLabel('Rechercher une référence commune').fill('1234567890123');
+  await page.getByText('Petits pois', { exact: true }).click();
+  await page.getByRole('button', { name: 'Ajouter au catalogue du foyer' }).click();
+  await expect(page.getByText('Pois de la maison', { exact: true })).toHaveCount(0);
+  await page.goto(first);
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await page.getByLabel('Rechercher un produit').fill('légumes verts');
+  await expect(page.getByText('Pois de la maison', { exact: true })).toBeVisible();
+  await page.getByLabel('Rechercher un produit').fill('');
+  const ids: string[] = [];
+  const createProduct = page.locator('form').filter({ has: page.getByRole('button', { name: 'Ajouter un produit' }) });
+  for (let i = 0; i < 2; i++) {
+    await createProduct.getByLabel('Nom du produit', { exact: true }).fill('Produit homonyme');
+    const created = page.waitForResponse((response) => response.request().method() === 'POST'
+      && new URL(response.url()).pathname.endsWith('/products'));
+    await page.getByRole('button', { name: 'Ajouter un produit' }).click();
+    const response = await created;
+    expect(response.status()).toBe(201);
+    ids.push((await response.json() as { id: string }).id);
+    await expect(page.locator('summary').filter({ hasText: 'Produit homonyme' })).toHaveCount(i + 1);
+  }
+  for (const id of ids) await expect(page.locator('summary').filter({ hasText: id })).toBeVisible();
+  await page.getByLabel('Rechercher une référence commune').fill('petits pois');
+  await page.getByText('Petits pois', { exact: true }).click();
+  const choice = page.getByLabel('Produit du foyer à associer');
+  await expect(choice).toHaveValue('');
+  for (const id of ids) await expect(choice.locator('option').filter({ hasText: id })).toHaveCount(1);
+  await choice.selectOption(ids[0]);
+  await page.getByRole('button', { name: 'Associer à un produit du foyer' }).click();
+  await expect(choice.locator(`option[value="${ids[0]}"]`)).toHaveCount(0);
+  await expect(choice.locator(`option[value="${ids[1]}"]`)).toHaveCount(1);
+  await expect(choice).toHaveValue('');
+  await choice.selectOption(ids[1]);
+  await page.getByRole('button', { name: 'Associer à un produit du foyer' }).click();
+  await expect(choice).toHaveCount(0);
+  await assertNoAccessibilityViolations(page);
+}
 
 async function verifyStockRetry(page: Page) {
   await page.getByRole('button', { name: 'Équipements', exact: true }).click();

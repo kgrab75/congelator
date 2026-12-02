@@ -49,6 +49,13 @@ async function start() {
   const endpoint = { host: postgres.getHost(), port: postgres.getPort() };
   await migrateAuth({ ...endpoint, migratorPassword, bootstrapPassword });
   await migrateHouseholds({ ...endpoint, password: migratorPassword });
+  const bootstrap = new Pool({ ...endpoint, user: 'congelator_bootstrap', password: bootstrapPassword, database: 'congelator' });
+  try {
+    await bootstrap.query('SELECT app.create_global_product($1, $2, $3, $4)',
+      ['Petits pois', 'Marque exemple', '1234567890123', 'Synthetic browser fixture']);
+  } finally {
+    await bootstrap.end();
+  }
   database = new Pool({ ...endpoint, user: 'congelator_runtime', password: runtimePassword, database: 'congelator' });
   const hash = await hashPassword(password);
   for (const [id, name] of [['owner', 'Lucie'], ['member', 'Camille'], ['homonym', 'Camille'], ['outsider', 'Dominique']]) {

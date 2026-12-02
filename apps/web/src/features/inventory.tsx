@@ -95,7 +95,7 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
   const stock = useQuery({ queryKey: [...prefix, 'stock'], queryFn: ({ signal }) => result(api.listStock(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
   const totals = useQuery({ queryKey: [...prefix, 'totals'], queryFn: ({ signal }) => result(api.listStockTotals(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
   const equivalences = useQuery({ queryKey: [...prefix, 'equivalences'], queryFn: ({ signal }) => result(api.listStockEquivalences(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
-  const products = useQuery({ queryKey: [...prefix, 'products'], queryFn: ({ signal }) => result(api.listProducts(householdId, privateOptions(actions, signal))) });
+  const products = useQuery({ queryKey: [...prefix, 'products'], queryFn: ({ signal }) => result(api.listProducts(householdId, undefined, privateOptions(actions, signal))) });
   const freezers = useQuery({ queryKey: [...prefix, 'freezers'], queryFn: ({ signal }) => result(api.listFreezers(householdId, privateOptions(actions, signal))) });
   const freezerId = freezers.data?.find((item) => item.id === selectedFreezer)?.id ?? freezers.data?.[0]?.id;
   const freezer = useQuery({ queryKey: [...prefix, 'freezer', freezerId], enabled: Boolean(freezerId), queryFn: ({ signal }) => {

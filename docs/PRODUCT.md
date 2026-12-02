@@ -116,7 +116,7 @@ Le catalogue prend en charge les surgelés industriels, les aliments congelés �
 - Les références sans stock restent disponibles pour un futur ajout.
 - Les produits distincts ne sont pas fusionnés automatiquement sur la seule similarité de leur nom.
 
-Le catalogue global sera alimenté progressivement. La procédure de création, de validation, de correction et de dédoublonnage des références globales reste à définir avant son implémentation. L'intégration Open Food Facts, le scan et la reconnaissance d'emballages ne sont pas requis en V1.0.
+Le catalogue global est alimenté progressivement par les mainteneurs selon la procédure contrôlée décrite dans le [modèle de données](DATA_MODEL.md#global-catalog-administration). L'intégration Open Food Facts, le scan et la reconnaissance d'emballages ne sont pas requis en V1.0.
 
 ### FR-06 — Identification conversationnelle
 

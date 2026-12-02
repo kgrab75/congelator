@@ -104,3 +104,19 @@ Schémas `auth` et `app` proposés ; migrations distinctes, rôles migration et 
 
 - **V0.1** — Validate the physical schema and indexes, role grants, Better Auth identifier handling, and RLS policies for household creation, invitation acceptance, and ownership transfer. The [POC sequence](ROADMAP.md#v01-backlog) is a prerequisite for household implementation. Define business migrations and physical diagrams after the relevant POC and contract review.
 - **V0.6, before V1.0** — Decide how deletion, anonymization, archival, and retention apply to shared movement history. See the [product questions](PRODUCT.md#product-and-operational-questions) for the associated account and ownership scenarios.
+
+## Global catalog administration
+
+CAT-002 keeps global references separate from household products. A member can search global names, brands and barcodes, link an existing private product or reuse a reference to create a household product. The household name and synonyms remain independent; inventory equivalences remain household-scoped. Linking and household edits check current membership under the household lifecycle lock and use forced RLS. A global merge redirects duplicate references without merging household products or stock. Search and link resolve redirects to the current reference; similar names alone never cause a merge.
+
+The `congelator_catalog_maintainer` NOLOGIN role can read the global catalog and provenance and execute the three catalog administration functions. It has no tenant-data access through these grants. The runtime role cannot write the global catalog, read provenance, or execute these functions. A trusted operator checks the source and decides whether a reference is appropriate for global publication; private household data must not be copied automatically. Creation, correction and explicit merge each record a required source, operation, database login (`session_user`), time and snapshot. Earlier provenance and references are retained on merge. The operator must inspect these records and identify both entries before merging; correcting a merged entry requires choosing its current canonical reference.
+
+The bootstrap script creates the role on a new isolated database. For an existing installation, run `infrastructure/postgres/catalog-maintainer-role.sql` as the bootstrap administrator connected to `congelator` before applying the CAT-002 migration. Both scripts grant the role `CONNECT` on `congelator` and `USAGE` on `app`. The upgrade script and migration reject unsafe role attributes and memberships, including direct or indirect runtime access, delegation rights, and memberships granted to the maintainer role itself. An administrator must resolve reported role configurations explicitly before retrying.
+
+Grant the role directly to each trusted individual operator login using `GRANT congelator_catalog_maintainer TO operator_login WITH INHERIT TRUE, SET TRUE`. Inheritance gives the operator `CONNECT` before the session starts. Revoke the grant when an operator no longer needs it. The operator connects using their individual login and runs `SET ROLE congelator_catalog_maintainer` before calling the administration functions.
+
+- `app.create_global_product(name, brand, barcode, source)`
+- `app.correct_global_product(product_id, name, brand, barcode, source)`
+- `app.merge_global_products(duplicate_id, canonical_id, source)`.
+
+Brand and barcode may be null; names and sources are required. The correction and merge functions return `false` if the requested operation cannot be applied. Inspect `app.global_product` and `app.global_product_provenance` to verify the result, then `RESET ROLE`. No credentials or real catalog data belong in the repository. This procedure does not authorize applying migrations or role changes to a live environment.
