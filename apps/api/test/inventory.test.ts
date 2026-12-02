@@ -70,7 +70,8 @@ describe('fractions of known stock', () => {
 
 const { Inventory } = await import(new URL('../dist/inventory/application/inventory.js', import.meta.url).href) as typeof import('../src/inventory/application/inventory.js');
 const unusedEquivalences = { listEquivalences: async () => [], setEquivalence: async () => false,
-  split: async () => ({ status: 'unavailable' as const }) };
+  split: async () => ({ status: 'unavailable' as const }), correct: async () => ({ status: 'unavailable' as const }),
+  history: async () => [] };
 it('normalizes the command and passes its domain event to the transactional port', async () => {
   const calls: unknown[] = [];
   const store = {
@@ -219,4 +220,37 @@ describe('splitting a stock position', () => {
     expect(stock.splitPosition({ kind: 'EXACT', value: '2', unit: 'piece' }, ['1', '2'])).toBeNull();
     expect(stock.splitPosition({ kind: 'EXACT', value: '2', unit: 'piece' }, ['0.5', '1.5'])).toBeNull();
   });
+});
+
+describe('correcting observed stock', () => {
+  it('records an explicit known or estimated observation and preserves location', async () => {
+    const stock = await import(new URL('../dist/inventory/domain/stock.js', import.meta.url).href);
+    const before = { freezerId: 'freezer', locationId: 'location', quantity: { kind: 'UNKNOWN' } };
+    expect(stock.correctPosition(before, { kind: 'ESTIMATED', value: '1.500', unit: 'kg' })).toEqual({
+      freezerId: 'freezer', locationId: 'location', quantity: { kind: 'ESTIMATED', value: '1.5', unit: 'kg' },
+    });
+    expect(stock.correctPosition(before, null)).toBeNull();
+  });
+  it('rejects invalid quantities and indivisible fractions', async () => {
+    const stock = await import(new URL('../dist/inventory/domain/stock.js', import.meta.url).href);
+    const before = { freezerId: 'freezer', locationId: 'location', quantity: { kind: 'UNKNOWN' } };
+    expect(() => stock.correctPosition(before, { kind: 'EXACT', value: '0.5', unit: 'piece' })).toThrow();
+    expect(() => stock.correctPosition(before, { kind: 'EXACT', value: '0', unit: 'kg' })).toThrow();
+  });
+});
+
+it('normalizes a correction before sending it to the transactional port', async () => {
+  const correct = vi.fn<InventoryStore['correct']>(async (_actor, _home, _id, command, decide) => {
+    expect(command.quantity).toEqual({ kind: 'ESTIMATED', value: '1.5', unit: 'kg' });
+    expect(decide({ freezerId: 'f', locationId: 'l', quantity: { kind: 'UNKNOWN' } })).toEqual({
+      freezerId: 'f', locationId: 'l', quantity: command.quantity,
+    });
+    return { status: 'applied' };
+  });
+  const store = { ...unusedEquivalences, correct, add: async () => ({ status: 'unavailable' as const }),
+    change: async () => ({ status: 'unavailable' as const }), list: async () => [] };
+  expect(await new Inventory(store).correct('actor', 'home', 'command', {
+    positionId: 'position', expectedVersion: 3, quantity: { kind: 'ESTIMATED', value: '1.500', unit: 'kg' },
+  })).toEqual({ status: 'applied' });
+  expect(correct).toHaveBeenCalledOnce();
 });

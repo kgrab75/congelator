@@ -62,6 +62,12 @@ interface PendingSplit {
   status: 'sending' | 'retry';
   error?: string;
 }
+interface PendingCorrection {
+  request: api.CorrectStockInput;
+  sourceLabel: string;
+  status: 'sending' | 'retry';
+  error?: string;
+}
 
 function normalizeDecimal(value: string) {
   return value.trim().replace(',', '.').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
@@ -96,14 +102,19 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
   const prefix = ['inventory', actions.user.id, householdId];
   const pendingKey = [...prefix, 'pending-change'];
   const pendingSplitKey = [...prefix, 'pending-split'];
+  const pendingCorrectionKey = [...prefix, 'pending-correction'];
   const { data: pending } = useQuery<PendingStockChange | null>({
     queryKey: pendingKey, initialData: null, enabled: false, gcTime: Infinity,
   });
   const { data: pendingSplit } = useQuery<PendingSplit | null>({
     queryKey: pendingSplitKey, initialData: null, enabled: false, gcTime: Infinity,
   });
+  const { data: pendingCorrection } = useQuery<PendingCorrection | null>({
+    queryKey: pendingCorrectionKey, initialData: null, enabled: false, gcTime: Infinity,
+  });
   const stock = useQuery({ queryKey: [...prefix, 'stock'], queryFn: ({ signal }) => result(api.listStock(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
   const totals = useQuery({ queryKey: [...prefix, 'totals'], queryFn: ({ signal }) => result(api.listStockTotals(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
+  const history = useQuery({ queryKey: [...prefix, 'history'], queryFn: ({ signal }) => result(api.listStockHistory(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
   const equivalences = useQuery({ queryKey: [...prefix, 'equivalences'], queryFn: ({ signal }) => result(api.listStockEquivalences(householdId, privateOptions(actions, signal))), refetchOnMount: 'always' });
   const products = useQuery({ queryKey: [...prefix, 'products'], queryFn: ({ signal }) => result(api.listProducts(householdId, undefined, privateOptions(actions, signal))) });
   const freezers = useQuery({ queryKey: [...prefix, 'freezers'], queryFn: ({ signal }) => result(api.listFreezers(householdId, privateOptions(actions, signal))) });
@@ -112,7 +123,7 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
     if (!freezerId) throw new Error('Freezer required');
     return result(api.getFreezer(householdId, freezerId, privateOptions(actions, signal)));
   } });
-  const problem = stock.error ?? totals.error ?? equivalences.error ?? products.error ?? freezers.error ?? freezer.error;
+  const problem = stock.error ?? totals.error ?? history.error ?? equivalences.error ?? products.error ?? freezers.error ?? freezer.error;
   useEffect(() => {
     if (!(problem instanceof RequestError)) return;
     if (problem.status === 401) void actions.refreshSession();
@@ -132,7 +143,7 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
   const stockLabel = stockLabels(stock.data, formatQuantity, t('unavailable'), (number) => t('stockLotNumber', { number }),
     (id) => t('stockContainerId', { id }));
   async function refreshStock() {
-    await Promise.all(['stock', 'totals', 'equivalences'].map((key) => client.invalidateQueries({ queryKey: [...prefix, key] })));
+    await Promise.all(['stock', 'totals', 'history', 'equivalences'].map((key) => client.invalidateQueries({ queryKey: [...prefix, key] })));
     actions.signal.throwIfAborted();
   }
   async function addStock(input: Omit<AddStockBody, 'commandId'>) {
@@ -195,6 +206,24 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
     }
     try { await refreshStock(); } finally { updatePending(null); }
   }
+  async function sendCorrection(request: api.CorrectStockInput, sourceLabel: string, retry: boolean) {
+    const current = client.getQueryData<PendingCorrection | null>(pendingCorrectionKey);
+    if (retry ? current?.status !== 'retry' || current.request.commandId !== request.commandId : !!current) throw new RequestError(409);
+    client.setQueryData<PendingCorrection>(pendingCorrectionKey, { request, sourceLabel, status: 'sending' });
+    function updatePending(value: PendingCorrection | null) {
+      const current = client.getQueryData<PendingCorrection | null>(pendingCorrectionKey);
+      if (current?.request.commandId === request.commandId) client.setQueryData(pendingCorrectionKey, value);
+    }
+    try {
+      await actions.run((options) => api.correctStock(householdId, request, options), false);
+    } catch (error) {
+      const rejected = error instanceof RequestError && [400, 404, 409].includes(error.status);
+      updatePending(rejected ? null : { request, sourceLabel, status: 'retry', error: requestError(error) });
+      if (rejected && error instanceof RequestError && error.status === 409) await refreshStock();
+      throw error;
+    }
+    try { await refreshStock(); } finally { updatePending(null); }
+  }
   return <div className="panels"><Panel title={t('inventory')}>
     {stock.data.length === 0 ? <p className="muted">{t('emptyInventory')}</p> : <ul>
       {stock.data.map((item) => <li key={item.positionId}>
@@ -248,6 +277,11 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
         sourceLocationId: source.locationId, quantities, commandId: crypto.randomUUID() },
       [productNames.get(source.productId), stockLabel.get(source.positionId)].filter(Boolean).join(' · '), false)}
       retry={(command) => sendSplit(command.request, command.sourceLabel, true)} />
+    <CorrectStock stock={stock.data} products={products.data} labels={stockLabel} pending={pendingCorrection}
+      save={(source, quantity) => sendCorrection({ positionId: source.positionId, expectedVersion: source.version,
+        quantity, commandId: crypto.randomUUID() }, [productNames.get(source.productId), stockLabel.get(source.positionId)].filter(Boolean).join(' · '), false)}
+      retry={(command) => sendCorrection(command.request, command.sourceLabel, true)} />
+    {history.data && <StockHistory entries={history.data} products={products.data} stock={stock.data} format={formatQuantity} />}
     {products.data.length > 0 && equivalences.data && <StockEquivalences
       products={products.data} stock={stock.data} labels={stockLabel} rules={equivalences.data}
       save={async (scope, target, rule) => {
@@ -256,6 +290,88 @@ export function Inventory({ householdId, actions }: { householdId: string; actio
         await refreshStock();
       }} />}
   </div>;
+}
+
+function CorrectStock({ stock, products, labels, save, pending, retry }: {
+  stock: StockEntry[]; products: Product[]; labels: Map<string, string>; pending: PendingCorrection | null;
+  save(source: StockEntry, quantity: StockQuantity | null): Promise<void>; retry(command: PendingCorrection): Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [selected, setSelected] = useState<StockEntry | null>(null);
+  const [retryError, setRetryError] = useState('');
+  const [saved, setSaved] = useState(false);
+  const names = new Map(products.map(({ id, name }) => [id, name]));
+  const present = selected && stock.some((item) => item.positionId === selected.positionId);
+  if (!stock.length && !pending && !retryError && !saved) return null;
+  return <Panel title={t('stockCorrection')}>
+    <p>{t('stockCorrectionHelp')}</p>
+    {saved && <Notice>{t('success')}</Notice>}
+    {pending && <><p>{t('stockCorrectionPending', { source: pending.sourceLabel })}</p>
+      {pending.status === 'retry' && <><Notice error>{pending.error}</Notice>
+        <button type="button" className="button" onClick={() => {
+          setRetryError('');
+          void retry(pending).then(() => { setSelected(null); setSaved(true); }).catch((error: unknown) => setRetryError(requestError(error)));
+        }}>{t('stockRetry')}</button></>}
+      {pending.status === 'sending' && <Loading />}
+    </>}
+    {!pending && retryError && <Notice error>{retryError}</Notice>}
+    <label className="field">{t('stockSource')}<select value={present ? selected.positionId : ''} disabled={Boolean(pending)} onChange={(event) => {
+      setSelected(stock.find((item) => item.positionId === event.target.value) ?? null);
+      setRetryError(''); setSaved(false);
+    }}>
+      <option value="">{t('stockChoose')}</option>
+      {stock.map((item) => <option key={item.positionId} value={item.positionId}>{names.get(item.productId) ?? t('unavailable')} · {labels.get(item.positionId)}</option>)}
+    </select></label>
+    {selected && <div hidden={Boolean(pending)}><ActionForm key={`${selected.positionId}:${selected.version}`} disabled={Boolean(pending)}
+      submit={t('stockCorrectionSave')} fields={[
+        { name: 'kind', label: t('quantityKind'), value: selected.quantity.kind,
+          options: ['UNKNOWN', 'EXACT', 'ESTIMATED', 'ABSENT'].map((value) => ({ value, label: t(value) })) },
+        { name: 'value', label: t('quantityValue'), optional: true, value: selected.quantity.kind === 'UNKNOWN' ? '' : selected.quantity.value },
+        { name: 'unit', label: t('quantityUnit'), value: selected.quantity.kind === 'UNKNOWN' ? 'piece' : selected.quantity.unit,
+          options: units.map((value) => ({ value, label: t(`unit_${value}`) })) },
+      ]} onSubmit={async ({ kind, value, unit }) => {
+        const selectedUnit = units.find((item) => item === unit);
+        if (!selectedUnit) throw new RequestError(400);
+        const observed: StockQuantity | null = kind === 'ABSENT' ? null : kind === 'UNKNOWN' ? { kind }
+          : { kind: kind === 'ESTIMATED' ? kind : 'EXACT', value: normalizeDecimal(value), unit: selectedUnit };
+        setSaved(false); setRetryError('');
+        try {
+          await save(selected, observed);
+          setSelected(null); setSaved(true);
+        } catch (error) {
+          setRetryError(requestError(error));
+          throw error;
+        }
+      }} /></div>}
+  </Panel>;
+}
+
+function StockHistory({ entries, products, stock, format }: {
+  entries: api.StockHistoryEntry[]; products: Product[]; stock: StockEntry[]; format(quantity: StockQuantity): string;
+}) {
+  const { t } = useTranslation();
+  const names = new Map(products.map(({ id, name }) => [id, name]));
+  const describe = (state: api.StockHistoryState | null) => {
+    if (!state) return t('historyAbsent');
+    const path = stock.find((item) => item.locationId === state.locationId && item.freezerId === state.freezerId)?.locationPath;
+    const name = path?.map(formatSegment).join(' › ');
+    return `${format(state.quantity)} · ${name ? t('historyCurrentPath', { name }) + ' · ' : ''}${t('historyLocation', { id: state.locationId, freezer: state.freezerId })}`;
+  };
+  function amount(value: api.StockWithdrawalAmount) {
+    if (value.kind === 'MEASURED') return `${value.value} ${t(`unit_${value.unit}`)}`;
+    if (value.kind === 'FRACTION') return `${value.numerator}/${value.denominator} · ${t(value.basis)}`;
+    return t(value.kind);
+  }
+  return <Panel title={t('stockHistory')}>
+    {!entries.length ? <p>{t('historyEmpty')}</p> : <ol>{entries.map((entry) => <li key={entry.id}>
+      <strong>{t(`historyOperation_${entry.operation}`)}</strong>{' · '}{new Intl.DateTimeFormat('fr-FR', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(entry.occurredAt))}
+      {' · '}{names.get(entry.productId) ?? t('unavailable')} · {t('historyActor', { id: entry.actorId })} · {t('historyManual')}
+      <div>{t('historyPosition', { id: entry.positionId })}</div>
+      <div>{t('historyBefore')}: {describe(entry.before)} · {t('historyAfter')}: {describe(entry.after)}</div>
+      {entry.amount && <div>{t('historyAmount')}: {amount(entry.amount)}</div>}
+      {entry.children.map((child) => <div key={child.positionId}>{t('stockContainerId', { id: child.positionId })}: {describe(child)}</div>)}
+    </li>)}</ol>}
+  </Panel>;
 }
 
 function SplitContainers({ stock, products, labels, save, pending, retry }: {

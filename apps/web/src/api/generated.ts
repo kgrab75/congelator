@@ -127,14 +127,112 @@ export interface SplitStockInput {
   quantities: string[];
 }
 
-export type StockWithdrawalInputOperation = typeof StockWithdrawalInputOperation[keyof typeof StockWithdrawalInputOperation];
+export type StockUnknownQuantityKind = typeof StockUnknownQuantityKind[keyof typeof StockUnknownQuantityKind];
 
 
-export const StockWithdrawalInputOperation = {
+export const StockUnknownQuantityKind = {
+  UNKNOWN: 'UNKNOWN',
+} as const;
+
+export interface StockUnknownQuantity {
+  kind: StockUnknownQuantityKind;
+}
+
+export type StockKnownQuantityKind = typeof StockKnownQuantityKind[keyof typeof StockKnownQuantityKind];
+
+
+export const StockKnownQuantityKind = {
+  EXACT: 'EXACT',
+  ESTIMATED: 'ESTIMATED',
+} as const;
+
+export type StockKnownQuantityUnit = typeof StockKnownQuantityUnit[keyof typeof StockKnownQuantityUnit];
+
+
+export const StockKnownQuantityUnit = {
+  g: 'g',
+  kg: 'kg',
+  ml: 'ml',
+  cl: 'cl',
+  l: 'l',
+  piece: 'piece',
+  unit: 'unit',
+  portion: 'portion',
+  packet: 'packet',
+  box: 'box',
+  bag: 'bag',
+  jar: 'jar',
+} as const;
+
+export interface StockKnownQuantity {
+  kind: StockKnownQuantityKind;
+  value: string;
+  unit: StockKnownQuantityUnit;
+}
+
+export interface CorrectStockInput {
+  commandId: string;
+  positionId: string;
+  /**
+     * @minimum 1
+     * @maximum 2147483647
+     */
+  expectedVersion: number;
+  quantity: StockUnknownQuantity | StockKnownQuantity | null;
+}
+
+export type StockQuantity = StockUnknownQuantity | StockKnownQuantity;
+
+export interface StockHistoryState {
+  freezerId: string;
+  locationId: string;
+  quantity: StockQuantity;
+}
+
+export interface StockHistoryChild {
+  positionId: string;
+  freezerId: string;
+  locationId: string;
+  quantity: StockQuantity;
+}
+
+export type StockHistoryEntryOperation = typeof StockHistoryEntryOperation[keyof typeof StockHistoryEntryOperation];
+
+
+export const StockHistoryEntryOperation = {
+  ADD: 'ADD',
   CONSUME: 'CONSUME',
   DISCARD: 'DISCARD',
   THAW: 'THAW',
+  MOVE: 'MOVE',
+  SPLIT: 'SPLIT',
+  CORRECT: 'CORRECT',
 } as const;
+
+export type StockHistoryEntrySource = typeof StockHistoryEntrySource[keyof typeof StockHistoryEntrySource];
+
+
+export const StockHistoryEntrySource = {
+  MANUAL: 'MANUAL',
+} as const;
+
+/**
+ * @nullable
+ */
+export type StockHistoryEntryBefore = {
+  freezerId: string;
+  locationId: string;
+  quantity: StockQuantity;
+} | null;
+
+/**
+ * @nullable
+ */
+export type StockHistoryEntryAfter = {
+  freezerId: string;
+  locationId: string;
+  quantity: StockQuantity;
+} | null;
 
 export type StockMeasuredWithdrawalKind = typeof StockMeasuredWithdrawalKind[keyof typeof StockMeasuredWithdrawalKind];
 
@@ -211,6 +309,32 @@ export interface StockFractionWithdrawal {
 
 export type StockWithdrawalAmount = StockMeasuredWithdrawal | StockOtherWithdrawal | StockFractionWithdrawal;
 
+export interface StockHistoryEntry {
+  id: string;
+  lotId: string;
+  positionId: string;
+  productId: string;
+  actorId: string;
+  operation: StockHistoryEntryOperation;
+  source: StockHistoryEntrySource;
+  occurredAt: string;
+  /** @nullable */
+  before: StockHistoryEntryBefore;
+  /** @nullable */
+  after: StockHistoryEntryAfter;
+  children: StockHistoryChild[];
+  amount?: StockWithdrawalAmount;
+}
+
+export type StockWithdrawalInputOperation = typeof StockWithdrawalInputOperation[keyof typeof StockWithdrawalInputOperation];
+
+
+export const StockWithdrawalInputOperation = {
+  CONSUME: 'CONSUME',
+  DISCARD: 'DISCARD',
+  THAW: 'THAW',
+} as const;
+
 export interface StockWithdrawalInput {
   commandId: string;
   positionId: string;
@@ -219,51 +343,6 @@ export interface StockWithdrawalInput {
   operation: StockWithdrawalInputOperation;
   amount: StockWithdrawalAmount;
 }
-
-export type StockUnknownQuantityKind = typeof StockUnknownQuantityKind[keyof typeof StockUnknownQuantityKind];
-
-
-export const StockUnknownQuantityKind = {
-  UNKNOWN: 'UNKNOWN',
-} as const;
-
-export interface StockUnknownQuantity {
-  kind: StockUnknownQuantityKind;
-}
-
-export type StockKnownQuantityKind = typeof StockKnownQuantityKind[keyof typeof StockKnownQuantityKind];
-
-
-export const StockKnownQuantityKind = {
-  EXACT: 'EXACT',
-  ESTIMATED: 'ESTIMATED',
-} as const;
-
-export type StockKnownQuantityUnit = typeof StockKnownQuantityUnit[keyof typeof StockKnownQuantityUnit];
-
-
-export const StockKnownQuantityUnit = {
-  g: 'g',
-  kg: 'kg',
-  ml: 'ml',
-  cl: 'cl',
-  l: 'l',
-  piece: 'piece',
-  unit: 'unit',
-  portion: 'portion',
-  packet: 'packet',
-  box: 'box',
-  bag: 'bag',
-  jar: 'jar',
-} as const;
-
-export interface StockKnownQuantity {
-  kind: StockKnownQuantityKind;
-  value: string;
-  unit: StockKnownQuantityUnit;
-}
-
-export type StockQuantity = StockUnknownQuantity | StockKnownQuantity;
 
 export interface LocationPathSegment {
   name: string;
@@ -280,6 +359,8 @@ export interface StockEntry {
   locationPath?: LocationPathSegment[];
   quantity: StockQuantity;
   individualContainer: boolean;
+  /** @minimum 1 */
+  version: number;
 }
 
 export interface StockTotal {
@@ -1670,6 +1751,46 @@ export const listStockTotals = async (householdId: string, options?: RequestInit
 
 
 
+export type listStockHistoryResponse200 = {
+  data: StockHistoryEntry[]
+  status: 200
+}
+
+export type listStockHistoryResponseSuccess = (listStockHistoryResponse200) & {
+  headers: Headers;
+};
+;
+
+export type listStockHistoryResponse = (listStockHistoryResponseSuccess)
+
+export const getListStockHistoryUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/stock/history`
+}
+
+export const listStockHistory = async (householdId: string, options?: RequestInit): Promise<listStockHistoryResponse> => {
+
+  const res = await fetch(getListStockHistoryUrl(householdId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: listStockHistoryResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as listStockHistoryResponse
+}
+
+
+
 export type listStockEquivalencesResponse200 = {
   data: ScopedStockEquivalence[]
   status: 200
@@ -1877,6 +1998,47 @@ export const splitStock = async (householdId: string,
 
   const data: splitStockResponse['data'] = body ? JSON.parse(body) : undefined
   return { data, status: res.status, headers: res.headers } as splitStockResponse
+}
+
+
+
+export type correctStockResponse204 = {
+  data: void
+  status: 204
+}
+
+export type correctStockResponseSuccess = (correctStockResponse204) & {
+  headers: Headers;
+};
+;
+
+export type correctStockResponse = (correctStockResponseSuccess)
+
+export const getCorrectStockUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/stock/corrections`
+}
+
+export const correctStock = async (householdId: string,
+    correctStockInput: CorrectStockInput, options?: RequestInit): Promise<correctStockResponse> => {
+
+  const res = await fetch(getCorrectStockUrl(householdId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(correctStockInput)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: correctStockResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as correctStockResponse
 }
 
 

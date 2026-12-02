@@ -1,10 +1,29 @@
 import type { Pool } from 'pg';
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
-import type { AddResult, ChangeResult, EquivalenceScope, InventoryStore, ScopedEquivalence, SplitStock, StockProjection } from '../application/inventory.js';
+import type { AddResult, ChangeResult, CorrectStock, EquivalenceScope, InventoryStore, RawHistoryEntry, ScopedEquivalence, SplitStock, StockProjection } from '../application/inventory.js';
 import type { Equivalence, PositionCommand, PositionQuantityContext, Quantity, StockAdded, StockPosition, StockPositionChanged } from '../domain/stock.js';
 
 export class PostgresInventoryStore implements InventoryStore {
   constructor(private readonly pool: Pool) {}
+  correct(actor: string, householdId: string, commandId: string, input: CorrectStock, decide: (source: StockPosition) => StockPosition | null) {
+    return withDatabaseActor(this.pool, actor, async (client) => {
+      const sql = 'SELECT app.correct_stock($1, $2, $3::jsonb, $4::jsonb) AS result';
+      const args = [householdId, commandId, JSON.stringify(input)];
+      const { rows: [{ result }] } = await client.query<{ result: ChangeResult | { status: 'ready'; before: StockPosition } }>(sql, [...args, null]);
+      if (result.status !== 'ready') return result;
+      const after = decide(result.before);
+      const { rows: [applied] } = await client.query<{ result: ChangeResult }>(sql, [...args, JSON.stringify(after)]);
+      return applied.result;
+    }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
+  }
+  history(actor: string, householdId: string) {
+    return withDatabaseActor(this.pool, actor, async (client) => {
+      const { rows: [{ result }] } = await client.query<{ result: RawHistoryEntry[] | null }>(
+        'SELECT app.list_stock_history($1) AS result', [householdId],
+      );
+      return result;
+    }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
+  }
   split(actor: string, householdId: string, commandId: string, input: SplitStock, decide: (source: Quantity) => string[] | null) {
     return withDatabaseActor(this.pool, actor, async (client) => {
       const sql = 'SELECT app.split_stock($1, $2, $3::jsonb, $4::jsonb) AS result';
@@ -23,7 +42,7 @@ export class PostgresInventoryStore implements InventoryStore {
       const { rows: [{ result }] } = await client.query<{ result: AddResult }>(
         'SELECT app.add_stock($1, $2, $3::jsonb) AS result', [householdId, commandId, JSON.stringify(payload)],
       );
-      return result.status === 'created' ? { ...result, stock: { ...result.stock, individualContainer: false } } : result;
+      return result.status === 'created' ? { ...result, stock: { ...result.stock, individualContainer: false, version: 1 } } : result;
     }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
   }
   change(actor: string, householdId: string, commandId: string, command: PositionCommand,
@@ -69,7 +88,7 @@ export class PostgresInventoryStore implements InventoryStore {
         )
         SELECT (SELECT coalesce(jsonb_agg(jsonb_build_object(
           'entry', jsonb_build_object(
-          'lotId', lot.id, 'positionId', position.id, 'productId', lot.product_id, 'individualContainer', position.individual_container,
+          'lotId', lot.id, 'positionId', position.id, 'productId', lot.product_id, 'individualContainer', position.individual_container, 'version', lot.version,
           'freezerId', position.freezer_id, 'locationId', position.location_id, 'locationPath', location.path,
           'quantity', CASE WHEN position.quantity_kind = 'UNKNOWN' THEN jsonb_build_object('kind', 'UNKNOWN')
             ELSE jsonb_build_object('kind', position.quantity_kind, 'value', trim_scale(position.quantity_value)::text, 'unit', position.unit) END

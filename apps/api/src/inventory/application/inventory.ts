@@ -1,9 +1,21 @@
-import { addStock, changePosition, splitPosition, stockEquivalence, summarizeStock, withdrawalAmount } from '../domain/stock.js';
-import type { Equivalence, MovePosition, PositionCommand, PositionQuantityContext, Quantity, StockAdded, StockPosition, StockPositionChanged, WithdrawPosition } from '../domain/stock.js';
+import { addStock, changePosition, correctPosition, quantity, splitPosition, stockEquivalence, summarizeStock, withdrawalAmount } from '../domain/stock.js';
+import type { Equivalence, MovePosition, PositionCommand, PositionQuantityContext, Quantity, StockAdded, StockPosition, StockPositionChanged, WithdrawPosition, WithdrawalAmount } from '../domain/stock.js';
 export interface AddStock { productId: string; freezerId: string; locationId: string; quantity: Quantity }
 export interface LocationPathSegment { name: string; ordinal: number | null }
-export interface StockEntry extends AddStock { lotId: string; positionId: string; individualContainer: boolean; locationPath?: LocationPathSegment[] }
+export interface StockEntry extends AddStock { lotId: string; positionId: string; version: number; individualContainer: boolean; locationPath?: LocationPathSegment[] }
 export interface SplitStock { positionId: string; sourceFreezerId: string; sourceLocationId: string; quantities: string[] }
+export interface CorrectStock { positionId: string; expectedVersion: number; quantity: Quantity | null }
+export interface HistoryState { freezerId: string; locationId: string; quantity: Quantity }
+export interface HistoryChild extends HistoryState { positionId: string }
+export interface RawHistoryEntry {
+  id: string; lotId: string; positionId: string; productId: string; actorId: string; operation: string;
+  source: string; occurredAt: string;
+  details: { before?: HistoryState | null; after?: HistoryState | null; quantity?: Quantity; freezerId?: string;
+    locationId?: string; amount?: WithdrawalAmount; containers?: HistoryChild[] };
+}
+export interface HistoryEntry extends Omit<RawHistoryEntry, 'details'> {
+  before: HistoryState | null; after: HistoryState | null; children: HistoryChild[]; amount?: WithdrawalAmount;
+}
 export type AddResult = { status: 'created'; stock: StockEntry } | { status: 'unavailable' } | { status: 'conflict' };
 export type ChangeResult = { status: 'applied' | 'unavailable' | 'conflict' };
 type PositionDecision = (before: StockPosition, context?: PositionQuantityContext) => StockPositionChanged | null;
@@ -12,6 +24,9 @@ export type EquivalenceScope = typeof equivalenceScopes[number];
 export interface ScopedEquivalence { scope: EquivalenceScope; targetId: string; rule: Equivalence }
 export interface StockProjection { entry: StockEntry; equivalence?: Equivalence }
 export interface InventoryStore {
+  correct(actor: string, householdId: string, commandId: string, input: CorrectStock,
+    decide: (source: StockPosition) => StockPosition | null): Promise<ChangeResult>;
+  history(actor: string, householdId: string): Promise<RawHistoryEntry[] | null>;
   split(actor: string, householdId: string, commandId: string, input: SplitStock, decide: (source: Quantity) => string[] | null): Promise<ChangeResult>;
   change(actor: string, householdId: string, commandId: string, command: PositionCommand, decide: PositionDecision): Promise<ChangeResult>;
   add(actor: string, householdId: string, commandId: string, event: StockAdded): Promise<AddResult>;
@@ -21,6 +36,24 @@ export interface InventoryStore {
 }
 export class Inventory {
   constructor(private readonly store: InventoryStore) {}
+  correct(actor: string, householdId: string, commandId: string, input: Omit<CorrectStock, 'quantity'> & { quantity: unknown }) {
+    const observed = input.quantity === null ? null : quantity(input.quantity);
+    const command: CorrectStock = { ...input, quantity: observed };
+    return this.store.correct(actor, householdId, commandId, command, (before) => correctPosition(before, observed));
+  }
+  async history(actor: string, householdId: string): Promise<HistoryEntry[] | null> {
+    const entries = await this.store.history(actor, householdId);
+    if (entries === null) return null;
+    return entries.map(({ details, ...entry }) => {
+      const state = (value: HistoryState | null | undefined): HistoryState | null => value
+        ? { freezerId: value.freezerId, locationId: value.locationId, quantity: value.quantity } : null;
+      const added = details.quantity && details.freezerId && details.locationId
+        ? { freezerId: details.freezerId, locationId: details.locationId, quantity: details.quantity } : null;
+      return { ...entry, before: state(details.before), after: state(details.after) ?? added,
+        children: (details.containers ?? []).map((child) => ({ positionId: child.positionId, ...state(child)! })),
+        ...(details.amount ? { amount: details.amount } : {}) };
+    });
+  }
   split(actor: string, householdId: string, commandId: string, input: SplitStock) {
     return this.store.split(actor, householdId, commandId, input,
       (source) => splitPosition(source, input.quantities)?.map((part) => part.value) ?? null);

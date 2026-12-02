@@ -7,16 +7,33 @@ const knownQuantity = objectSchema({
   value: textField,
   unit: { type: 'string', enum: [...units] },
 });
+const nullableQuantity = { oneOf: [schemaRef('StockUnknownQuantity'), schemaRef('StockKnownQuantity'),
+  { type: 'object', nullable: true, enum: [null] }] };
+const nullableHistoryState = { ...objectSchema({ freezerId: textField, locationId: textField, quantity: schemaRef('StockQuantity') }), nullable: true };
 const stock = objectSchema({
   lotId: textField, positionId: textField, productId: textField, freezerId: textField, locationId: textField,
   locationPath: arraySchema(schemaRef('LocationPathSegment')), quantity: schemaRef('StockQuantity'), individualContainer: { type: 'boolean' },
-}, ['lotId', 'positionId', 'productId', 'freezerId', 'locationId', 'quantity', 'individualContainer']);
+  version: { type: 'integer', minimum: 1 },
+}, ['lotId', 'positionId', 'productId', 'freezerId', 'locationId', 'quantity', 'individualContainer', 'version']);
 const commandFields = { commandId: textField, positionId: textField, sourceFreezerId: textField, sourceLocationId: textField };
 export const inventorySchemas = {
   StockMoveInput: objectSchema({
     ...commandFields, operation: { type: 'string', enum: ['MOVE'] }, freezerId: textField, locationId: textField,
   }),
   SplitStockInput: objectSchema({ ...commandFields, quantities: arraySchema(textField) }),
+  CorrectStockInput: objectSchema({ commandId: textField, positionId: textField,
+    expectedVersion: { type: 'integer', minimum: 1, maximum: 2147483647 },
+    quantity: nullableQuantity }),
+  StockHistoryState: objectSchema({ freezerId: textField, locationId: textField, quantity: schemaRef('StockQuantity') }),
+  StockHistoryChild: objectSchema({ positionId: textField, freezerId: textField, locationId: textField, quantity: schemaRef('StockQuantity') }),
+  StockHistoryEntry: objectSchema({
+    id: textField, lotId: textField, positionId: textField, productId: textField, actorId: textField,
+    operation: { type: 'string', enum: ['ADD', 'CONSUME', 'DISCARD', 'THAW', 'MOVE', 'SPLIT', 'CORRECT'] },
+    source: { type: 'string', enum: ['MANUAL'] }, occurredAt: { type: 'string', format: 'date-time' },
+    before: nullableHistoryState,
+    after: nullableHistoryState,
+    children: arraySchema(schemaRef('StockHistoryChild')), amount: schemaRef('StockWithdrawalAmount'),
+  }, ['id', 'lotId', 'positionId', 'productId', 'actorId', 'operation', 'source', 'occurredAt', 'before', 'after', 'children']),
   StockWithdrawalInput: objectSchema({
     ...commandFields, operation: { type: 'string', enum: [...withdrawalOperations] }, amount: schemaRef('StockWithdrawalAmount'),
   }),
@@ -52,3 +69,4 @@ export const stockList = arraySchema(schemaRef('StockEntry'));
 export const changeStockInput = { oneOf: [schemaRef('StockMoveInput'), schemaRef('StockWithdrawalInput')] };
 export const stockTotals = arraySchema(schemaRef('StockTotal'));
 export const stockEquivalences = arraySchema(schemaRef('ScopedStockEquivalence'));
+export const stockHistory = arraySchema(schemaRef('StockHistoryEntry'));

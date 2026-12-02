@@ -293,6 +293,7 @@ test('installable mobile shell caches static assets while private API and deep l
 });
 
 test('finds catalog products, retries stock commands and changes selected stock', async ({ page }) => {
+  test.setTimeout(60_000);
   await page.goto('/');
   await signIn(page, owner);
   await newHome(page, 'Catalogue maison');
@@ -447,7 +448,7 @@ async function verifyStockRetry(page: Page) {
     await route.fulfill({ response });
   });
   const add = page.getByRole('button', { name: 'Ajouter au stock' });
-  const entries = page.getByRole('listitem').filter({ hasText: 'Soupe de légumes' });
+  const entries = page.getByRole('region', { name: 'Inventaire' }).getByRole('listitem').filter({ hasText: 'Soupe de légumes' });
   const stockResponse = (method: string) => page.waitForResponse((response) => response.request().method() === method
     && new URL(response.url()).pathname.endsWith('/stock'));
   try {
@@ -708,6 +709,53 @@ async function verifyStockChanges(page: Page) {
   await changes.getByLabel('Emplacement de destination').selectOption({ label: 'Cuisine › Tiroir 1' });
   await changes.getByRole('button', { name: 'Déplacer le stock' }).click();
   await expect(addition.getByText(containerLabel!.replace('Cuisine ·', 'Cuisine › Tiroir 1 ·'), { exact: false })).toHaveCount(1);
+  const correction = page.getByRole('region', { name: 'Corriger le stock observé' });
+  await correction.getByLabel('Lot et emplacement de départ').selectOption({ label: 'Compote · Cuisine › Tiroir 3 · Quantité inconnue' });
+  await correction.getByLabel('Précision de la quantité').selectOption('ESTIMATED');
+  await correction.getByLabel('Quantité', { exact: true }).fill('2');
+  await correction.getByLabel('Unité', { exact: true }).selectOption('piece');
+  await correction.getByRole('button', { name: 'Enregistrer la correction' }).click();
+  await expect(correction.getByRole('status')).toContainText('Modification enregistrée');
+  await expect(addition).toContainText('Cuisine › Tiroir 3 · ≈ 2 pièce');
+  const history = page.getByRole('region', { name: 'Historique des mouvements' });
+  await expect(history).toContainText('Correction');
+  await expect(history).toContainText('Quantité inconnue');
+  await expect(history).toContainText('≈ 2 pièce');
+  const movedLabel = containerLabel!.replace('Cuisine ·', 'Cuisine › Tiroir 1 ·');
+  await correction.getByLabel('Lot et emplacement de départ').selectOption({ label: `Compote · ${movedLabel}` });
+  await correction.getByLabel('Quantité', { exact: true }).fill('2');
+  const correctionRequests: unknown[] = [];
+  await page.route('**/api/households/*/stock/corrections', async (route) => {
+    correctionRequests.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    expect(response.status()).toBe(204);
+    if (correctionRequests.length === 1) return route.abort('failed');
+    await route.fulfill({ response });
+  });
+  await correction.getByRole('button', { name: 'Enregistrer la correction' }).click();
+  await expect(correction.getByRole('alert').first()).toBeVisible();
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  const correctionRetry = page.waitForResponse((response) => response.request().method() === 'POST' && response.url().endsWith('/stock/corrections'));
+  await correction.getByRole('button', { name: 'Réessayer cette action' }).click();
+  expect((await correctionRetry).status()).toBe(204);
+  expect(correctionRequests[1]).toEqual(correctionRequests[0]);
+  await page.unroute('**/api/households/*/stock/corrections');
+  await expect(addition).toContainText('Cuisine › Tiroir 1 · 2 paquet · Conditionnement');
+  const active = await (await page.request.get(stockUrl.href)).json() as Array<{ positionId: string; freezerId: string; locationId: string }>;
+  const chosen = active[0];
+  await correction.getByLabel('Lot et emplacement de départ').selectOption(chosen.positionId);
+  await correction.getByLabel('Précision de la quantité').selectOption('UNKNOWN');
+  for (const item of active) {
+    const response = await page.request.post(`${stockUrl.href}/changes`, { headers: { origin: stockUrl.origin }, data: {
+      commandId: crypto.randomUUID(), positionId: item.positionId, sourceFreezerId: item.freezerId,
+      sourceLocationId: item.locationId, operation: 'CONSUME', amount: { kind: 'ALL' },
+    } });
+    expect(response.status()).toBe(204);
+  }
+  await correction.getByRole('button', { name: 'Enregistrer la correction' }).click();
+  await expect(correction.getByRole('alert').first()).toContainText('incompatible avec l’état actuel');
+  await expect(addition).toContainText('Aucun stock enregistré');
   await assertNoAccessibilityViolations(page);
 }
 
