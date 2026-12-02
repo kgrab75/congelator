@@ -90,6 +90,16 @@ export interface FreezerDetail {
 export interface Product {
   id: string;
   name: string;
+  /** @maxItems 20 */
+  aliases: string[];
+  globalProductId?: string;
+}
+
+export interface GlobalProduct {
+  id: string;
+  name: string;
+  brand?: string;
+  barcode?: string;
 }
 
 export type StockMoveInputOperation = typeof StockMoveInputOperation[keyof typeof StockMoveInputOperation];
@@ -406,12 +416,28 @@ export type EditLocationBody = {
   parentId: string;
 };
 
+export type ListProductsParams = {
+  /** @maxLength 200 */
+  q?: string;
+};
+
 export type CreateProductBody = {
   name: string;
 };
 
 export type RenameProductBody = {
   name: string;
+  /** @maxItems 20 */
+  aliases?: string[];
+};
+
+export type SearchGlobalProductsParams = {
+  /** @maxLength 200 */
+  q?: string;
+};
+
+export type LinkGlobalProductBody = {
+  productId?: string;
 };
 
 export type AddStockBody = {
@@ -1301,17 +1327,26 @@ export type listProductsResponseSuccess = (listProductsResponse200) & {
 
 export type listProductsResponse = (listProductsResponseSuccess)
 
-export const getListProductsUrl = (householdId: string,) => {
+export const getListProductsUrl = (householdId: string,
+    params?: ListProductsParams,) => {
+  const normalizedParams = new URLSearchParams();
 
+  Object.entries(params || {}).forEach(([key, value]) => {
 
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
 
+  const stringifiedParams = normalizedParams.toString();
 
-  return `/api/households/${householdId}/products`
+  return stringifiedParams.length > 0 ? `/api/households/${householdId}/products?${stringifiedParams}` : `/api/households/${householdId}/products`
 }
 
-export const listProducts = async (householdId: string, options?: RequestInit): Promise<listProductsResponse> => {
+export const listProducts = async (householdId: string,
+    params?: ListProductsParams, options?: RequestInit): Promise<listProductsResponse> => {
 
-  const res = await fetch(getListProductsUrl(householdId),
+  const res = await fetch(getListProductsUrl(householdId,params),
   {
     ...options,
     method: 'GET'
@@ -1409,6 +1444,98 @@ export const renameProduct = async (householdId: string,
 
   const data: renameProductResponse['data'] = body ? JSON.parse(body) : undefined
   return { data, status: res.status, headers: res.headers } as renameProductResponse
+}
+
+
+
+export type searchGlobalProductsResponse200 = {
+  data: GlobalProduct[]
+  status: 200
+}
+
+export type searchGlobalProductsResponseSuccess = (searchGlobalProductsResponse200) & {
+  headers: Headers;
+};
+;
+
+export type searchGlobalProductsResponse = (searchGlobalProductsResponseSuccess)
+
+export const getSearchGlobalProductsUrl = (householdId: string,
+    params?: SearchGlobalProductsParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/households/${householdId}/global-products?${stringifiedParams}` : `/api/households/${householdId}/global-products`
+}
+
+export const searchGlobalProducts = async (householdId: string,
+    params?: SearchGlobalProductsParams, options?: RequestInit): Promise<searchGlobalProductsResponse> => {
+
+  const res = await fetch(getSearchGlobalProductsUrl(householdId,params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: searchGlobalProductsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as searchGlobalProductsResponse
+}
+
+
+
+export type linkGlobalProductResponse200 = {
+  data: Product
+  status: 200
+}
+
+export type linkGlobalProductResponseSuccess = (linkGlobalProductResponse200) & {
+  headers: Headers;
+};
+;
+
+export type linkGlobalProductResponse = (linkGlobalProductResponseSuccess)
+
+export const getLinkGlobalProductUrl = (householdId: string,
+    globalProductId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/global-products/${globalProductId}/link`
+}
+
+export const linkGlobalProduct = async (householdId: string,
+    globalProductId: string,
+    linkGlobalProductBody: LinkGlobalProductBody, options?: RequestInit): Promise<linkGlobalProductResponse> => {
+
+  const res = await fetch(getLinkGlobalProductUrl(householdId,globalProductId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(linkGlobalProductBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: linkGlobalProductResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as linkGlobalProductResponse
 }
 
 

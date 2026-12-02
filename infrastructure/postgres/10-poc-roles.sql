@@ -28,15 +28,16 @@ CREATE ROLE congelator_migrator LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATER
   PASSWORD :'migrator_password';
 CREATE ROLE congelator_runtime LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
   PASSWORD :'runtime_password';
+CREATE ROLE congelator_catalog_maintainer NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 
 REVOKE ALL ON DATABASE congelator FROM PUBLIC;
 REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC;
-GRANT CONNECT ON DATABASE congelator TO congelator_migrator, congelator_runtime;
+GRANT CONNECT ON DATABASE congelator TO congelator_migrator, congelator_runtime, congelator_catalog_maintainer;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 
 CREATE SCHEMA app AUTHORIZATION congelator_migrator;
 CREATE SCHEMA poc_migrations AUTHORIZATION congelator_migrator;
-GRANT USAGE ON SCHEMA app TO congelator_runtime;
+GRANT USAGE ON SCHEMA app TO congelator_runtime, congelator_catalog_maintainer;
 
 CREATE TABLE app.poc_bootstrap_status (
   id boolean PRIMARY KEY DEFAULT true CHECK (id),

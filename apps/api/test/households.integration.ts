@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -142,6 +143,12 @@ beforeAll(async () => {
     ...selection, commandId: crypto.randomUUID(), operation: 'CONSUME',
     amount: { kind: 'MEASURED', value: '0.25', unit: 'kg' },
   })).status).toBe(204);
+  expect(await migrateHouseholds(migrationConnection, { to: 'Migration20261201000800' })).toHaveLength(1);
+  await bootstrap.query('GRANT congelator_catalog_maintainer TO congelator_runtime');
+  try {
+    await expect(migrateHouseholds(migrationConnection)).rejects.toThrow('Catalog maintainer role has unsafe memberships');
+    expect((await bootstrap.query("SELECT to_regclass('app.global_product') AS catalog")).rows).toEqual([{ catalog: null }]);
+  } finally { await bootstrap.query('REVOKE congelator_catalog_maintainer FROM congelator_runtime'); }
   expect(await migrateHouseholds(migrationConnection)).toHaveLength(1);
   expect(await migrateHouseholds(migrationConnection)).toEqual([]);
 });
@@ -531,6 +538,7 @@ it('rolls back membership when persisting invitation consumption fails', async (
 async function waitForBlockedQuery(blockingPid: number, query: string) {
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
+    await bootstrap.query('SELECT pg_catalog.pg_stat_clear_snapshot()');
     const { rowCount } = await bootstrap.query(`
       SELECT 1 FROM pg_catalog.pg_stat_activity
       WHERE query = $2 AND $1 = ANY(pg_catalog.pg_blocking_pids(pid))
@@ -1373,11 +1381,11 @@ it('rechecks catalog membership when a write waits for a concurrent revocation',
         .toEqual([{ result: 'ended' }]);
       editing = request(`/${home.id}/products/${product.id}`, memberCookie, { name: 'Denied' }, origin, abort.signal, 'PATCH');
       void editing.catch(() => undefined);
-      await waitForBlockedQuery(pid, 'SELECT app.rename_household_product($1, $2, $3) AS success');
+      await waitForBlockedQuery(pid, 'SELECT app.rename_household_product($1, $2, $3, $4) AS success');
     });
     expect((await editing)?.status).toBe(404);
   } finally { abort.abort(); }
-  expect(await (await request(`/${home.id}/products`, ownerCookie)).json()).toEqual([{ id: product.id, name: 'Existing' }]);
+  expect(await (await request(`/${home.id}/products`, ownerCookie)).json()).toEqual([{ id: product.id, name: 'Existing', aliases: [] }]);
 });
 
 it('adds stock once atomically, enforces tenant isolation and deletes household inventory', async () => {
@@ -1710,4 +1718,222 @@ it('rolls back a withdrawal and refuses unauthorized changes or replays even wit
   expect(await (await request(path, ownerCookie)).json()).toEqual([expect.objectContaining({
     ...stock, quantity: { kind: 'EXACT', value: '1', unit: 'piece' },
   })]);
+});
+
+it('isolates linked global products, private aliases and maintainer provenance', async () => {
+  const first = await create('Global first household');
+  const second = await create('Global second household', outsiderCookie);
+  const { rows: [{ id: globalId }] } = await bootstrap.query<{ id: string }>(
+    'SELECT app.create_global_product($1, $2, $3, $4) AS id', ['Synthetic peas', 'Example', '1234567890123', 'Fixture source'],
+  );
+  const { rows: [{ id: duplicateId }] } = await bootstrap.query<{ id: string }>(
+    'SELECT app.create_global_product($1, $2, $3, $4) AS id', ['Synthetic duplicate', null, null, 'Duplicate source'],
+  );
+  const globalPath = (home: string) => `/${home}/global-products`;
+  expect((await request(`${globalPath(first.id)}?q=1234567890123`, outsiderCookie)).status).toBe(404);
+  expect((await request(`${globalPath(first.id)}?q=peas`)).status).toBe(401);
+  const found = await request(`${globalPath(first.id)}?q=1234567890123`, ownerCookie);
+  expect(found.headers.get('cache-control')).toContain('no-store');
+  expect(await found.json()).toEqual([{ id: globalId, name: 'Synthetic peas', brand: 'Example', barcode: '1234567890123' }]);
+  expect((await request(`${globalPath(first.id)}/${globalId}/link`, outsiderCookie, {})).status).toBe(404);
+  expect((await request(`${globalPath(first.id)}/${globalId}/link`, ownerCookie, {}, null)).status).toBe(403);
+  const firstLink = await request(`${globalPath(first.id)}/${globalId}/link`, ownerCookie, {});
+  expect(firstLink.status).toBe(200);
+  const firstProduct = await firstLink.json() as { id: string; name: string; aliases: string[]; globalProductId: string };
+  expect(firstProduct).toMatchObject({ name: 'Synthetic peas', aliases: [], globalProductId: globalId });
+  expect(await (await request(`${globalPath(first.id)}/${globalId}/link`, ownerCookie, {})).json()).toEqual(firstProduct);
+  const duplicateLink = await request(`${globalPath(first.id)}/${duplicateId}/link`, ownerCookie, {});
+  expect(duplicateLink.status).toBe(200);
+  const duplicateProduct = await duplicateLink.json() as typeof firstProduct;
+  const otherLink = await request(`${globalPath(second.id)}/${globalId}/link`, outsiderCookie, {});
+  const secondProduct = await otherLink.json() as typeof firstProduct;
+  expect(otherLink.status).toBe(200);
+  expect(secondProduct.id).not.toBe(firstProduct.id);
+  const firstRule = { fromUnit: 'packet', toUnit: 'g', value: '250' };
+  const secondRule = { ...firstRule, value: '500' };
+  expect((await request(`/${first.id}/stock/equivalences/PRODUCT/${firstProduct.id}`, ownerCookie,
+    firstRule, origin, undefined, 'PUT')).status).toBe(204);
+  expect((await request(`/${second.id}/stock/equivalences/PRODUCT/${secondProduct.id}`, outsiderCookie,
+    secondRule, origin, undefined, 'PUT')).status).toBe(204);
+  expect((await request(`/${first.id}/products/${firstProduct.id}`, ownerCookie,
+    { name: 'Private peas', aliases: ['green beans'] }, origin, undefined, 'PATCH')).status).toBe(204);
+  expect(await (await request(`/${first.id}/products?q=green`, ownerCookie)).json()).toEqual([
+    { ...firstProduct, name: 'Private peas', aliases: ['green beans'] },
+  ]);
+  expect(await (await request(`/${second.id}/products`, outsiderCookie)).json()).toEqual([secondProduct]);
+  expect(await (await request(`${globalPath(first.id)}?q=peas`, ownerCookie)).json()).toEqual([
+    { id: globalId, name: 'Synthetic peas', brand: 'Example', barcode: '1234567890123' },
+  ]);
+  await expect(runtime.query('SELECT * FROM app.global_product_provenance')).rejects.toMatchObject({ code: '42501' });
+  await expect(runtime.query('SELECT app.create_global_product($1, $2, $3, $4)', ['Injected', null, null, 'source']))
+    .rejects.toMatchObject({ code: '42501' });
+  await expect(runtime.query('SELECT * FROM app.global_product')).rejects.toMatchObject({ code: '42501' });
+  expect((await bootstrap.query(`SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class
+    WHERE oid = 'app.household_product'::regclass`)).rows).toEqual([{ relrowsecurity: true, relforcerowsecurity: true }]);
+  await asActor(users[2].id, async (client) => {
+    expect((await client.query('SELECT id FROM app.household_product WHERE household_id = $1', [first.id])).rows).toEqual([]);
+  });
+  await bootstrap.query('SET ROLE congelator_catalog_maintainer');
+  try {
+    expect((await bootstrap.query('SELECT app.correct_global_product($1, $2, $3, $4, $5) AS done',
+      [globalId, 'Corrected peas', 'Example', '1234567890123', 'Correction source'])).rows).toEqual([{ done: true }]);
+    expect((await bootstrap.query('SELECT app.merge_global_products($1, $2, $3) AS done',
+      [duplicateId, globalId, 'Merge source'])).rows).toEqual([{ done: true }]);
+    expect((await bootstrap.query('SELECT operation, source FROM app.global_product_provenance WHERE product_id = $1 ORDER BY recorded_at',
+      [globalId])).rows).toEqual([{ operation: 'CREATE', source: 'Fixture source' }, { operation: 'CORRECT', source: 'Correction source' }]);
+    expect((await bootstrap.query('SELECT operation, source, target_product_id FROM app.global_product_provenance WHERE product_id = $1 ORDER BY recorded_at',
+      [duplicateId])).rows).toEqual([{ operation: 'CREATE', source: 'Duplicate source', target_product_id: null },
+      { operation: 'MERGE', source: 'Merge source', target_product_id: globalId }]);
+    await expect(bootstrap.query('SELECT * FROM app.household_product')).rejects.toMatchObject({ code: '42501' });
+  } finally { await bootstrap.query('RESET ROLE'); }
+  expect(await (await request(`/${first.id}/products`, ownerCookie)).json()).toEqual(expect.arrayContaining([
+    { ...firstProduct, name: 'Private peas', aliases: ['green beans'] },
+    { ...duplicateProduct, globalProductId: globalId },
+  ]));
+  expect(await (await request(`/${second.id}/products`, outsiderCookie)).json()).toEqual([secondProduct]);
+  expect(await (await request(`/${first.id}/stock/equivalences`, ownerCookie)).json()).toEqual([
+    { scope: 'PRODUCT', targetId: firstProduct.id, rule: firstRule },
+  ]);
+  expect(await (await request(`/${second.id}/stock/equivalences`, outsiderCookie)).json()).toEqual([
+    { scope: 'PRODUCT', targetId: secondProduct.id, rule: secondRule },
+  ]);
+});
+
+it('allows a named catalog operator to connect before and after role reprovisioning', async () => {
+  const sql = await readFile(new URL('../../../infrastructure/postgres/catalog-maintainer-role.sql', import.meta.url), 'utf8');
+  const operatorPassword = randomBytes(24).toString('hex');
+  await bootstrap.query(`
+    CREATE ROLE catalog_fixture_operator LOGIN PASSWORD '${operatorPassword}';
+    GRANT congelator_catalog_maintainer TO catalog_fixture_operator WITH INHERIT TRUE, SET TRUE;
+  `);
+  const useOperator = async (source: string) => {
+    const operator = new Client({
+      host: bootstrap.host, port: bootstrap.port, database: 'congelator',
+      user: 'catalog_fixture_operator', password: operatorPassword,
+    });
+    try {
+      await operator.connect();
+      await operator.query('SET ROLE congelator_catalog_maintainer');
+      const { rows: [{ id }] } = await operator.query<{ id: string }>(
+        'SELECT app.create_global_product($1, NULL, NULL, $2) AS id', ['Operator fixture entry', source],
+      );
+      expect((await operator.query('SELECT source, recorded_by FROM app.global_product_provenance WHERE product_id = $1', [id]))
+        .rows).toEqual([{ source, recorded_by: 'catalog_fixture_operator' }]);
+      await expect(operator.query('SELECT id FROM app.household_product')).rejects.toMatchObject({ code: '42501' });
+    } finally { await operator.end(); }
+  };
+  try {
+    await useOperator('Fresh bootstrap fixture');
+    await bootstrap.query('REVOKE CONNECT ON DATABASE congelator FROM congelator_catalog_maintainer');
+    expect((await bootstrap.query(`
+      SELECT has_database_privilege('catalog_fixture_operator', 'congelator', 'CONNECT') AS can_connect
+    `)).rows).toEqual([{ can_connect: false }]);
+    await bootstrap.query(sql);
+    await bootstrap.query(sql);
+    await useOperator('Reprovisioned role fixture');
+    const { rows } = await bootstrap.query(`SELECT rolcanlogin, rolinherit, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
+      FROM pg_catalog.pg_roles WHERE rolname = 'congelator_catalog_maintainer'`);
+    expect(rows).toEqual([{ rolcanlogin: false, rolinherit: false, rolsuper: false, rolcreatedb: false, rolcreaterole: false,
+      rolreplication: false, rolbypassrls: false }]);
+  } finally {
+    await bootstrap.query('GRANT CONNECT ON DATABASE congelator TO congelator_catalog_maintainer');
+    await bootstrap.query('DROP ROLE catalog_fixture_operator');
+  }
+});
+
+it.each([
+  {
+    description: 'direct runtime membership',
+    install: 'GRANT congelator_catalog_maintainer TO congelator_runtime WITH INHERIT TRUE, SET FALSE',
+    member: 'congelator_runtime', role: 'congelator_catalog_maintainer',
+    remove: 'REVOKE congelator_catalog_maintainer FROM congelator_runtime',
+  },
+  {
+    description: 'indirect runtime membership',
+    install: `
+      CREATE ROLE catalog_fixture_intermediary LOGIN;
+      GRANT congelator_catalog_maintainer TO catalog_fixture_intermediary WITH INHERIT FALSE, SET TRUE;
+      GRANT catalog_fixture_intermediary TO congelator_runtime WITH INHERIT FALSE, SET TRUE;
+    `,
+    member: 'congelator_runtime', role: 'congelator_catalog_maintainer',
+    remove: 'DROP ROLE catalog_fixture_intermediary',
+  },
+  {
+    description: 'membership granted to the maintainer role',
+    install: 'GRANT congelator_runtime TO congelator_catalog_maintainer',
+    member: 'congelator_catalog_maintainer', role: 'congelator_runtime',
+    remove: 'REVOKE congelator_runtime FROM congelator_catalog_maintainer',
+  },
+  {
+    description: 'delegation rights for an individual operator',
+    install: `
+      CREATE ROLE catalog_fixture_delegator LOGIN;
+      GRANT congelator_catalog_maintainer TO catalog_fixture_delegator WITH ADMIN TRUE;
+    `,
+    member: 'catalog_fixture_delegator', role: 'congelator_catalog_maintainer',
+    remove: 'DROP ROLE catalog_fixture_delegator',
+  },
+])('rejects catalog role reprovisioning with $description and preserves the existing grants', async ({ install, member, role, remove }) => {
+  const sql = await readFile(new URL('../../../infrastructure/postgres/catalog-maintainer-role.sql', import.meta.url), 'utf8');
+  await bootstrap.query(install);
+  try {
+    try {
+      await expect(bootstrap.query(sql)).rejects.toMatchObject({ code: '42501', message: expect.stringContaining('memberships') });
+    } finally { await bootstrap.query('ROLLBACK'); }
+    expect((await bootstrap.query('SELECT pg_has_role($1::name, $2::name, $3) AS is_member', [member, role, 'MEMBER'])).rows)
+      .toEqual([{ is_member: true }]);
+  } finally {
+    await bootstrap.query(remove);
+  }
+  await asActor(users[0].id, async (client) => {
+    await expect(client.query('SET ROLE congelator_catalog_maintainer')).rejects.toMatchObject({ code: '42501' });
+  }, 'ROLLBACK');
+});
+
+it('rejects a global link waiting behind household membership revocation', async () => {
+  const home = await create('Global link revocation');
+  await addMember(home.id);
+  const { rows: [{ id }] } = await bootstrap.query<{ id: string }>(
+    'SELECT app.create_global_product($1, NULL, NULL, $2) AS id', ['Race product', 'Synthetic source'],
+  );
+  const abort = new AbortController();
+  let linking: Promise<Response> | undefined;
+  try {
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query('SELECT app.end_household_membership($1, $2) AS result', [home.id, users[1].id])).rows)
+        .toEqual([{ result: 'ended' }]);
+      linking = request(`/${home.id}/global-products/${id}/link`, memberCookie, {}, origin, abort.signal);
+      void linking.catch(() => undefined);
+      await waitForBlockedQuery(pid, 'SELECT app.link_global_product($1, $2, $3) AS result');
+    });
+    expect((await linking)?.status).toBe(404);
+    expect(await (await request(`/${home.id}/products`, ownerCookie)).json()).toEqual([]);
+  } finally { abort.abort(); }
+});
+
+it('links to the canonical reference after a concurrent global merge', async () => {
+  const home = await create('Concurrent global merge');
+  const { rows: [{ first, second }] } = await bootstrap.query<{ first: string; second: string }>(`
+    SELECT app.create_global_product('Race first', NULL, NULL, 'Fixture') AS first,
+      app.create_global_product('Race second', NULL, NULL, 'Fixture') AS second
+  `);
+  const abort = new AbortController();
+  let linking: Promise<Response> | undefined;
+  await bootstrap.query('BEGIN');
+  try {
+    const { rows: [{ pid }] } = await bootstrap.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+    expect((await bootstrap.query('SELECT app.merge_global_products($1, $2, $3) AS done', [first, second, 'Fixture merge'])).rows)
+      .toEqual([{ done: true }]);
+    linking = request(`/${home.id}/global-products/${first}/link`, ownerCookie, {}, origin, abort.signal);
+    void linking.catch(() => undefined);
+    await waitForBlockedQuery(pid, 'SELECT app.link_global_product($1, $2, $3) AS result');
+    await bootstrap.query('COMMIT');
+    const response = await linking;
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ name: 'Race second', globalProductId: second });
+  } finally {
+    await bootstrap.query('ROLLBACK');
+    abort.abort();
+  }
 });
