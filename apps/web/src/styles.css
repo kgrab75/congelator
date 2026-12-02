@@ -83,6 +83,12 @@ small { font-size: .82rem; }
 .workspace-nav button { display: inline-flex; align-items: center; gap: .42rem; min-height: 44px; border-radius: .55rem; padding: .5rem .85rem; font-weight: 650; color: #355373; }
 .workspace-nav button:hover, .workspace-nav [aria-pressed="true"], .location[aria-pressed="true"] { background: #dff3ee; color: #0a564c; }
 .workspace-nav [aria-pressed="true"] { box-shadow: inset 0 0 0 1px #89bcb2; }
+.assistant-form { display: grid; gap: .75rem; margin-top: 1rem; }
+.field textarea { width: 100%; min-width: 0; resize: vertical; padding: .65rem .7rem; border: 1px solid #91a7bb; border-radius: .5rem; color: var(--ink); background: #fcfdff; font: inherit; }
+.assistant-messages { display: grid; gap: .65rem; list-style: none; padding: 0; }
+.assistant-message { max-width: 48rem; padding: .7rem .85rem; border-radius: .7rem; background: #eef4f8; }
+.assistant-message-user { justify-self: end; background: #dff3ee; }
+.assistant-message p { margin: .25rem 0 0; white-space: pre-wrap; }
 .equipment-grid { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.55fr); gap: 1rem; align-items: start; }
 .equipment-list, .locations, .member-list { list-style: none; padding: 0; }
 .equipment-list { display: grid; gap: .45rem; }

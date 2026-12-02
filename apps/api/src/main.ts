@@ -2,6 +2,8 @@ import { fromNodeHeaders, toNodeHandler } from 'better-auth/node';
 import { Pool } from 'pg';
 import { createApp } from './app.js';
 import { readAuthSettings } from './auth/auth-settings.js';
+import { readAssistantSettings } from './assistant/assistant-settings.js';
+import { createInventoryAssistant } from './assistant/infrastructure/openai-assistant.js';
 import { createAuth } from './auth/infrastructure/better-auth.js';
 import { createSmtpEmailDelivery } from './auth/infrastructure/smtp-email-delivery.js';
 import { operationalLogger } from './observability/http.js';
@@ -18,6 +20,7 @@ let stage = 'configuration';
 try {
   const port = parseApiPort(process.env.CONGELATOR_API_PORT);
   const settings = readAuthSettings(process.env);
+  const assistantSettings = readAssistantSettings(process.env);
   tracing = requestTracing(process.env.CONGELATOR_OTLP_TRACES_URL);
   const observations = { logger, ...tracing };
   stage = 'initialization';
@@ -43,6 +46,9 @@ try {
           return session?.user.emailVerified ? session.user.id : null;
         },
       },
+      assistant: assistantSettings
+        ? createInventoryAssistant(assistantSettings.model, assistantSettings.apiKey)
+        : undefined,
     }, observations);
   } else {
     app = await createApp({ abortOnError: false }, undefined, observations);

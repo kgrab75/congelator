@@ -7,6 +7,8 @@ import type { RequestHandler } from 'express';
 import { AppModule } from './app.module.js';
 import { authClientIpHeader } from './auth/infrastructure/better-auth.js';
 import { InventoryModule } from './inventory/feature/inventory.module.js';
+import { AssistantModule } from './assistant/feature/assistant.module.js';
+import type { AssistantPort } from './assistant/application/assistant.js';
 import { CatalogModule } from './catalog/feature/catalog.module.js';
 import { FreezersModule } from './freezers/feature/freezers.module.js';
 import { HouseholdsModule } from './households/feature/households.module.js';
@@ -23,6 +25,7 @@ interface AuthRuntime {
   close?: () => Promise<void>;
   checkReadiness?: () => Promise<void>;
   households?: HouseholdFeatureOptions;
+  assistant?: AssistantPort;
 }
 
 export async function createApp(options?: NestApplicationOptions, auth?: AuthRuntime, observability: HttpObservability = {}) {
@@ -63,6 +66,7 @@ export async function createApp(options?: NestApplicationOptions, auth?: AuthRun
     module: AppModule,
     imports: access ? [
       HouseholdsModule.register(access), FreezersModule.register(access), CatalogModule.register(access), InventoryModule.register(access),
+      AssistantModule.register({ ...access, agent: auth?.assistant }),
     ] : [],
     providers: [{
       provide: 'API_SHUTDOWN',

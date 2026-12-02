@@ -566,6 +566,15 @@ export type AddStockBody = {
   quantity: StockQuantity;
 };
 
+export type AskAssistantBody = {
+  /** @maxLength 1000 */
+  message: string;
+};
+
+export type AskAssistant200 = {
+  message: string;
+};
+
 export type AuthCapabilities200 = {
   google: boolean;
 };
@@ -2149,6 +2158,47 @@ export const reconcileMissingStock = async (householdId: string,
 
   const data: reconcileMissingStockResponse['data'] = body ? JSON.parse(body) : undefined
   return { data, status: res.status, headers: res.headers } as reconcileMissingStockResponse
+}
+
+
+
+export type askAssistantResponse200 = {
+  data: AskAssistant200
+  status: 200
+}
+
+export type askAssistantResponseSuccess = (askAssistantResponse200) & {
+  headers: Headers;
+};
+;
+
+export type askAssistantResponse = (askAssistantResponseSuccess)
+
+export const getAskAssistantUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/assistant/messages`
+}
+
+export const askAssistant = async (householdId: string,
+    askAssistantBody: AskAssistantBody, options?: RequestInit): Promise<askAssistantResponse> => {
+
+  const res = await fetch(getAskAssistantUrl(householdId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(askAssistantBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: askAssistantResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as askAssistantResponse
 }
 
 
