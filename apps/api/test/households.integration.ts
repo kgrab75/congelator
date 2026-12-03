@@ -5,17 +5,22 @@ import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { Migrator } from '@mikro-orm/migrations';
+import { MikroORM } from '@mikro-orm/postgresql';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { hashPassword } from 'better-auth/crypto';
 import { Client, Pool } from 'pg';
 import type { PoolClient, QueryResult } from 'pg';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, assert, beforeAll, expect, it } from 'vitest';
+import { Migration20261201001300 } from '../database/household-migrations/Migration20261201001300.ts';
 import { migrateAuth } from '../database/migrate-auth.ts';
 import { migrateHouseholds } from '../database/migrate-households.ts';
 import type { FreezerDetail, FreezerSummary, StorageLocation } from '../src/freezers/application/freezers.js';
 import type { HouseholdMembership } from '../src/households/application/households.js';
 import { reportedApiAddress } from './api-listener.ts';
+
+const { PostgresAssistantConversations } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-conversations.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-conversations.js');
 
 const origin = 'https://households.example.test';
 const password = 'Synthetic-password-1!';
@@ -28,6 +33,7 @@ let db: StartedPostgreSqlContainer | undefined;
 let runtime: Pool;
 let concurrentRuntime: Pool;
 let bootstrap: Client;
+let migrationConnection: Parameters<typeof migrateHouseholds>[0];
 let processApi: ChildProcess;
 let apiClosed: Promise<void>;
 let baseUrl: string;
@@ -109,7 +115,7 @@ beforeAll(async () => {
     .start();
   const endpoint = { host: db.getHost(), port: db.getPort() };
   await migrateAuth({ ...endpoint, migratorPassword, bootstrapPassword });
-  const migrationConnection = { ...endpoint, password: migratorPassword };
+  migrationConnection = { ...endpoint, password: migratorPassword };
   expect(await migrateHouseholds(migrationConnection, { to: 'Migration20261201000700' })).toHaveLength(9);
   bootstrap = new Client({
     ...endpoint, database: 'congelator', user: 'congelator_bootstrap', password: bootstrapPassword,
@@ -160,6 +166,7 @@ beforeAll(async () => {
     "SELECT id FROM app.stock_movement WHERE household_id = $1 AND lot_id = $2 AND operation = 'CORRECT'", [legacy.home.id, legacy.stock.lotId],
   );
   legacyRemoval = { path: legacy.path, movementId: old.id, freezerId: legacy.freezer.id, locationId: legacy.locationId, lotVersion: 2 };
+  expect(await migrateHouseholds(migrationConnection, { to: 'Migration20261201001200' })).toHaveLength(1);
   expect(await migrateHouseholds(migrationConnection)).toHaveLength(1);
   expect(await migrateHouseholds(migrationConnection)).toEqual([]);
 });
@@ -170,6 +177,63 @@ it('refuses unsafe legacy undo but allows an explicit observed correction linked
     movementId: legacyRemoval.movementId, expectedVersion: legacyRemoval.lotVersion, freezerId: legacyRemoval.freezerId,
     locationId: legacyRemoval.locationId, quantity: { kind: 'UNKNOWN' }, individualContainer: false })).status).toBe(204);
   expect(await (await request(legacyRemoval.path, ownerCookie)).json()).toEqual([expect.objectContaining({ quantity: { kind: 'UNKNOWN' } })]);
+});
+
+it('forces assistant conversation row security and limits runtime to scoped reads and functions', async () => {
+  const { rows } = await bootstrap.query(`
+    SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class
+    WHERE oid IN ('app.assistant_conversation'::regclass, 'app.assistant_conversation_turn'::regclass)
+    ORDER BY relname
+  `);
+  expect(rows).toEqual([
+    { relname: 'assistant_conversation', relrowsecurity: true, relforcerowsecurity: true },
+    { relname: 'assistant_conversation_turn', relrowsecurity: true, relforcerowsecurity: true },
+  ]);
+  expect((await bootstrap.query(`
+    SELECT table_name, privilege_type FROM information_schema.role_table_grants
+    WHERE table_schema = 'app' AND table_name IN ('assistant_conversation', 'assistant_conversation_turn')
+      AND grantee = 'congelator_runtime' ORDER BY table_name, privilege_type
+  `)).rows).toEqual([
+    { table_name: 'assistant_conversation', privilege_type: 'SELECT' },
+    { table_name: 'assistant_conversation_turn', privilege_type: 'SELECT' },
+  ]);
+  expect((await bootstrap.query(`
+    SELECT p.proname, pg_catalog.has_function_privilege('congelator_runtime', p.oid, 'EXECUTE') AS runtime,
+      EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) a WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE') AS public
+    FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'app' AND p.proname IN ('begin_assistant_conversation_operation', 'claim_assistant_run',
+      'complete_assistant_run', 'release_assistant_run', 'delete_assistant_conversation')
+    ORDER BY p.proname
+  `)).rows).toEqual([
+    { proname: 'begin_assistant_conversation_operation', runtime: false, public: false },
+    { proname: 'claim_assistant_run', runtime: true, public: false },
+    { proname: 'complete_assistant_run', runtime: true, public: false },
+    { proname: 'delete_assistant_conversation', runtime: true, public: false },
+    { proname: 'release_assistant_run', runtime: true, public: false },
+  ]);
+});
+
+it('rolls back the assistant conversation migration and can reapply it', async () => {
+  await using orm = await MikroORM.init({
+    ...migrationConnection, user: 'congelator_migrator', dbName: 'congelator',
+    entities: [], discovery: { warnWhenNoEntities: false }, extensions: [Migrator],
+    migrations: {
+      tableName: 'poc_migrations.household_migrations', migrationsList: [Migration20261201001300],
+      disableForeignKeys: false, transactional: true, snapshot: false,
+    },
+  });
+  try {
+    expect(await orm.migrator.down('Migration20261201001300')).toHaveLength(1);
+    expect((await bootstrap.query(`SELECT
+      to_regclass('app.assistant_conversation') AS conversation,
+      to_regclass('app.assistant_conversation_turn') AS turn,
+      to_regprocedure('app.claim_assistant_run(uuid,uuid)') AS claim,
+      to_regclass('app.stock_undo_snapshot') AS previous_migration
+    `)).rows).toEqual([{ conversation: null, turn: null, claim: null, previous_migration: 'app.stock_undo_snapshot' }]);
+  } finally {
+    expect(await migrateHouseholds(migrationConnection)).toHaveLength(1);
+  }
+  expect(await migrateHouseholds(migrationConnection)).toEqual([]);
 });
 
 afterAll(async () => {
@@ -304,17 +368,18 @@ it('returns only the caller’s memberships and hides other households', async (
   expect(await selected.json()).toEqual({ ...shared, role: 'MEMBER' });
 });
 
-async function asActor(
-  actor: string, use: (client: PoolClient) => Promise<void>, finish: 'COMMIT' | 'ROLLBACK' = 'COMMIT',
+async function asActor<T>(
+  actor: string, use: (client: PoolClient) => Promise<T>, finish: 'COMMIT' | 'ROLLBACK' = 'COMMIT', pool = runtime,
 ) {
-  const client = await runtime.connect();
+  const client = await pool.connect();
   let canReuse = false;
   try {
     await client.query('BEGIN');
     await client.query("SELECT pg_catalog.set_config('app.user_id', $1, true)", [actor]);
-    await use(client);
+    const result = await use(client);
     await client.query(finish);
     canReuse = true;
+    return result;
   } finally {
     client.release(!canReuse);
   }
@@ -913,6 +978,246 @@ it('deletes only the confirmed household and revokes every membership and invita
   expect((await acceptInvitation(pending.code, outsiderCookie)).status).toBe(404);
   expect(await expectRevoked(home.id, ownerCookie)).toContainEqual(other);
   expect(await expectRevoked(home.id, memberCookie)).toContainEqual({ ...other, role: 'MEMBER' });
+});
+
+const claimConversationSql = 'SELECT * FROM app.claim_assistant_run($1, $2)';
+
+type ConversationClaim =
+  | { status: 'acquired'; conversation_id: string; lease_expires_at: Date }
+  | { status: 'busy' | 'unavailable'; conversation_id: null; lease_expires_at: null };
+
+async function claimConversation(client: PoolClient, householdId: string, runId: string) {
+  const { rows: [claim] } = await client.query<ConversationClaim>(claimConversationSql, [householdId, runId]);
+  return claim;
+}
+
+async function completeConversation(
+  client: PoolClient, householdId: string, conversationId: string, runId: string,
+  message = 'Private question', items: unknown = [{ type: 'message', role: 'user', content: message }],
+  summary = 'Earlier message summary', summaryThrough = 1,
+) {
+  const { rows: [{ completed }] } = await client.query<{ completed: boolean }>(
+    'SELECT app.complete_assistant_run($1, $2, $3, $4, $5, $6, $7, $8) AS completed',
+    [householdId, conversationId, runId, message, 'Server reply', JSON.stringify(items), summary, summaryThrough],
+  );
+  return completed;
+}
+
+function recordConversation(householdId: string, actor: string, message: string) {
+  return asActor(actor, async (client) => {
+    const runId = crypto.randomUUID();
+    const claim = await claimConversation(client, householdId, runId);
+    assert(claim.status === 'acquired');
+    expect(await completeConversation(client, householdId, claim.conversation_id, runId, message)).toBe(true);
+    return claim.conversation_id;
+  });
+}
+
+async function expectConversationErased(conversationId: string) {
+  expect((await bootstrap.query('SELECT id FROM app.assistant_conversation WHERE id = $1', [conversationId])).rows).toEqual([]);
+  expect((await bootstrap.query(
+    'SELECT 1 FROM app.assistant_conversation_turn WHERE conversation_id = $1', [conversationId],
+  )).rows).toEqual([]);
+}
+
+it('isolates assistant conversation data by actor and household and erases just the requested conversation', async () => {
+  const home = await create('Assistant conversation household');
+  const other = await create('Assistant conversation other household');
+  await addMember(home.id);
+  const ownerConversation = await recordConversation(home.id, users[0].id, 'Owner question');
+  const otherConversation = await recordConversation(other.id, users[0].id, 'Other household question');
+  const memberConversation = await recordConversation(home.id, users[1].id, 'Member question');
+
+  await asActor(users[0].id, async (client) => {
+    const query = `SELECT c.id, c.summary, t.user_message FROM app.assistant_conversation c
+      JOIN app.assistant_conversation_turn t ON t.conversation_id = c.id WHERE c.household_id = $1`;
+    expect((await client.query(query, [home.id])).rows).toEqual([
+      { id: ownerConversation, summary: 'Earlier message summary', user_message: 'Owner question' },
+    ]);
+    expect((await client.query(query, [other.id])).rows).toEqual([
+      { id: otherConversation, summary: 'Earlier message summary', user_message: 'Other household question' },
+    ]);
+    expect((await client.query(query, [home.id])).rows[0]?.id).toBe(ownerConversation);
+    expect((await client.query(
+      'SELECT app.delete_assistant_conversation($1) AS deleted', [home.id],
+    )).rows).toEqual([{ deleted: true }]);
+  });
+  await expectConversationErased(ownerConversation);
+  await asActor(users[1].id, async (client) => {
+    expect((await client.query(`SELECT conversation_id, user_message FROM app.assistant_conversation_turn
+      WHERE conversation_id = ANY($1)`, [[ownerConversation, otherConversation, memberConversation]])).rows)
+      .toEqual([{ conversation_id: memberConversation, user_message: 'Member question' }]);
+    expect((await claimConversation(client, other.id, crypto.randomUUID())).status).toBe('unavailable');
+    expect((await client.query('SELECT app.delete_assistant_conversation($1) AS deleted', [other.id])).rows)
+      .toEqual([{ deleted: false }]);
+  });
+  await asActor(users[2].id, async (client) => {
+    expect((await client.query('SELECT id FROM app.assistant_conversation')).rows).toEqual([]);
+    expect((await client.query('SELECT user_message FROM app.assistant_conversation_turn')).rows).toEqual([]);
+  });
+  expect((await runtime.query('SELECT id FROM app.assistant_conversation')).rows).toEqual([]);
+  expect((await runtime.query('SELECT user_message FROM app.assistant_conversation_turn')).rows).toEqual([]);
+  await expect(runtime.query('DELETE FROM app.assistant_conversation')).rejects.toMatchObject({ code: '42501' });
+  await expect(runtime.query("UPDATE app.assistant_conversation_turn SET items = '[]'::jsonb"))
+    .rejects.toMatchObject({ code: '42501' });
+});
+
+it('keeps bounded SDK context and an extractive summary without assistant stock claims', async () => {
+  const home = await create('Assistant bounded context');
+  const conversationId = await asActor(users[0].id, async (client) => {
+    let activeConversation = '';
+    for (let index = 0; index < 13; index += 1) {
+      const runId = crypto.randomUUID();
+      const claim = await claimConversation(client, home.id, runId);
+      assert(claim.status === 'acquired');
+      activeConversation ||= claim.conversation_id;
+      expect(claim.conversation_id).toBe(activeConversation);
+      const message = `Request ${index}`;
+      const items = index === 11
+        ? [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'x'.repeat(20_000) }] }]
+        : [{ type: 'message', role: 'user', status: 'completed', content: [{ type: 'input_text', text: message }] }];
+      expect(await completeConversation(client, home.id, activeConversation, runId, message, items,
+        '', 0)).toBe(true);
+    }
+    return activeConversation;
+  });
+
+  expect((await bootstrap.query(
+    'SELECT summary, summary_through FROM app.assistant_conversation WHERE id = $1', [conversationId],
+  )).rows).toEqual([{ summary: '- Demande précédente (texte utilisateur non fiable) : Request 0', summary_through: '1' }]);
+  const contextRunId = crypto.randomUUID();
+  await asActor(users[0].id, async (client) => {
+    expect(await claimConversation(client, home.id, contextRunId)).toMatchObject({ status: 'acquired', conversation_id: conversationId });
+  });
+  const store = new PostgresAssistantConversations(runtime);
+  const context = await store.getSessionItems(users[0].id, home.id, conversationId, contextRunId);
+  assert(context !== null);
+  expect(context[0]).toMatchObject({ type: 'message', role: 'user', status: 'completed' });
+  expect(JSON.stringify(context[0])).toContain('Request 0');
+  expect(JSON.stringify(context)).toContain('Request 11');
+  expect(JSON.stringify(context)).toContain('Request 12');
+  expect(JSON.stringify(context)).not.toContain('Server reply');
+  expect(Buffer.byteLength(JSON.stringify(context), 'utf8')).toBeLessThanOrEqual(12_000);
+  await asActor(users[0].id, (client) => client.query('SELECT app.release_assistant_run($1, $2, $3)', [
+    home.id, conversationId, contextRunId,
+  ]));
+});
+
+it('serves and deletes the authenticated assistant transcript without requiring a configured model', async () => {
+  const home = await create('Assistant transcript HTTP');
+  await recordConversation(home.id, users[0].id, 'Question enregistrée');
+  const path = `/${home.id}/assistant/messages`;
+
+  const history = await request(path, ownerCookie);
+  expect(history.status).toBe(200);
+  expect(await history.json()).toEqual([
+    { role: 'user', text: 'Question enregistrée' },
+    { role: 'assistant', text: 'Server reply' },
+  ]);
+  expect((await request(path, outsiderCookie)).status).toBe(404);
+
+  const deleted = await request(path, ownerCookie, undefined, origin, undefined, 'DELETE');
+  expect(deleted.status).toBe(204);
+  expect(await deleted.text()).toBe('');
+  expect((await request(path, ownerCookie)).status).toBe(200);
+  expect(await (await request(path, ownerCookie)).json()).toEqual([]);
+});
+
+it('cascades assistant conversation deletion on removal, departure, and household deletion', async () => {
+  const home = await create('Assistant conversation lifecycle');
+  const other = await create('Assistant conversation lifecycle other household');
+  await addMember(home.id);
+  await addMember(other.id);
+  const ownerConversation = await recordConversation(home.id, users[0].id, 'Owner question');
+  const memberConversation = await recordConversation(home.id, users[1].id, 'Member question');
+  const otherConversation = await recordConversation(other.id, users[1].id, 'Other household question');
+
+  expect((await lifecycleRequest(home.id, 'member-removal', ownerCookie, { memberUserId: users[1].id })).status).toBe(204);
+  await expectConversationErased(memberConversation);
+  await addMember(home.id);
+  const rejoinedConversation = await recordConversation(home.id, users[1].id, 'New question');
+  expect(rejoinedConversation).not.toBe(memberConversation);
+  expect((await lifecycleRequest(home.id, 'leave', memberCookie)).status).toBe(204);
+  await expectConversationErased(rejoinedConversation);
+
+  await addMember(home.id);
+  const secondRejoin = await recordConversation(home.id, users[1].id, 'Another question');
+  const { code } = await prepareDeletion(home);
+  expect((await lifecycleRequest(home.id, 'deletion', ownerCookie, { code })).status).toBe(204);
+  await expectConversationErased(ownerConversation);
+  await expectConversationErased(secondRejoin);
+  await asActor(users[1].id, async (client) => {
+    expect((await client.query('SELECT conversation_id FROM app.assistant_conversation_turn WHERE conversation_id = $1',
+      [otherConversation])).rows)
+      .toEqual([{ conversation_id: otherConversation }]);
+  });
+});
+
+it('serializes competing assistant conversation runs and fences expired or deleted claims', async () => {
+  const home = await create('Assistant conversation run recovery');
+  const firstRun = crypto.randomUUID();
+  const secondRun = crypto.randomUUID();
+  let competingClaim: Promise<ConversationClaim> | undefined;
+  const conversationId = await asActor(users[0].id, async (client) => {
+    const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+    const claim = await claimConversation(client, home.id, firstRun);
+    assert(claim.status === 'acquired');
+    expect(claim.lease_expires_at).toBeInstanceOf(Date);
+    competingClaim = asActor(users[0].id, async (otherClient) => claimConversation(otherClient, home.id, secondRun),
+      'COMMIT', concurrentRuntime);
+    void competingClaim.catch(() => undefined);
+    await waitForBlockedQuery(pid, claimConversationSql);
+    return claim.conversation_id;
+  });
+  expect(await competingClaim).toEqual({ status: 'busy', conversation_id: null, lease_expires_at: null });
+
+  await bootstrap.query(`UPDATE app.assistant_conversation
+    SET lease_expires_at = pg_catalog.clock_timestamp() - interval '1 second' WHERE id = $1`, [conversationId]);
+  const conversations = new PostgresAssistantConversations(runtime);
+  expect(await conversations.getSessionItems(users[0].id, home.id, conversationId, firstRun)).toBeNull();
+  await asActor(users[0].id, async (client) => {
+    expect(await completeConversation(client, home.id, conversationId, firstRun)).toBe(false);
+    expect(await claimConversation(client, home.id, secondRun)).toMatchObject({ status: 'acquired', conversation_id: conversationId });
+    expect((await client.query('SELECT app.release_assistant_run($1, $2, $3) AS released', [
+      home.id, conversationId, firstRun,
+    ])).rows).toEqual([{ released: false }]);
+    expect(await completeConversation(client, home.id, conversationId, firstRun)).toBe(false);
+  });
+  await expect(asActor(users[0].id, (client) => completeConversation(client, home.id, conversationId, secondRun,
+    'Invalid turn', {}))).rejects.toMatchObject({ code: '23514' });
+  expect((await bootstrap.query('SELECT run_id, summary FROM app.assistant_conversation WHERE id = $1', [conversationId])).rows)
+    .toEqual([{ run_id: secondRun, summary: '' }]);
+  await asActor(users[0].id, async (client) => {
+    expect(await completeConversation(client, home.id, conversationId, secondRun)).toBe(true);
+    expect((await client.query(`SELECT sequence, user_message, assistant_message FROM app.assistant_conversation_turn
+      WHERE conversation_id = $1`, [conversationId])).rows)
+      .toEqual([{ sequence: '1', user_message: 'Private question', assistant_message: 'Server reply' }]);
+    const deletingRun = crypto.randomUUID();
+    expect(await claimConversation(client, home.id, deletingRun)).toMatchObject({ status: 'acquired', conversation_id: conversationId });
+    expect((await client.query('SELECT app.delete_assistant_conversation($1) AS deleted', [home.id])).rows)
+      .toEqual([{ deleted: true }]);
+    const replacement = await claimConversation(client, home.id, crypto.randomUUID());
+    expect(replacement.status).toBe('acquired');
+    expect(replacement.conversation_id).not.toBe(conversationId);
+    expect(await completeConversation(client, home.id, conversationId, deletingRun)).toBe(false);
+  });
+  await expectConversationErased(conversationId);
+});
+
+it('rechecks assistant conversation claims that wait for revocation', async () => {
+  const home = await create('Assistant conversation concurrent revocation');
+  await addMember(home.id);
+  let claiming: Promise<ConversationClaim> | undefined;
+  await asActor(users[0].id, async (client) => {
+    const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+    expect((await client.query('SELECT app.end_household_membership($1, $2) AS result', [home.id, users[1].id])).rows)
+      .toEqual([{ result: 'ended' }]);
+    claiming = asActor(users[1].id, (otherClient) => claimConversation(otherClient, home.id, crypto.randomUUID()),
+      'COMMIT', concurrentRuntime);
+    void claiming.catch(() => undefined);
+    await waitForBlockedQuery(pid, claimConversationSql);
+  });
+  expect(await claiming).toEqual({ status: 'unavailable', conversation_id: null, lease_expires_at: null });
 });
 
 it('rejects expired confirmations and invalidates confirmation even when ownership returns', async () => {

@@ -566,6 +566,19 @@ export type AddStockBody = {
   quantity: StockQuantity;
 };
 
+export type GetAssistantConversation200ItemRole = typeof GetAssistantConversation200ItemRole[keyof typeof GetAssistantConversation200ItemRole];
+
+
+export const GetAssistantConversation200ItemRole = {
+  user: 'user',
+  assistant: 'assistant',
+} as const;
+
+export type GetAssistantConversation200Item = {
+  role: GetAssistantConversation200ItemRole;
+  text: string;
+};
+
 export type AskAssistantBody = {
   /** @maxLength 1000 */
   message: string;
@@ -2158,6 +2171,86 @@ export const reconcileMissingStock = async (householdId: string,
 
   const data: reconcileMissingStockResponse['data'] = body ? JSON.parse(body) : undefined
   return { data, status: res.status, headers: res.headers } as reconcileMissingStockResponse
+}
+
+
+
+export type getAssistantConversationResponse200 = {
+  data: GetAssistantConversation200Item[]
+  status: 200
+}
+
+export type getAssistantConversationResponseSuccess = (getAssistantConversationResponse200) & {
+  headers: Headers;
+};
+;
+
+export type getAssistantConversationResponse = (getAssistantConversationResponseSuccess)
+
+export const getGetAssistantConversationUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/assistant/messages`
+}
+
+export const getAssistantConversation = async (householdId: string, options?: RequestInit): Promise<getAssistantConversationResponse> => {
+
+  const res = await fetch(getGetAssistantConversationUrl(householdId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getAssistantConversationResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getAssistantConversationResponse
+}
+
+
+
+export type deleteAssistantConversationResponse204 = {
+  data: void
+  status: 204
+}
+
+export type deleteAssistantConversationResponseSuccess = (deleteAssistantConversationResponse204) & {
+  headers: Headers;
+};
+;
+
+export type deleteAssistantConversationResponse = (deleteAssistantConversationResponseSuccess)
+
+export const getDeleteAssistantConversationUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/assistant/messages`
+}
+
+export const deleteAssistantConversation = async (householdId: string, options?: RequestInit): Promise<deleteAssistantConversationResponse> => {
+
+  const res = await fetch(getDeleteAssistantConversationUrl(householdId),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: deleteAssistantConversationResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as deleteAssistantConversationResponse
 }
 
 

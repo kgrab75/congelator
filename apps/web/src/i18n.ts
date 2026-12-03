@@ -27,6 +27,7 @@ export const fr = {
   owner: 'Propriétaire', member: 'Membre', accessLost: 'Ce foyer n’est plus accessible avec ce compte.',
   inventory: 'Inventaire', assistant: 'Assistant', assistantIntro: 'Posez une question sur le stock de ce foyer. Les réponses sont basées sur une lecture actuelle de l’inventaire.',
   assistantPrompt: 'Votre question', assistantSend: 'Envoyer', assistantThinking: 'Recherche en cours…', you: 'Vous',
+  assistantDelete: 'Supprimer la conversation', assistantDeleteConfirm: 'Supprimer définitivement cette conversation et son historique ?',
   emptyInventory: 'Aucun stock enregistré.', needProduct: 'Ajoutez un produit au catalogue.',
   searchStock: 'Rechercher dans le stock', filterStockFreezer: 'Filtrer par congélateur',
   allStockFreezers: 'Tous les congélateurs', noMatchingStock: 'Aucun stock ne correspond aux filtres.',
