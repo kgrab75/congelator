@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { functionCall, ScriptedModel } from '@openai/agents/testing';
 import { Migrator } from '@mikro-orm/migrations';
 import { MikroORM } from '@mikro-orm/postgresql';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
@@ -20,6 +21,9 @@ import type { FreezerDetail, FreezerSummary, StorageLocation } from '../src/free
 import type { HouseholdMembership } from '../src/households/application/households.js';
 import { reportedApiAddress } from './api-listener.ts';
 
+const { createApp } = await import(new URL('../dist/app.js', import.meta.url).href) as typeof import('../src/app.js');
+const { createInventoryAssistant } = await import(new URL('../dist/assistant/infrastructure/openai-assistant.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/openai-assistant.js');
+const { PostgresAssistantInventory } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-inventory.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-inventory.js');
 const { PostgresAssistantConversations } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-conversations.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-conversations.js');
 
 const origin = 'https://households.example.test';
@@ -2582,4 +2586,132 @@ it('keeps an integrated split, move, withdrawal and undo isolated and idempotent
   expect(await (await request(`${path}/totals`, ownerCookie)).json()).toEqual([{ productId: product.id, hasUnknown: false,
     quantities: [{ kind: 'EXACT', value: '4', unit: 'piece' }] }]);
   expect(await (await request(`/${other.id}/stock`, outsiderCookie)).json()).toEqual([]);
+});
+
+
+it('restricts all assistant read projections to current household members', async () => {
+  const reads = new PostgresAssistantInventory(runtime);
+  const household = stockBeforeInv003.home.id;
+  const actor = users[0].id;
+  const outsider = users[2].id;
+  expect(await reads.searchProducts(actor, household, '')).not.toBeNull();
+  expect(await reads.list(actor, household)).not.toBeNull();
+  expect(await reads.freezerStructure(actor, household)).not.toBeNull();
+  expect(await reads.stockHistory(actor, household)).not.toBeNull();
+  expect(await reads.searchProducts(outsider, household, '')).toBeNull();
+  expect(await reads.list(outsider, household)).toBeNull();
+  expect(await reads.freezerStructure(outsider, household)).toBeNull();
+  expect(await reads.stockHistory(outsider, household)).toBeNull();
+});
+
+
+it('isolates assistant HTTP results and rejects a model-supplied foreign reference', async () => {
+  const first = await create('Assistant first');
+  const second = await create('Assistant second');
+  await createFreezer(first.id, { name: 'Visible freezer', template: 'custom' });
+  const foreign = await createFreezer(second.id, { name: 'Foreign freezer', template: 'custom' });
+  let args: Record<string, string> = {};
+  const sessionId = `assistant-http-${crypto.randomUUID()}`;
+  await runtime.query(`INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt") VALUES ($1, $2, $3, now() + interval '1 hour', now())`, [sessionId, crypto.randomUUID(), users[0].id]);
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: runtime, origin, resolveActor: async () => users[0].id },
+    resolveAssistantSession: async () => ({ actor: users[0].id, sessionId }),
+    assistant: { async consult(message, read, session, signal) {
+      const model = new ScriptedModel([[functionCall('structure_congelateurs', args, { callId: 'f' })]]);
+      await createInventoryAssistant(model).consult(message, read, session, signal);
+    } },
+  });
+  await app.listen(0, '127.0.0.1');
+  const address = app.getHttpServer().address() as { port: number };
+  const endpoint = `http://127.0.0.1:${address.port}/api/households/${first.id}/assistant/messages`;
+  const ask = () => fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ message: 'Structure' }) });
+  try {
+    const response = await ask();
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(body).toContain('Visible freezer');
+    expect(body).not.toContain('Foreign freezer');
+    expect(body).not.toContain(foreign.id);
+    args = { freezerId: foreign.id };
+    const denied = await ask();
+    expect(denied.status).not.toBe(200);
+    expect(await denied.text()).not.toContain('Foreign freezer');
+  } finally { await app.close(); }
+});
+
+it('rolls back a completed assistant turn if its session is revoked while the household lock is held', async () => {
+  const home = await create('Assistant revocation while completing');
+  const store = new PostgresAssistantConversations(runtime);
+  const runId = crypto.randomUUID();
+  const claim = await store.claim(users[0].id, home.id, runId);
+  expect(claim.status).toBe('acquired');
+  assert('conversationId' in claim && claim.conversationId);
+  const sessionId = `assistant-test-${crypto.randomUUID()}`;
+  await concurrentRuntime.query(`INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt")
+    VALUES ($1, $2, $3, now() + interval '1 hour', now())`, [sessionId, crypto.randomUUID(), users[0].id]);
+  await bootstrap.query('BEGIN');
+  try {
+    await bootstrap.query('SELECT app.lock_household_lifecycle($1)', [home.id]);
+    const completion = store.complete({ actor: users[0].id, householdId: home.id, conversationId: claim.conversationId!,
+      runId, userMessage: 'question', assistantMessage: 'private answer', items: [], sessionId });
+    await expect.poll(async () => (await concurrentRuntime.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%complete_assistant_run%'`,
+    )).rows[0]?.count, { timeout: 5000 }).not.toBe('0');
+    await concurrentRuntime.query('DELETE FROM auth.session WHERE id = $1', [sessionId]);
+    await bootstrap.query('COMMIT');
+    expect(await completion).toBe(false);
+    expect((await bootstrap.query('SELECT 1 FROM app.assistant_conversation_turn WHERE conversation_id = $1', [claim.conversationId])).rowCount).toBe(0);
+  } finally { await bootstrap.query('ROLLBACK'); }
+});
+
+it('rejects an assistant HTTP response and rolls back its turn when its session is revoked during completion', async () => {
+  const home = await create('Assistant HTTP revocation');
+  const revokedId = `assistant-http-revoked-${crypto.randomUUID()}`;
+  const otherId = `assistant-http-other-${crypto.randomUUID()}`;
+  for (const id of [revokedId, otherId]) {
+    await concurrentRuntime.query(`INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt")
+      VALUES ($1, $2, $3, now() + interval '1 hour', now())`, [id, crypto.randomUUID(), users[0].id]);
+  }
+  let signalRead!: () => void;
+  let continueAgent!: () => void;
+  const readDone = new Promise<void>((resolve) => { signalRead = resolve; });
+  const gate = new Promise<void>((resolve) => { continueAgent = resolve; });
+  const resolveSession = async () => {
+    const result = await concurrentRuntime.query('SELECT id FROM auth.session WHERE id = $1', [revokedId]);
+    return result.rowCount ? { actor: users[0].id, sessionId: revokedId } : null;
+  };
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: runtime, origin, resolveActor: async () => (await resolveSession())?.actor ?? null },
+    resolveAssistantSession: resolveSession,
+    assistant: { async consult(_message, read) { await read(); signalRead(); await gate; } },
+  });
+  await app.listen(0, '127.0.0.1');
+  const address = app.getHttpServer().address() as { port: number };
+  const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
+  try {
+    const pending = fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'Mon stock' }) });
+    await readDone;
+    await bootstrap.query('BEGIN');
+    try {
+      await bootstrap.query('SELECT app.lock_household_lifecycle($1)', [home.id]);
+      continueAgent();
+      await expect.poll(async () => (await concurrentRuntime.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%complete_assistant_run%'`,
+      )).rows[0]?.count, { timeout: 5000 }).not.toBe('0');
+      await concurrentRuntime.query('DELETE FROM auth.session WHERE id = $1', [revokedId]);
+      await bootstrap.query('COMMIT');
+      const response = await pending;
+      expect(response.status).toBe(404);
+      expect(await response.text()).not.toContain('stock de ce foyer');
+      expect((await bootstrap.query(`SELECT t.sequence FROM app.assistant_conversation_turn t
+        JOIN app.assistant_conversation c ON c.id = t.conversation_id WHERE c.household_id = $1`, [home.id])).rowCount).toBe(0);
+      expect((await bootstrap.query('SELECT run_id FROM app.assistant_conversation WHERE household_id = $1', [home.id])).rows)
+        .toEqual([{ run_id: null }]);
+      expect((await concurrentRuntime.query('SELECT id FROM auth.session WHERE id = $1', [otherId])).rowCount).toBe(1);
+    } finally { continueAgent(); await bootstrap.query('ROLLBACK'); }
+  } finally { await app.close(); }
 });

@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import type { Pool } from 'pg';
+import { lockActiveSession } from '../../auth/infrastructure/active-session.js';
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
 import type { AssistantConversationStore, AssistantRunClaim, AssistantTranscriptMessage } from '../application/conversations.js';
 
@@ -59,6 +60,8 @@ function summaryItem(summary: string): unknown[] {
   }
   return item(text);
 }
+
+class RevokedSession extends Error {}
 
 export class PostgresAssistantConversations implements AssistantConversationStore {
   constructor(private readonly pool: Pool) {}
@@ -145,6 +148,7 @@ export class PostgresAssistantConversations implements AssistantConversationStor
     userMessage: string;
     assistantMessage: string;
     items: unknown[];
+    sessionId?: string;
   }) {
     return withDatabaseActor(this.pool, input.actor, async (client) => {
       const { rows: [{ completed }] } = await client.query<{ completed: boolean }>(
@@ -152,8 +156,14 @@ export class PostgresAssistantConversations implements AssistantConversationStor
         [input.householdId, input.conversationId, input.runId, input.userMessage, input.assistantMessage,
           JSON.stringify(input.items), '', 0],
       );
+      if (completed && (!input.sessionId || !await lockActiveSession(client, input.actor, input.sessionId))) {
+        throw new RevokedSession();
+      }
       return completed;
-    }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
+    }, 'BEGIN ISOLATION LEVEL READ COMMITTED').catch((error: unknown) => {
+      if (error instanceof RevokedSession) return false;
+      throw error;
+    });
   }
 
   release(input: { actor: string; householdId: string; conversationId: string; runId: string }) {

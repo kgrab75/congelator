@@ -20,6 +20,7 @@ export interface AssistantConversationStore {
     userMessage: string;
     assistantMessage: string;
     items: unknown[];
+    sessionId?: string;
   }): Promise<boolean>;
   release(input: { actor: string; householdId: string; conversationId: string; runId: string }): Promise<boolean>;
   delete(actor: string, householdId: string): Promise<boolean>;

@@ -3,7 +3,7 @@ import type { NestApplicationOptions } from '@nestjs/common';
 import { HttpAdapterHost, NestFactory } from '@nestjs/core';
 import { ExpressAdapter } from '@nestjs/platform-express';
 import express from 'express';
-import type { RequestHandler } from 'express';
+import type { Request, RequestHandler } from 'express';
 import { AppModule } from './app.module.js';
 import { authClientIpHeader } from './auth/infrastructure/better-auth.js';
 import { InventoryModule } from './inventory/feature/inventory.module.js';
@@ -26,6 +26,7 @@ interface AuthRuntime {
   checkReadiness?: () => Promise<void>;
   households?: HouseholdFeatureOptions;
   assistant?: AssistantPort;
+  resolveAssistantSession?: (headers: Request['headers']) => Promise<{ actor: string; sessionId: string } | null>;
 }
 
 export async function createApp(options?: NestApplicationOptions, auth?: AuthRuntime, observability: HttpObservability = {}) {
@@ -66,7 +67,7 @@ export async function createApp(options?: NestApplicationOptions, auth?: AuthRun
     module: AppModule,
     imports: access ? [
       HouseholdsModule.register(access), FreezersModule.register(access), CatalogModule.register(access), InventoryModule.register(access),
-      AssistantModule.register({ ...access, agent: auth?.assistant }),
+      AssistantModule.register({ ...access, agent: auth?.assistant, resolveSession: auth?.resolveAssistantSession }),
     ] : [],
     providers: [{
       provide: 'API_SHUTDOWN',

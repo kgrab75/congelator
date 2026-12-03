@@ -46,6 +46,12 @@ try {
           return session?.user.emailVerified ? session.user.id : null;
         },
       },
+      async resolveAssistantSession(headers) {
+        const session = await auth.api.getSession({
+          headers: fromNodeHeaders(headers), query: { disableCookieCache: true, disableRefresh: true },
+        });
+        return session?.user.emailVerified ? { actor: session.user.id, sessionId: session.session.id } : null;
+      },
       assistant: assistantSettings
         ? createInventoryAssistant(assistantSettings.model, assistantSettings.apiKey)
         : undefined,
