@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import * as api from '../api/generated';
 import { RequestError, requestError, result } from '../api/request';
@@ -11,7 +12,17 @@ type Message = { role: 'user' | 'assistant'; text: string };
 
 export function AssistantConversation({ householdId, actions }: { householdId: string; actions: Actions }) {
   const { t } = useTranslation();
-  const [messages, setMessages] = useState<Message[]>([]);
+  const queryClient = useQueryClient();
+  const conversationKey = [...actions.queryKey, 'assistant-conversation'];
+  const [deleting, setDeleting] = useState(false);
+  const conversation = useQuery({
+    queryKey: conversationKey,
+    enabled: !deleting,
+    queryFn: ({ signal }) => actions.run(
+      (options) => api.getAssistantConversation(householdId, privateOptions(actions, signal ?? options.signal)), false,
+    ),
+  });
+  const messages = conversation.data ?? [];
   const [input, setInput] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -19,21 +30,48 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
   async function send(event: FormEvent) {
     event.preventDefault();
     const message = input.trim();
-    if (!message || pending) return;
+    if (!message || pending || deleting) return;
     setInput('');
     setError('');
-    setMessages((items) => [...items, { role: 'user', text: message }]);
     setPending(true);
     try {
-      const { message: answer } = await result(api.askAssistant(householdId, { message }, privateOptions(actions)));
+      await result(api.askAssistant(householdId, { message }, privateOptions(actions)));
       actions.signal.throwIfAborted();
-      setMessages((items) => [...items, { role: 'assistant', text: answer }]);
+      // Discard any read started before the server committed this exchange.
+      await queryClient.cancelQueries({ queryKey: conversationKey, exact: true });
+      actions.signal.throwIfAborted();
+      await queryClient.invalidateQueries({ queryKey: conversationKey, exact: true });
     } catch (reason) {
       if (actions.signal.aborted) return;
       if (reason instanceof RequestError && reason.status === 401) await actions.refreshSession();
       else setError(requestError(reason));
     } finally {
       if (!actions.signal.aborted) setPending(false);
+    }
+  }
+
+  async function clearConversation() {
+    if (!window.confirm(t('assistantDeleteConfirm'))) return;
+    setError('');
+    setDeleting(true);
+    let deleted = false;
+    try {
+      await queryClient.cancelQueries({ queryKey: conversationKey, exact: true });
+      await result(api.deleteAssistantConversation(householdId, privateOptions(actions)));
+      actions.signal.throwIfAborted();
+      await queryClient.cancelQueries({ queryKey: conversationKey, exact: true });
+      actions.signal.throwIfAborted();
+      queryClient.setQueryData<Message[]>(conversationKey, []);
+      deleted = true;
+    } catch (reason) {
+      if (actions.signal.aborted) return;
+      if (reason instanceof RequestError && reason.status === 401) await actions.refreshSession();
+      else setError(requestError(reason));
+    } finally {
+      setDeleting(false);
+      if (!deleted && !actions.signal.aborted) {
+        void queryClient.invalidateQueries({ queryKey: conversationKey, exact: true });
+      }
     }
   }
 
@@ -45,14 +83,17 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
         <p>{item.text}</p>
       </li>)}
     </ol>}
+    {conversation.isError && <Notice error>{requestError(conversation.error)}</Notice>}
     {error && <Notice error>{error}</Notice>}
+    {messages.length > 0 && <button className="button button-secondary" type="button" disabled={pending || deleting}
+      onClick={() => void clearConversation()}>{t('assistantDelete')}</button>}
     <form className="assistant-form" onSubmit={(event) => void send(event)}>
       <label className="field" htmlFor="assistant-message">{t('assistantPrompt')}
-        <textarea id="assistant-message" value={input} maxLength={1000} rows={3} disabled={pending}
+        <textarea id="assistant-message" value={input} maxLength={1000} rows={3} disabled={pending || deleting || conversation.isLoading}
           onChange={(event) => setInput(event.target.value)} />
       </label>
-      <button className="button" type="submit" disabled={pending || !input.trim()}>
-        {t(pending ? 'assistantThinking' : 'assistantSend')}
+      <button className="button" type="submit" disabled={pending || deleting || conversation.isLoading || !input.trim()}>
+        {t(pending || deleting || conversation.isLoading ? 'assistantThinking' : 'assistantSend')}
       </button>
     </form>
   </Panel>;

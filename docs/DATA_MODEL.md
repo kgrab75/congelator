@@ -27,6 +27,8 @@ Références : PRODUCT, TA-003 à TA-006, TA-008. Les champs et contraintes ci-d
 | OutboxEvent | id, type, scope, payload, timestamp, attempts, publishedAt |
 | UsageLedger | runId, provider, model, actor scope, token usage, rate version, estimated cost |
 
+AST-002 materializes `Conversation` as `app.assistant_conversation`, unique on `(household_id, user_id)`, and its complete transcript turns as `app.assistant_conversation_turn`. Both tables force RLS. Runtime reads are actor-scoped; runtime writes go through narrowly granted functions that verify current membership and serialize against household lifecycle changes. Membership deletion and household deletion cascade to the thread and its history. Run claims use a database-clock lease and a run UUID fence; turn persistence and lease release commit atomically. Before replay, the SDK context verifies the active run and lease, considers at most 12 complete turns, and is bounded by 12,000 serialized UTF-8 bytes as a conservative token upper bound. An extractive summary of user requests older than the retained context or omitted by its item budget is capped at 4,000 serialized bytes, excludes assistant replies and stock facts, and is replayed only as untrusted context.
+
 ## Cardinalités et invariants
 
 `Household` has many memberships, freezers, and products. Users can belong to many households. Creating a household and transferring ownership must each preserve exactly one `OWNER` atomically. A partial unique index can prevent two owners. The write path must also guarantee that an owner exists. Test the invariant on success and rollback.
