@@ -14,6 +14,7 @@ export interface AssistantFeatureOptions {
   origin: string;
   resolveActor(headers: Request['headers']): Promise<string | null>;
   agent?: AssistantPort;
+  resolveSession?: (headers: Request['headers']) => Promise<{ actor: string; sessionId: string } | null>;
 }
 
 const accessToken = Symbol('AssistantAccess');
@@ -64,7 +65,19 @@ class AssistantController {
       throw new BadRequestException();
     }
     try {
-      const message = await this.assistant.ask(actor, householdId, (body as { message: string }).message);
+      const identity = await this.access.resolveSession?.(request.headers);
+      if (!identity || identity.actor !== actor) throw new AssistantUnavailable();
+      const message = await this.assistant.ask(
+        actor,
+        householdId,
+        (body as { message: string }).message,
+        async () => {
+          const current = await this.access.resolveSession?.(request.headers);
+          return current?.actor === actor && current.sessionId === identity.sessionId
+            && (await this.access.resolveActor(request.headers)) === actor;
+        },
+        identity.sessionId,
+      );
       return { message };
     } catch (error) {
       if (error instanceof TypeError) throw new BadRequestException();
