@@ -1,0 +1,279 @@
+import type { Product } from '../../catalog/application/catalog.js';
+import type { FreezerDetail } from '../../freezers/application/freezers.js';
+import type { HistoryEntry, StockEntry } from '../../inventory/application/inventory.js';
+import type { Quantity } from '../../inventory/domain/stock.js';
+import { classifyStockMutationGroup } from './autonomy-policy.js';
+import type { ValidatedStockMutation } from './autonomy-policy.js';
+import { referenceKind, referenceValue } from './explicit-intent.js';
+import type { ExplicitInventoryIntent, InventoryReference } from './explicit-intent.js';
+
+export type PlannedStockAction =
+  | { type: 'ADD'; input: { productId: string; freezerId: string; locationId: string; quantity: Quantity } }
+  | { type: 'CHANGE'; input: { positionId: string; sourceFreezerId: string; sourceLocationId: string;
+    operation: 'MOVE'; freezerId: string; locationId: string } }
+  | { type: 'CHANGE'; input: { positionId: string; sourceFreezerId: string; sourceLocationId: string;
+    operation: 'CONSUME' | 'DISCARD'; amount: { kind: 'MEASURED'; value: string; unit: string } } }
+  | { type: 'CORRECT'; input: { positionId: string; expectedVersion: number; quantity: Quantity | null } }
+  | { type: 'UNDO'; movementId: string };
+
+export interface StockSnapshot { products: Product[]; freezers: FreezerDetail[]; stock: StockEntry[]; history: HistoryEntry[] }
+export type ClarificationField = 'product' | 'source' | 'destination' | 'movementId' | 'unit';
+interface Issue { field: ClarificationField; choices: readonly string[] }
+const unitIssue: Issue = { field: 'unit', choices: [] };
+export interface SlottedIntent { slot: number; intent: ExplicitInventoryIntent }
+interface LocationReference { freezerId: string; locationId: string }
+export interface StockReferences {
+  productId?: string;
+  sourceLocation?: LocationReference;
+  source?: LocationReference & { positionId: string; lotId: string; version: number };
+  destination?: LocationReference;
+}
+interface RemainingIntent extends SlottedIntent { issue?: Issue; binding?: ResolvedIntent; references?: StockReferences }
+export interface ResolvedIntent extends SlottedIntent {
+  action: PlannedStockAction;
+  policy: ValidatedStockMutation;
+  productId: string;
+  revision?: { lotId: string; version: number };
+  references?: StockReferences;
+}
+export interface ExecutableStockPlan {
+  actions: PlannedStockAction[];
+  lots: string[];
+  versions: Record<string, number>;
+}
+export type PlannedStockResult =
+  | (ExecutableStockPlan & { status: 'ready' | 'partial'; ready: ResolvedIntent[]; remaining: RemainingIntent[]; requiresConfirmation: boolean })
+  | { status: 'clarification'; remaining: RemainingIntent[] };
+type UnresolvedIntent = SlottedIntent & { issue: Issue; productId?: string; references?: StockReferences };
+const isResolved = (candidate: ResolvedIntent | UnresolvedIntent): candidate is ResolvedIntent => 'action' in candidate;
+
+function normalized(value: string) {
+  return value.normalize('NFC').replaceAll('’', "'").trim().toLocaleLowerCase('fr');
+}
+
+function unique<T>(values: T[]): T | null { return values.length === 1 ? values[0] ?? null : null; }
+
+function numeric(value: string) {
+  const [whole, fraction = ''] = value.split('.');
+  return BigInt(`${whole}${fraction.padEnd(6, '0')}`);
+}
+
+function effect(before: Quantity | null, after: Quantity | null): 'INCREASES_OR_UNCHANGED' | 'DECREASES' | 'UNKNOWN' {
+  if (before === null) return after === null ? 'UNKNOWN' : 'INCREASES_OR_UNCHANGED';
+  if (after === null) return 'DECREASES';
+  if (before.kind === 'UNKNOWN' || after.kind === 'UNKNOWN' || before.unit !== after.unit) return 'UNKNOWN';
+  return numeric(after.value) < numeric(before.value) ? 'DECREASES' : 'INCREASES_OR_UNCHANGED';
+}
+
+function candidatesFor<T extends { id: string }>(items: readonly T[], reference: InventoryReference, names: (item: T) => string[]) {
+  const value = normalized(referenceValue(reference));
+  if (referenceKind(reference) === 'ID') return items.filter(({ id }) => id === value);
+  return items.filter((item) => names(item).some((name) => normalized(name) === value));
+}
+
+export function positionLabel(position: StockEntry) {
+  return position.locationPath?.map(({ name, ordinal }) => ordinal === null ? name : `${name} (n° ${ordinal})`).join(' › ');
+}
+
+function locationReference(location: { id: string; freezer: { id: string } } | null): LocationReference | undefined {
+  return location ? { freezerId: location.freezer.id, locationId: location.id } : undefined;
+}
+
+function sourceReference(position: StockEntry | undefined): StockReferences['source'] {
+  if (!position) return undefined;
+  const { freezerId, locationId, positionId, lotId, version } = position;
+  return { freezerId, locationId, positionId, lotId, version };
+}
+
+function sourceCandidates(snapshot: StockSnapshot, locations: ReturnType<typeof stockLocations>, reference?: InventoryReference) {
+  const sourceId = reference && referenceKind(reference) === 'ID' ? normalized(referenceValue(reference)) : undefined;
+  return {
+    locations: reference ? candidatesFor(locations, reference, ({ name }) => [name]) : locations,
+    position: sourceId ? snapshot.stock.find(({ positionId }) => positionId === sourceId) : undefined,
+  };
+}
+
+function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: ReturnType<typeof stockLocations>): ResolvedIntent | UnresolvedIntent {
+  const { intent } = slot;
+  if (intent.operation === 'UNDO') {
+    const movement = unique(snapshot.history.filter(({ id }) => id === intent.movementId));
+    if (!movement) {
+      const choices = snapshot.history.slice(0, 3).map(({ id, productId, occurredAt }) => {
+        const name = snapshot.products.find((product) => product.id === productId)?.name ?? 'Mouvement';
+        return `${name} · ${occurredAt} (${id})`;
+      });
+      return { ...slot, issue: { field: 'movementId', choices } };
+    }
+    const undoEffect = movement.children.length || movement.removedChildren.length
+      ? 'UNKNOWN' : effect(movement.after?.quantity ?? null, movement.before?.quantity ?? null);
+    return { ...slot, productId: movement.productId, action: { type: 'UNDO', movementId: movement.id },
+      policy: { operation: 'UNDO', lotIds: [movement.lotId], stockEffect: undoEffect },
+      revision: { lotId: movement.lotId, version: movement.lotVersion } };
+  }
+  const targetText = 'destination' in intent ? intent.destination : undefined;
+  const targets = targetText ? candidatesFor(locations, targetText, ({ name }) => [name]) : [];
+  const target = unique(targets);
+  const destination = locationReference(target);
+  const possibleTargets = targetText === '' ? locations : targets;
+  const destinationIssue = { field: 'destination' as const, choices: possibleTargets.map(({ name, freezer, id }) => `${freezer.name} › ${name} (${id})`) };
+  const sourceText = 'source' in intent ? intent.source : undefined;
+  const { locations: sources, position: identified } = sourceCandidates(snapshot, locations, sourceText);
+  const sharedId = identified !== undefined && sources.length > 0;
+  const sourceLocation = sourceText && !sharedId ? locationReference(unique(sources)) : undefined;
+  const products = candidatesFor(snapshot.products, intent.product, ({ name, aliases }) => [name, ...aliases]);
+  const product = unique(products);
+  const productIssue = { field: 'product' as const, choices: products.map(({ id, name }) => `${name} (${id})`) };
+  const otherReferences = { destination, sourceLocation, source: sourceReference(sharedId ? undefined : identified) };
+  if (!product) return { ...slot, issue: productIssue, references: otherReferences };
+
+  const references = { productId: product.id, destination };
+  const productSlot = { ...slot, productId: product.id, references };
+  if (intent.operation === 'ADD') {
+    if (intent.amount.kind === 'MISSING_UNIT') return { ...productSlot, issue: unitIssue };
+    if (!target) return { ...productSlot, issue: destinationIssue };
+    return { ...productSlot, policy: { operation: 'ADD', lotIds: [`new:${slot.slot}`] },
+      action: { type: 'ADD', input: { productId: product.id, freezerId: target.freezer.id, locationId: target.id, quantity: intent.amount } } };
+  }
+  const stock = snapshot.stock.filter(({ productId }) => productId === product.id);
+  if (stock.length === 0) return { ...slot, issue: { field: 'product', choices: [] }, references: otherReferences };
+  const atLocation = stock.filter(({ freezerId, locationId }) => (
+    sources.some(({ freezer, id }) => freezer.id === freezerId && id === locationId)
+  ));
+  const byPositionId = identified?.productId === product.id ? identified : undefined;
+  // A location and a position can share an ID. Proceed only when the two
+  // interpretations select the same position of the requested product.
+  const ambiguousSource = sharedId && (!byPositionId || unique(atLocation)?.positionId !== byPositionId.positionId);
+  const positions = byPositionId ? [byPositionId] : atLocation;
+  const position = ambiguousSource ? null : unique(positions);
+  if (!position) {
+    if (intent.operation !== 'MOVE' && intent.amount?.kind === 'MISSING_UNIT') {
+      return { ...productSlot, issue: unitIssue, references: { ...references, sourceLocation } };
+    }
+    const choices = [...new Set((positions.length && !ambiguousSource ? positions : stock).map((entry) => (
+      `${positionLabel(entry) ?? locations.find(({ id }) => id === entry.locationId)?.name ?? entry.locationId} (${entry.positionId})`
+    )))];
+    return { ...productSlot, issue: { field: 'source', choices },
+      references: { ...references, sourceLocation: positions.length ? sourceLocation : undefined } };
+  }
+  const { lotId, version, positionId, freezerId: sourceFreezerId, locationId: sourceLocationId } = position;
+  const resolved = { ...productSlot, revision: { lotId, version }, references: { ...references, source: sourceReference(position) } };
+  const selection = { positionId, sourceFreezerId, sourceLocationId };
+  if (intent.operation === 'MOVE') {
+    if (!target) return { ...resolved, issue: destinationIssue };
+    return { ...resolved, policy: { operation: 'MOVE', lotIds: [lotId] }, action: { type: 'CHANGE',
+      input: { ...selection, operation: 'MOVE', freezerId: target.freezer.id, locationId: target.id } } };
+  }
+  const { operation, amount } = intent;
+  if (amount?.kind === 'MISSING_UNIT') return { ...resolved, issue: unitIssue };
+  if (operation === 'CORRECT') {
+    return { ...resolved, policy: { operation, lotIds: [lotId], stockEffect: effect(position.quantity, amount) },
+      action: { type: 'CORRECT', input: { positionId, expectedVersion: version, quantity: amount } } };
+  }
+  return { ...resolved, policy: { operation, lotIds: [lotId] }, action: { type: 'CHANGE', input: {
+    ...selection, operation, amount: { kind: 'MEASURED', value: amount.value, unit: amount.unit },
+  } } };
+}
+
+function stockLocations(snapshot: StockSnapshot) {
+  return snapshot.freezers.flatMap((freezer) => freezer.locations.map(({ id, name }) => ({ id, name, freezer })));
+}
+
+function matchesLocation(expected: LocationReference | undefined, current: LocationReference | undefined) {
+  return expected === undefined || (expected.freezerId === current?.freezerId && expected.locationId === current.locationId);
+}
+
+export function matchesStockReferences(expected: StockReferences, intent: ExplicitInventoryIntent, snapshot: StockSnapshot) {
+  const locations = stockLocations(snapshot);
+  const current = resolve({ slot: 1, intent }, snapshot, locations).references ?? {};
+  const { source } = expected;
+  // A location can still be the same location even if the answer
+  // surfaces a source question because it does not contain this product.
+  const fallback = expected.sourceLocation && 'source' in intent && intent.source
+    ? sourceCandidates(snapshot, locations, intent.source) : undefined;
+  const sourceLocation = current.source ?? current.sourceLocation
+    ?? (fallback && !fallback.position ? locationReference(unique(fallback.locations)) : undefined);
+  return (expected.productId === undefined || expected.productId === current.productId)
+    && matchesLocation(expected.destination, current.destination)
+    && matchesLocation(expected.sourceLocation, sourceLocation)
+    && (!source || (matchesLocation(source, current.source) && source.positionId === current.source?.positionId
+      && source.lotId === current.source.lotId && source.version === current.source.version));
+}
+
+function referenceField(intent: ExplicitInventoryIntent): ClarificationField {
+  return intent.operation === 'UNDO' ? 'movementId' : 'source';
+}
+
+export function acceptsClarification(original: ExplicitInventoryIntent, field: ClarificationField, answer: ExplicitInventoryIntent) {
+  if (original.operation !== answer.operation) return false;
+  const fields = ['product', 'source', 'destination', 'movementId'] as const;
+  const unchanged = (key: typeof fields[number]) => {
+    const before = (original as Partial<Record<typeof key, InventoryReference>>)[key];
+    const after = (answer as Partial<Record<typeof key, InventoryReference>>)[key];
+    if (before === undefined || after === undefined) return before === after;
+    return referenceKind(before) === referenceKind(after)
+      && normalized(referenceValue(before)) === normalized(referenceValue(after));
+  };
+  if (fields.some((key) => key !== field && !unchanged(key))) return false;
+  if (!('amount' in original) || !('amount' in answer)) return field !== 'unit';
+  if (field === 'unit') {
+    return original.amount?.kind === 'MISSING_UNIT' && answer.amount?.kind === 'EXACT'
+      && original.amount.value === answer.amount.value;
+  }
+  if (original.amount === null || answer.amount === null) return original.amount === answer.amount;
+  if (original.amount.kind !== answer.amount.kind) return false;
+  if (original.amount.kind === 'MISSING_UNIT' || answer.amount.kind === 'MISSING_UNIT') {
+    return original.amount.kind === 'MISSING_UNIT' && answer.amount.kind === 'MISSING_UNIT' && original.amount.value === answer.amount.value;
+  }
+  return original.amount.kind === 'UNKNOWN' || (answer.amount.kind !== 'UNKNOWN'
+    && original.amount.value === answer.amount.value && original.amount.unit === answer.amount.unit);
+}
+
+function positionOf(action: PlannedStockAction) {
+  return action.type === 'CHANGE' || action.type === 'CORRECT' ? action.input.positionId : undefined;
+}
+
+export function planStockActions(intents: readonly ExplicitInventoryIntent[], snapshot: StockSnapshot) {
+  return planRemainingStockActions(intents.map((intent, index) => ({ slot: index + 1, intent })), snapshot, []);
+}
+
+export function planRemainingStockActions(
+  slots: readonly SlottedIntent[], snapshot: StockSnapshot, completedLots: readonly string[],
+): PlannedStockResult {
+  if (slots.length === 0 || slots.length > 50) return { status: 'clarification', remaining: [] };
+
+  const locations = stockLocations(snapshot);
+  const resolved = slots.map(({ slot, intent }) => resolve({ slot, intent }, snapshot, locations));
+  const selections = resolved.filter(isResolved);
+  const candidates = resolved.map((candidate): ResolvedIntent | UnresolvedIntent => {
+    if ('issue' in candidate || !candidate.revision) return candidate;
+    const sameLot = selections.filter((other) => other.slot !== candidate.slot && other.revision?.lotId === candidate.revision?.lotId);
+    if (!sameLot.some((other) => candidate.action.type === 'UNDO' || other.action.type === 'UNDO'
+      || positionOf(other.action) === positionOf(candidate.action))) return candidate;
+    return { slot: candidate.slot, intent: candidate.intent, productId: candidate.productId,
+      issue: { field: referenceField(candidate.intent), choices: [] },
+      references: { productId: candidate.references?.productId, destination: candidate.references?.destination } };
+  });
+  const uncertain = candidates.filter((candidate): candidate is UnresolvedIntent => 'issue' in candidate);
+  const ready = candidates.filter(isResolved);
+  const previouslyApplied = { operation: 'ADD' as const, lotIds: completedLots };
+  // Each unresolved command can affect one additional lot. Defer execution until the
+  // actual number is known whenever applying a subset could bypass confirmation.
+  const possibleLots = { operation: 'ADD' as const, lotIds: [
+    ...ready.flatMap(({ policy }) => policy.lotIds), ...uncertain.map(({ slot }) => `unresolved:${slot}`),
+  ] };
+  const exceedsThreshold = classifyStockMutationGroup([previouslyApplied, possibleLots]) === 'CONFIRMATION_REQUIRED';
+  const actionsToApply = uncertain.length === 0 ? ready : ready.filter((candidate) => !exceedsThreshold
+    && classifyStockMutationGroup([candidate.policy]) === 'DIRECT'
+    && uncertain.every(({ productId }) => productId !== undefined && productId !== candidate.productId));
+  const applying = new Set(actionsToApply.map(({ slot }) => slot));
+  const remaining = candidates.filter(({ slot }) => !applying.has(slot)).map((candidate): RemainingIntent => {
+    const { slot, intent } = candidate;
+    return 'issue' in candidate ? { slot, intent, issue: candidate.issue, references: candidate.references } : { slot, intent, binding: candidate };
+  });
+  if (actionsToApply.length === 0) return { status: 'clarification', remaining };
+  const versions = Object.fromEntries(actionsToApply.flatMap(({ revision }) => revision ? [[revision.lotId, revision.version]] : []));
+  return { status: uncertain.length === 0 ? 'ready' : 'partial', ready: actionsToApply, remaining,
+    actions: actionsToApply.map(({ action }) => action), lots: Object.keys(versions), versions,
+    requiresConfirmation: uncertain.length === 0
+      && classifyStockMutationGroup([previouslyApplied, ...ready.map(({ policy }) => policy)]) === 'CONFIRMATION_REQUIRED' };
+}

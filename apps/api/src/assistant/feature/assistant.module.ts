@@ -7,6 +7,7 @@ import { arraySchema, jsonOperation, objectSchema, textField } from '../../http/
 import { Assistant, AssistantBusy, AssistantUnavailable } from '../application/assistant.js';
 import type { AssistantPort } from '../application/assistant.js';
 import { PostgresAssistantConversations } from '../infrastructure/postgres-assistant-conversations.js';
+import { PostgresAssistantMutations } from '../infrastructure/postgres-assistant-mutations.js';
 import { PostgresAssistantInventory } from '../infrastructure/postgres-assistant-inventory.js';
 
 export interface AssistantFeatureOptions {
@@ -113,7 +114,8 @@ export class AssistantModule {
     return { module: AssistantModule, controllers: [AssistantController], providers: [
       { provide: Assistant, useValue: new Assistant(
         options.agent ?? { async consult() { throw new Error('Assistant is unavailable'); } },
-        new PostgresAssistantInventory(options.pool), conversations,
+        new PostgresAssistantInventory(options.pool), conversations, undefined,
+        new PostgresAssistantMutations(options.pool),
       ) },
       { provide: accessToken, useValue: options },
       { provide: conversationsToken, useValue: conversations },

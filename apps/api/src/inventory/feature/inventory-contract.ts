@@ -33,7 +33,7 @@ export const inventorySchemas = {
   StockHistoryEntry: objectSchema({
     id: textField, lotId: textField, positionId: textField, productId: textField, actorId: textField,
     operation: { type: 'string', enum: ['ADD', 'CONSUME', 'DISCARD', 'THAW', 'MOVE', 'SPLIT', 'CORRECT', 'UNDO'] },
-    source: { type: 'string', enum: ['MANUAL'] }, occurredAt: { type: 'string', format: 'date-time' },
+    source: { type: 'string', enum: ['MANUAL', 'ASSISTANT'] }, occurredAt: { type: 'string', format: 'date-time' },
     reverseOf: { type: 'string', nullable: true },
     reconciles: { type: 'string', nullable: true }, lotVersion: { type: 'integer', minimum: 1 }, positionPresent: { type: 'boolean' },
     before: nullableHistoryState,

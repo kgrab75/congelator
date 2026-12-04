@@ -234,6 +234,7 @@ export type StockHistoryEntrySource = typeof StockHistoryEntrySource[keyof typeo
 
 export const StockHistoryEntrySource = {
   MANUAL: 'MANUAL',
+  ASSISTANT: 'ASSISTANT',
 } as const;
 
 /**

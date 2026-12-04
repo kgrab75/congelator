@@ -1,4 +1,4 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { Catalog } from '../../catalog/application/catalog.js';
 import { PostgresCatalogStore } from '../../catalog/infrastructure/postgres-catalog-store.js';
 import { Freezers } from '../../freezers/application/freezers.js';
@@ -9,6 +9,7 @@ import { Inventory } from '../../inventory/application/inventory.js';
 import type { Quantity } from '../../inventory/domain/stock.js';
 import { PostgresInventoryStore } from '../../inventory/infrastructure/postgres-inventory-store.js';
 import type { AssistantInventory, InventoryFact } from '../application/assistant.js';
+import type { StockSnapshot } from '../application/plan-stock-action.js';
 
 function quantityLabel(value: Quantity) {
   if (value.kind === 'UNKNOWN') return 'quantité inconnue';
@@ -21,7 +22,7 @@ export class PostgresAssistantInventory implements AssistantInventory {
   private readonly catalog: Catalog;
   private readonly households: Households;
   private readonly freezers: Freezers;
-  constructor(pool: Pool) {
+  constructor(private readonly pool: Pool) {
     this.inventory = new Inventory(new PostgresInventoryStore(pool));
     this.catalog = new Catalog(new PostgresCatalogStore(pool));
     this.freezers = new Freezers(new PostgresFreezerStore(pool));
@@ -41,6 +42,31 @@ export class PostgresAssistantInventory implements AssistantInventory {
     if (freezers === null) return null;
     const details = await Promise.all(freezers.map(({ id }) => this.freezers.find(actor, householdId, id)));
     return details.some((detail) => detail === null) ? null : details;
+  }
+  async snapshot(actor: string, householdId: string, client?: PoolClient): Promise<StockSnapshot | null> {
+    if (client) {
+      const catalog = new Catalog(new PostgresCatalogStore(this.pool).forClient(client, actor));
+      const inventory = new Inventory(new PostgresInventoryStore(this.pool).forClient(client, actor));
+      const freezerStore = new Freezers(new PostgresFreezerStore(this.pool).forClient(client, actor));
+      const products = await catalog.list(actor, householdId, '');
+      const stock = await inventory.list(actor, householdId);
+      const summaries = await freezerStore.list(actor, householdId);
+      const history = await inventory.history(actor, householdId);
+      if (!products || !stock || !summaries || !history) return null;
+      const freezers = [];
+      for (const { id } of summaries) {
+        const detail = await freezerStore.find(actor, householdId, id);
+        if (!detail) return null;
+        freezers.push(detail);
+      }
+      return { products, stock, freezers, history };
+    }
+    const [products, stock, freezers, history] = await Promise.all([
+      this.catalog.list(actor, householdId, ''), this.inventory.list(actor, householdId),
+      this.freezerStructure(actor, householdId), this.inventory.history(actor, householdId),
+    ]);
+    if (!products || !stock || !freezers || !history || freezers.some((freezer) => freezer === null)) return null;
+    return { products, stock, freezers: freezers.filter((freezer) => freezer !== null), history };
   }
   async list(actor: string, householdId: string): Promise<InventoryFact[] | null> {
     const [stock, products] = await Promise.all([

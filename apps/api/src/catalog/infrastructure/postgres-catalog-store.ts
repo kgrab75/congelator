@@ -1,11 +1,21 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
 import type { CatalogStore, GlobalLinkResult, GlobalProduct, Product } from '../application/catalog.js';
 
 export class PostgresCatalogStore implements CatalogStore {
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly pool: Pool, private readonly transaction?: { client: PoolClient; actor: string }) {}
+
+  forClient(client: PoolClient, actor: string) {
+    return new PostgresCatalogStore(this.pool, { client, actor });
+  }
+
+  private run<T>(actor: string, work: (client: PoolClient) => Promise<T>, begin?: string): Promise<T> {
+    if (!this.transaction) return withDatabaseActor(this.pool, actor, work, begin);
+    if (this.transaction.actor !== actor) throw new Error('Transaction actor mismatch');
+    return work(this.transaction.client);
+  }
   list(actor: string, householdId: string, search: string) {
-    return withDatabaseActor(this.pool, actor, async (client) => {
+    return this.run(actor, async (client) => {
       const { rows: [{ products }] } = await client.query<{ products: Product[] | null }>(
         'SELECT app.list_household_products($1, $2) AS products', [householdId, search],
       );
@@ -13,7 +23,7 @@ export class PostgresCatalogStore implements CatalogStore {
     });
   }
   create(actor: string, householdId: string, name: string) {
-    return withDatabaseActor(this.pool, actor, async (client) => {
+    return this.run(actor, async (client) => {
       const { rows: [{ id }] } = await client.query<{ id: string | null }>(
         'SELECT app.create_household_product($1, $2) AS id', [householdId, name],
       );
@@ -21,7 +31,7 @@ export class PostgresCatalogStore implements CatalogStore {
     }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
   }
   rename(actor: string, householdId: string, productId: string, name: string, aliases?: string[]) {
-    return withDatabaseActor(this.pool, actor, async (client) => {
+    return this.run(actor, async (client) => {
       const { rows: [{ success }] } = await client.query<{ success: boolean }>(
         'SELECT app.rename_household_product($1, $2, $3, $4) AS success', [householdId, productId, name, aliases],
       );
@@ -30,7 +40,7 @@ export class PostgresCatalogStore implements CatalogStore {
   }
 
   searchGlobal(actor: string, householdId: string, search: string) {
-    return withDatabaseActor(this.pool, actor, async (client) => {
+    return this.run(actor, async (client) => {
       const { rows: [{ products }] } = await client.query<{ products: GlobalProduct[] | null }>(
         'SELECT app.search_global_products($1, $2) AS products', [householdId, search],
       );
@@ -39,7 +49,7 @@ export class PostgresCatalogStore implements CatalogStore {
   }
 
   linkGlobal(actor: string, householdId: string, globalProductId: string, productId?: string) {
-    return withDatabaseActor(this.pool, actor, async (client) => {
+    return this.run(actor, async (client) => {
       const { rows: [{ result }] } = await client.query<{ result: GlobalLinkResult }>(
         'SELECT app.link_global_product($1, $2, $3) AS result', [householdId, globalProductId, productId],
       );

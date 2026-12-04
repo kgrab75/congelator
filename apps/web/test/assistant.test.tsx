@@ -167,3 +167,103 @@ it.each(['deleted', 'already loaded', 'stale read'] as const)(
     });
   },
 );
+
+it('invalidates only the current household inventory after an assistant message', async () => {
+  const user = userEvent.setup();
+  const householdId = 'household-1';
+  const signal = new AbortController().signal;
+  const actions = {
+    user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', householdId],
+    refreshSession: vi.fn(async () => undefined),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) {
+      return (await operation({ signal })).data;
+    },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.askAssistant).mockResolvedValue({ data: { message: 'Enregistré' }, status: 200 } as never);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const own = ['inventory', 'actor-1', householdId, 'stock'];
+  const other = ['inventory', 'actor-1', 'household-2', 'stock'];
+  client.setQueryData(own, ['own']);
+  client.setQueryData(other, ['other']);
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  const input = await screen.findByLabelText('Votre question') as HTMLTextAreaElement;
+  await waitFor(() => expect(input.disabled).toBe(false));
+  await user.type(input, 'Consomme 1 portion de soupe');
+  await user.click(screen.getByRole('button', { name: 'Envoyer' }));
+  await waitFor(() => expect(client.getQueryState(own)?.isInvalidated).toBe(true));
+  expect(client.getQueryState(other)?.isInvalidated).toBe(false);
+});
+
+it('offers a confirmation button bound to the exact server action', async () => {
+  const user = userEvent.setup();
+  const householdId = 'household-1';
+  const actionId = '00000000-0000-4000-8000-000000000001';
+  const signal = new AbortController().signal;
+  const actions = {
+    user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', householdId],
+    refreshSession: vi.fn(async () => undefined),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) {
+      return (await operation({ signal })).data;
+    },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [{ role: 'assistant', text:
+    `Confirme cette opération dans les cinq minutes : jeter 1 portion de soupe\nÉcris « confirme ${actionId} » pour continuer, ou « annule action ${actionId} » pour refuser.` }], status: 200 } as never);
+  vi.mocked(api.askAssistant).mockResolvedValue({ data: { message: 'Enregistré' }, status: 200 } as never);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  await user.click(await screen.findByRole('button', { name: 'Confirmer l’action' }));
+  await waitFor(() => expect(api.askAssistant).toHaveBeenCalledWith(householdId, { message: `confirme ${actionId}` }, expect.anything()));
+});
+
+it('prepares a clarification without asking the user to type its identifier', async () => {
+  const user = userEvent.setup();
+  const householdId = 'household-1';
+  const clarificationId = '00000000-0000-4000-8000-000000000001';
+  const signal = new AbortController().signal;
+  const actions = {
+    user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) {
+      return (await operation({ signal })).data;
+    },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [{ role: 'assistant', text:
+    `Action 2 — consommer soupe. Quel emplacement ?\nÉcris « précise ${clarificationId} 2 : » suivi de cette seule action, avec la référence précisée.` }], status: 200 } as never);
+  vi.mocked(api.askAssistant).mockResolvedValue({ data: { message: 'Enregistré' }, status: 200 } as never);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  await user.click(await screen.findByRole('button', { name: 'Préciser l’action 2' }));
+  const input = screen.getByLabelText('Votre question') as HTMLTextAreaElement;
+  expect(input.value).toBe('');
+  await user.type(input, 'consomme 1 portion de soupe dans tiroir haut');
+  await user.click(screen.getByRole('button', { name: 'Envoyer' }));
+  await waitFor(() => expect(api.askAssistant).toHaveBeenCalledWith(householdId, {
+    message: `précise ${clarificationId} 2 : consomme 1 portion de soupe dans tiroir haut`,
+  }, expect.anything()));
+});
+
+it('clears a selected clarification when the conversation is deleted', async () => {
+  const user = userEvent.setup();
+  const householdId = 'household-1';
+  const id = '00000000-0000-4000-8000-000000000001';
+  const signal = new AbortController().signal;
+  const actions = {
+    user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) {
+      return (await operation({ signal })).data;
+    },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [{ role: 'assistant', text:
+    `Action 2 — soupe. Quel emplacement ?\nÉcris « précise ${id} 2 : » suivi de cette seule action, avec la référence précisée.` }], status: 200 } as never);
+  vi.mocked(api.deleteAssistantConversation).mockResolvedValue({ data: undefined, status: 204 } as never);
+  vi.mocked(api.askAssistant).mockResolvedValue({ data: { message: 'Réponse' }, status: 200 } as never);
+  vi.stubGlobal('confirm', vi.fn(() => true));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  await user.click(await screen.findByRole('button', { name: 'Préciser l’action 2' }));
+  await user.click(screen.getByRole('button', { name: 'Supprimer la conversation' }));
+  await waitFor(() => expect(api.deleteAssistantConversation).toHaveBeenCalledOnce());
+  await user.type(screen.getByLabelText('Votre question'), 'Que reste-t-il ?');
+  await user.click(screen.getByRole('button', { name: 'Envoyer' }));
+  await waitFor(() => expect(api.askAssistant).toHaveBeenCalledWith(householdId, { message: 'Que reste-t-il ?' }, expect.anything()));
+});
