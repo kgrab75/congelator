@@ -67,6 +67,12 @@
       "cache": false,
       "options": { "cwd": "apps/api", "command": "vitest run --config vitest.auth.config.ts" }
     },
+    "test-assistant-pending": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": ["build"],
+      "options": { "cwd": "apps/api", "command": "vitest run --config vitest.assistant-pending.config.ts" }
+    },
     "test-households": {
       "executor": "nx:run-commands",
       "cache": false,

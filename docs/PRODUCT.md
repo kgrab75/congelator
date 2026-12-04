@@ -203,6 +203,8 @@ L'assistant comprend en français les opérations d'inventaire, la configuration
 | Intention future ou suggestion | Ne pas modifier le stock sans action explicite |
 | Échec de l'opération | Expliquer l'échec, ne jamais prétendre à un succès |
 
+For AST-004, confirmation is required for an operation affecting at least three distinct lots, any discard, a correction that decreases or removes stock, and an undo that removes stock. When the effect cannot be established, confirmation is required. A pending action expires after five minutes. It belongs to its original household; returning to that household requires fresh authorization and stock checks.
+
 Le niveau d'autonomie ne repose pas sur une simple confiance déclarée par le modèle : les préconditions, droits, ambiguïtés et confirmations nécessaires doivent être vérifiés. Pour les actions multiples, les opérations indépendantes résolues peuvent être effectuées et les autres maintenues en attente ; le résultat liste clairement les succès, échecs et questions restantes. Une réponse de clarification ne doit pas rejouer les opérations déjà effectuées.
 
 ### FR-16 — Habitudes et réponses enrichies
@@ -318,7 +320,7 @@ Moteurs de dictée backend OpenAI et Whisper, conversation vocale temps réel, s
 
 - **V0.1** — Decide visual identity.
 - **V0.2** — The approved catalog, packaging, lot selection, thawing, correction, undo, and household deletion decisions are recorded in the [V0.2 backlog](ROADMAP.md#v02-backlog). FEFO remains a future proposal when the user asks for a selection and the lot actually used can be identified.
-- **V0.3** — Define sensitive and bulk-action thresholds, rules for learning and retaining conversation history, and handling of conversation state when users switch households. Establish the supported dictation platforms and release test matrix.
+- **V0.3** — Define rules for learning and retaining conversation history and the remaining conversation state behavior when users switch households. AST-004 confirmation thresholds and pending-action scope are specified in FR-15. Establish the supported dictation platforms and release test matrix.
 - **V0.4** — Approve preservation sources, coverage, calculation and partial-date handling, and how rules account for temperature and storage conditions. Decide notification thresholds, frequency, digest time, and handling of imprecise dates for reminders.
 - **V0.5** — Define how to combine restrictions across diners, handle unverified ingredient or allergen information, and protect allergy data. The exclusions specified in FR-13 and FR-21 still apply.
 - **V0.6, before V1.0** — Check commercial trademark availability and choose an available public domain name. Define account deletion, what happens to a household when its owner's account is deleted, and retention or anonymization of shared history. Set measurable targets for operation time, clarification and correction rates, inventory reliability, AI cost per household, adoption, and reduction in food waste.

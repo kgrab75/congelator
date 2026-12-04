@@ -19,10 +19,20 @@ const readFreezer = `
 `;
 
 export class PostgresFreezerStore implements FreezerStore {
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly pool: Pool, private readonly transaction?: { client: PoolClient; actor: string }) {}
+
+  forClient(client: PoolClient, actor: string) {
+    return new PostgresFreezerStore(this.pool, { client, actor });
+  }
+
+  private run<T>(actor: string, work: (client: PoolClient) => Promise<T>, begin?: string): Promise<T> {
+    if (!this.transaction) return withDatabaseActor(this.pool, actor, work, begin);
+    if (this.transaction.actor !== actor) throw new Error('Transaction actor mismatch');
+    return work(this.transaction.client);
+  }
 
   list(actor: string, householdId: string) {
-    return withDatabaseActor(this.pool, actor, async (client) => {
+    return this.run(actor, async (client) => {
       const { rows: [result] } = await client.query<{ freezers: FreezerSummary[] }>(`
         SELECT (
           SELECT coalesce(jsonb_agg(jsonb_build_object(
@@ -37,7 +47,7 @@ export class PostgresFreezerStore implements FreezerStore {
   }
 
   find(actor: string, householdId: string, freezerId: string) {
-    return withDatabaseActor(this.pool, actor, (client) => this.read(client, householdId, freezerId));
+    return this.run(actor, (client) => this.read(client, householdId, freezerId));
   }
 
   create(actor: string, householdId: string, name: string, template: FreezerTemplate) {
@@ -72,7 +82,7 @@ export class PostgresFreezerStore implements FreezerStore {
 
   private async edit<T>(actor: string, work: (client: PoolClient) => Promise<T>, recover?: (error: unknown) => T | undefined) {
     try {
-      return await withDatabaseActor(this.pool, actor, work, 'BEGIN ISOLATION LEVEL READ COMMITTED');
+      return await this.run(actor, work, 'BEGIN ISOLATION LEVEL READ COMMITTED');
     } catch (error) {
       const recovered = recover?.(error);
       if (recovered !== undefined) return recovered;

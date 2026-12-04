@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { functionCall, ScriptedModel } from '@openai/agents/testing';
+import { assistantMessage, functionCall, ScriptedModel } from '@openai/agents/testing';
 import { Migrator } from '@mikro-orm/migrations';
 import { MikroORM } from '@mikro-orm/postgresql';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
@@ -171,8 +171,8 @@ beforeAll(async () => {
   );
   legacyRemoval = { path: legacy.path, movementId: old.id, freezerId: legacy.freezer.id, locationId: legacy.locationId, lotVersion: 2 };
   expect(await migrateHouseholds(migrationConnection, { to: 'Migration20261201001200' })).toHaveLength(1);
-  expect(await migrateHouseholds(migrationConnection)).toHaveLength(1);
-  expect(await migrateHouseholds(migrationConnection)).toEqual([]);
+  expect(await migrateHouseholds(migrationConnection, { to: 'Migration20261201001300' })).toHaveLength(1);
+  expect(await migrateHouseholds(migrationConnection, { to: 'Migration20261201001300' })).toEqual([]);
 });
 
 it('refuses unsafe legacy undo but allows an explicit observed correction linked to its removal', async () => {
@@ -235,7 +235,7 @@ it('rolls back the assistant conversation migration and can reapply it', async (
       to_regclass('app.stock_undo_snapshot') AS previous_migration
     `)).rows).toEqual([{ conversation: null, turn: null, claim: null, previous_migration: 'app.stock_undo_snapshot' }]);
   } finally {
-    expect(await migrateHouseholds(migrationConnection)).toHaveLength(1);
+    expect(await migrateHouseholds(migrationConnection)).toHaveLength(2);
   }
   expect(await migrateHouseholds(migrationConnection)).toEqual([]);
 });
@@ -2714,4 +2714,208 @@ it('rejects an assistant HTTP response and rolls back its turn when its session 
       expect((await concurrentRuntime.query('SELECT id FROM auth.session WHERE id = $1', [otherId])).rowCount).toBe(1);
     } finally { continueAgent(); await bootstrap.query('ROLLBACK'); }
   } finally { await app.close(); }
+});
+
+it('applies an explicit stock request and requires a separate confirmation for discard', async () => {
+  await migrateHouseholds(migrationConnection);
+  const { home, path } = await stockForChanges({ kind: 'EXACT', value: '4', unit: 'portion' });
+  const sessionId = `assistant-mutations-${crypto.randomUUID()}`;
+  await runtime.query(`INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt")
+    VALUES ($1, $2, $3, now() + interval '1 hour', now())`, [sessionId, crypto.randomUUID(), users[0].id]);
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: runtime, origin, resolveActor: async () => users[0].id },
+    resolveAssistantSession: async () => ({ actor: users[0].id, sessionId }),
+    assistant: { async consult() {} },
+  });
+  await app.listen(0, '127.0.0.1');
+  const address = app.getHttpServer().address() as { port: number };
+  const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
+  const ask = (message: string) => fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ message }) });
+  try {
+    const consumed = await ask('Consomme 1 portion de soup');
+    expect(consumed.status).toBe(200);
+    expect((await consumed.json() as { message: string }).message).toContain('enregistrée');
+    expect((await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>)[0]?.quantity.value).toBe('3');
+    const proposal = await ask('Jette 1 portion de soup');
+    expect(proposal.status).toBe(200);
+    const message = (await proposal.json() as { message: string }).message;
+    const id = /confirme ([0-9a-f-]{36})/u.exec(message)?.[1];
+    expect(id).toBeTruthy();
+    expect((await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>)[0]?.quantity.value).toBe('3');
+    const confirmed = await ask(`confirme ${id}`);
+    expect(confirmed.status).toBe(200);
+    expect((await confirmed.json() as { message: string }).message).toContain('enregistrée');
+    expect((await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>)[0]?.quantity.value).toBe('2');
+    expect((await ask(`confirme ${id}`)).status).toBe(200);
+    expect((await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>)[0]?.quantity.value).toBe('2');
+    const declined = await ask('Jette 1 portion de soup');
+    const declinedMessage = (await declined.json() as { message: string }).message;
+    const declinedId = /confirme ([0-9a-f-]{36})/u.exec(declinedMessage)?.[1];
+    expect(declinedId).toBeTruthy();
+    const cancelled = await ask(`annule action ${declinedId}`);
+    expect(cancelled.status).toBe(200);
+    expect((await cancelled.json() as { message: string }).message).toContain('annulée');
+    expect((await ask(`confirme ${declinedId}`)).status).toBe(404);
+    expect((await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>)[0]?.quantity.value).toBe('2');
+    const sources = await bootstrap.query("SELECT source FROM app.stock_movement WHERE household_id = $1 AND operation IN ('CONSUME', 'DISCARD') ORDER BY occurred_at", [home.id]);
+    expect(sources.rows).toEqual([{ source: 'ASSISTANT' }, { source: 'ASSISTANT' }]);
+  } finally { await app.close(); }
+});
+
+it('replays only the unresolved part of an assistant clarification through HTTP', async () => {
+  await migrateHouseholds(migrationConnection);
+  const { home, product, freezer, locationId, path } = await stockForChanges({ kind: 'EXACT', value: '4', unit: 'portion' });
+  const otherLocation = await addLocation(home.id, freezer, 'Second drawer', freezer.rootLocationId);
+  const second = await request(path, ownerCookie, { commandId: crypto.randomUUID(), productId: product.id,
+    freezerId: freezer.id, locationId: otherLocation, quantity: { kind: 'EXACT', value: '4', unit: 'portion' } });
+  expect(second.status).toBe(201);
+  const berries = await request(`/${home.id}/products`, ownerCookie, { name: 'Fraises' });
+  expect(berries.status).toBe(201);
+  const sessionId = `assistant-clarify-${crypto.randomUUID()}`;
+  await runtime.query(`INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt")
+    VALUES ($1, $2, $3, now() + interval '1 hour', now())`, [sessionId, crypto.randomUUID(), users[0].id]);
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: runtime, origin, resolveActor: async () => users[0].id },
+    resolveAssistantSession: async () => ({ actor: users[0].id, sessionId }),
+    assistant: { async consult() {} },
+  });
+  await app.listen(0, '127.0.0.1');
+  const address = app.getHttpServer().address() as { port: number };
+  const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
+  const ask = (message: string) => fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ message }) });
+  try {
+    const response = await ask('Ajoute 1 portion de fraises dans source puis consomme 1 portion de soup');
+    expect(response.status).toBe(200);
+    const initial = (await response.json() as { message: string }).message;
+    expect(initial).toContain('Enregistré');
+    const clarificationId = /précise ([0-9a-f-]{36}) 2/u.exec(initial)?.[1];
+    expect(clarificationId).toBeTruthy();
+    const clarified = `précise ${clarificationId} 2 : consomme 1 portion de soup dans ${locationId}`;
+    expect((await ask(clarified)).status).toBe(200);
+    expect((await ask(clarified)).status).toBe(200);
+    const { rows } = await bootstrap.query<{ operation: string }>(
+      "SELECT operation FROM app.stock_movement WHERE household_id = $1 AND source = 'ASSISTANT' ORDER BY id", [home.id],
+    );
+    expect(rows).toEqual([{ operation: 'ADD' }, { operation: 'CONSUME' }]);
+  } finally { await app.close(); }
+});
+
+
+it('requires confirmation before applying a model-proposed reformulation', async () => {
+  await migrateHouseholds(migrationConnection);
+  const { home, path } = await stockForChanges({ kind: 'EXACT', value: '4', unit: 'portion' });
+  const sessionId = `assistant-proposal-${crypto.randomUUID()}`;
+  await runtime.query(`INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt")
+    VALUES ($1, $2, $3, now() + interval '1 hour', now())`, [sessionId, crypto.randomUUID(), users[0].id]);
+  const model = new ScriptedModel([[assistantMessage('Ajoute 1 portion de soup dans source')]]);
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: runtime, origin, resolveActor: async () => users[0].id },
+    resolveAssistantSession: async () => ({ actor: users[0].id, sessionId }),
+    assistant: createInventoryAssistant(model),
+  });
+  await app.listen(0, '127.0.0.1');
+  const address = app.getHttpServer().address() as { port: number };
+  const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
+  const ask = (message: string) => fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ message }) });
+  try {
+    const proposal = await ask('Peux-tu ajouter 1 portion de soup dans source ?');
+    expect(proposal.status).toBe(200);
+    const message = (await proposal.json() as { message: string }).message;
+    const id = /confirme ([0-9a-f-]{36})/u.exec(message)?.[1];
+    expect(id).toBeTruthy();
+    expect((await (await request(path, ownerCookie)).json() as unknown[])).toHaveLength(1);
+    const confirmed = await ask(`confirme ${id}`);
+    expect(confirmed.status).toBe(200);
+    expect((await (await request(path, ownerCookie)).json() as unknown[])).toHaveLength(2);
+    model.assertComplete();
+  } finally { await app.close(); }
+});
+
+it('does not mutate stock when its conversation is deleted while the action waits for the household lock', async () => {
+  await migrateHouseholds(migrationConnection);
+  const { home, path } = await stockForChanges({ kind: 'EXACT', value: '4', unit: 'portion' });
+  const sessionId = `assistant-stale-run-${crypto.randomUUID()}`;
+  await runtime.query(`INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt")
+    VALUES ($1, $2, $3, now() + interval '1 hour', now())`, [sessionId, crypto.randomUUID(), users[0].id]);
+  let calls = 0;
+  let entered!: () => void;
+  let release!: () => void;
+  const reached = new Promise<void>((resolve) => { entered = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: concurrentRuntime, origin, resolveActor: async () => users[0].id },
+    resolveAssistantSession: async () => {
+      calls += 1;
+      if (calls === 2) { entered(); await gate; }
+      return { actor: users[0].id, sessionId };
+    },
+    assistant: { async consult() {} },
+  });
+  await app.listen(0, '127.0.0.1');
+  const address = app.getHttpServer().address() as { port: number };
+  const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
+  try {
+    const pending = fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'Consomme 1 portion de soup' }) });
+    await reached;
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query('SELECT app.delete_assistant_conversation($1) AS deleted', [home.id])).rows)
+        .toEqual([{ deleted: true }]);
+      release();
+      await waitForBlockedQuery(pid, 'SELECT app.lock_assistant_action_scope($1) AS authorized');
+    });
+    expect((await pending).status).toBe(404);
+    expect((await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>)[0]?.quantity.value).toBe('4');
+    expect((await bootstrap.query("SELECT 1 FROM app.stock_movement WHERE household_id = $1 AND source = 'ASSISTANT'", [home.id])).rowCount).toBe(0);
+  } finally { release(); await app.close(); }
+});
+
+it('does not mutate stock when the signed-in session is revoked while the action waits for the household lock', async () => {
+  await migrateHouseholds(migrationConnection);
+  const { home, path } = await stockForChanges({ kind: 'EXACT', value: '4', unit: 'portion' });
+  const sessionId = `assistant-revoked-run-${crypto.randomUUID()}`;
+  await runtime.query(`INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt")
+    VALUES ($1, $2, $3, now() + interval '1 hour', now())`, [sessionId, crypto.randomUUID(), users[0].id]);
+  let calls = 0;
+  let entered!: () => void;
+  let release!: () => void;
+  const reached = new Promise<void>((resolve) => { entered = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: concurrentRuntime, origin, resolveActor: async () => users[0].id },
+    resolveAssistantSession: async () => {
+      calls += 1;
+      if (calls === 2) { entered(); await gate; }
+      return { actor: users[0].id, sessionId };
+    },
+    assistant: { async consult() {} },
+  });
+  await app.listen(0, '127.0.0.1');
+  const address = app.getHttpServer().address() as { port: number };
+  const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
+  try {
+    const pending = fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'Consomme 1 portion de soup' }) });
+    await reached;
+    await asActor(users[0].id, async (client) => {
+      const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      expect((await client.query('SELECT app.lock_assistant_action_scope($1) AS authorized', [home.id])).rows)
+        .toEqual([{ authorized: true }]);
+      release();
+      await waitForBlockedQuery(pid, 'SELECT app.lock_assistant_action_scope($1) AS authorized');
+      await bootstrap.query('DELETE FROM auth.session WHERE id = $1', [sessionId]);
+    });
+    expect((await pending).status).toBe(404);
+    expect((await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>)[0]?.quantity.value).toBe('4');
+    expect((await bootstrap.query("SELECT 1 FROM app.stock_movement WHERE household_id = $1 AND source = 'ASSISTANT'", [home.id])).rowCount).toBe(0);
+  } finally { release(); await app.close(); }
 });

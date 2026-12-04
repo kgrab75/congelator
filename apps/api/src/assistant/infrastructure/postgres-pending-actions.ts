@@ -1,0 +1,246 @@
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import type { Pool, PoolClient } from 'pg';
+import { lockActiveSession } from '../../auth/infrastructure/active-session.js';
+import { Inventory } from '../../inventory/application/inventory.js';
+import { PostgresInventoryStore } from '../../inventory/infrastructure/postgres-inventory-store.js';
+import { withDatabaseActor } from '../../persistence/actor-transaction.js';
+import type { ExecutableStockPlan, ResolvedIntent } from '../application/plan-stock-action.js';
+
+const uuid = z.string().uuid();
+const amount = z.union([
+  z.object({ kind: z.literal('ALL') }).strict(),
+  z.object({ kind: z.literal('UNMEASURED') }).strict(),
+  z.object({ kind: z.literal('MEASURED'), value: z.string(), unit: z.string() }).strict(),
+  z.object({ kind: z.literal('FRACTION'), basis: z.enum(['INITIAL', 'REMAINING']), numerator: z.number(), denominator: z.number() }).strict(),
+]);
+const selection = { positionId: uuid, sourceFreezerId: uuid, sourceLocationId: uuid };
+const actionSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('ADD'), input: z.object({ productId: uuid, freezerId: uuid, locationId: uuid, quantity: z.unknown() }).strict() }).strict(),
+  z.object({ type: z.literal('CHANGE'), input: z.union([
+    z.object({ ...selection, operation: z.literal('MOVE'), freezerId: uuid, locationId: uuid }).strict(),
+    z.object({ ...selection, operation: z.enum(['CONSUME', 'DISCARD', 'THAW']), amount }).strict(),
+  ]) }).strict(),
+  z.object({ type: z.literal('CORRECT'), input: z.object({ positionId: uuid, expectedVersion: z.number().int().positive(), quantity: z.unknown() }).strict() }).strict(),
+  z.object({ type: z.literal('UNDO'), movementId: uuid }).strict(),
+]);
+const descriptionsSchema = z.array(z.string().min(1).max(4000)).min(1).max(50);
+const payloadSchema = z.object({
+  actions: z.array(actionSchema).min(1).max(50),
+  lotIds: z.array(uuid.nullable()).min(1).max(50),
+  descriptions: descriptionsSchema,
+}).strict();
+const outcomeSchema = z.union([
+  z.object({ status: z.literal('created'), stock: z.object({ lotId: uuid }).strict() }).strict(),
+  z.object({ status: z.literal('applied') }).strict(),
+  z.object({ status: z.literal('rejected'), reason: z.enum(['conflict', 'unavailable']) }).strict(),
+  z.object({ status: z.literal('rejected'), reason: z.literal('dependent'), blockedBy: z.number().int().min(0).max(49) }).strict(),
+]);
+const completedResultSchema = z.object({
+  results: z.array(outcomeSchema).min(1).max(50),
+  commands: z.array(uuid).min(1).max(50),
+  descriptions: descriptionsSchema,
+}).strict();
+export type PendingActionOutcome = z.output<typeof outcomeSchema>;
+export type PendingActionPlan = ExecutableStockPlan & { ready: readonly Pick<ResolvedIntent, 'revision'>[] };
+type Action = z.output<typeof actionSchema>;
+type BoundCommand = { index: number; commandId: string; lotId: string | null; action: Action };
+
+export class RollbackPending extends Error {
+  constructor(readonly status: 'unavailable' | 'conflict') { super(status); }
+}
+
+type LotRevision = { version: number; equivalenceVersion: string };
+type Claim = { status: 'claimed'; commandIds: string[]; payload: unknown; expectedVersions: Record<string, LotRevision> }
+  | { status: 'completed'; result: unknown }
+  | { status: 'unavailable' | 'expired' | 'conflict' };
+
+function commandGroups(commands: readonly BoundCommand[]) {
+  const groups = new Map<string, BoundCommand[]>();
+  for (const command of commands) {
+    // ADD creates a distinct lot, even when two additions name the same product.
+    const key = command.lotId ?? `new:${command.index}`;
+    const group = groups.get(key) ?? [];
+    group.push(command);
+    groups.set(key, group);
+  }
+  return groups.values();
+}
+
+export class PostgresPendingActions {
+  constructor(private readonly pool: Pool) {}
+
+  async withActionScope<T>(actor: string, householdId: string, sessionId: string, deadline: number, work: (client: PoolClient) => Promise<T>) {
+    return this.run(actor, async (client) => {
+      const remaining = Math.min(60_000, Math.ceil(deadline - performance.now()));
+      if (!Number.isFinite(remaining) || remaining <= 0) throw new RollbackPending('unavailable');
+      await client.query("SELECT pg_catalog.set_config('statement_timeout', $1, true)", [`${remaining}ms`]);
+      const { rows: [{ authorized }] } = await client.query<{ authorized: boolean }>(
+        'SELECT app.lock_assistant_action_scope($1) AS authorized', [householdId],
+      );
+      if (!authorized || !await lockActiveSession(client, actor, sessionId)) throw new RollbackPending('unavailable');
+      return work(client);
+    });
+  }
+
+  private async run<T>(actor: string, work: (client: PoolClient) => Promise<T>) {
+    try {
+      return await withDatabaseActor(this.pool, actor, work, 'BEGIN ISOLATION LEVEL READ COMMITTED');
+    } catch (error) {
+      if (error instanceof RollbackPending) return { status: error.status };
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === '57014') return { status: 'unavailable' as const };
+      throw error;
+    }
+  }
+
+  async revisions(client: PoolClient, householdId: string, plan: Pick<ExecutableStockPlan, 'lots' | 'versions'>) {
+    if (!plan.lots.length) return {};
+    const { rows } = await client.query<{ id: string; version: number; equivalence_version: string }>(
+      `SELECT id, version, undo_equivalence_version::text AS equivalence_version FROM app.stock_lot
+        WHERE household_id = $1 AND id = ANY($2::uuid[])`, [householdId, plan.lots],
+    );
+    if (rows.length !== plan.lots.length || rows.some(({ id, version }) => plan.versions[id] !== version)) {
+      throw new RollbackPending('conflict');
+    }
+    return Object.fromEntries(rows.map(({ id, version, equivalence_version: equivalenceVersion }) => [id, { version, equivalenceVersion }]));
+  }
+
+  prepare(actor: string, householdId: string, sessionId: string, plan: PendingActionPlan, descriptions: readonly string[]) {
+    return this.run(actor, async (client) => {
+      const prepared = await this.prepareInTransaction(client, householdId, plan, descriptions);
+      if (!await lockActiveSession(client, actor, sessionId)) throw new RollbackPending('unavailable');
+      return prepared;
+    });
+  }
+
+  async prepareInTransaction(client: PoolClient, householdId: string, plan: PendingActionPlan, descriptions: readonly string[]) {
+    const expected = await this.revisions(client, householdId, plan);
+    const actionId = randomUUID();
+    const commands = plan.actions.map(() => randomUUID());
+    const payload = payloadSchema.safeParse({
+      actions: plan.actions,
+      lotIds: plan.ready.map(({ revision }) => revision?.lotId ?? null),
+      descriptions,
+    });
+    if (!payload.success || plan.ready.length !== commands.length || descriptions.length !== commands.length
+      || plan.actions.some((action, index) => {
+        const revision = plan.ready[index].revision;
+        return action.type === 'ADD' ? revision !== undefined : !revision || expected[revision.lotId]?.version !== revision.version;
+      })) {
+      throw new RollbackPending('conflict');
+    }
+    const { rows: [{ result }] } = await client.query<{ result: { status: 'prepared'; expiresAt: string } | { status: 'unavailable' | 'conflict' } }>(
+      'SELECT app.prepare_assistant_pending_action($1, $2, $3::uuid[], $4::jsonb, $5::jsonb) AS result',
+      [householdId, actionId, commands, JSON.stringify(payload.data), JSON.stringify(expected)],
+    );
+    return result.status === 'prepared' ? { ...result, actionId } : result;
+  }
+
+  async cancelInTransaction(client: PoolClient, householdId: string, actionId: string) {
+    const { rows: [{ cancelled }] } = await client.query<{ cancelled: boolean }>(
+      'SELECT app.cancel_assistant_pending_action($1, $2) AS cancelled', [householdId, actionId],
+    );
+    return cancelled;
+  }
+
+  confirm(actor: string, householdId: string, sessionId: string, actionId: string) {
+    return this.run(actor, async (client) => {
+      const claim = await this.claim(client, householdId, actionId);
+      if (!await lockActiveSession(client, actor, sessionId)) throw new RollbackPending('unavailable');
+      return this.execute(client, actor, householdId, actionId, claim);
+    });
+  }
+
+  async confirmInTransaction(client: PoolClient, actor: string, householdId: string, actionId: string) {
+    const claim = await this.claim(client, householdId, actionId);
+    return this.execute(client, actor, householdId, actionId, claim);
+  }
+
+  private async claim(client: PoolClient, householdId: string, actionId: string) {
+    const { rows: [{ result }] } = await client.query<{ result: Claim }>(
+      'SELECT app.claim_assistant_pending_action($1, $2) AS result', [householdId, actionId],
+    );
+    return result;
+  }
+
+  private async execute(client: PoolClient, actor: string, householdId: string, actionId: string, claim: Claim) {
+    if (claim.status === 'completed') {
+      const saved = completedResultSchema.safeParse(claim.result);
+      if (!saved.success || saved.data.results.length !== saved.data.commands.length
+        || saved.data.descriptions.length !== saved.data.commands.length) throw new RollbackPending('conflict');
+      return { status: 'completed' as const, ...saved.data };
+    }
+    if (claim.status !== 'claimed') return claim;
+    const parsed = payloadSchema.safeParse(claim.payload);
+    if (!parsed.success || claim.commandIds.length !== parsed.data.actions.length || claim.commandIds.length !== parsed.data.lotIds.length
+      || claim.commandIds.length !== parsed.data.descriptions.length
+      || !claim.commandIds.every((id) => uuid.safeParse(id).success)
+      || new Set(claim.commandIds).size !== claim.commandIds.length) throw new RollbackPending('conflict');
+    const commands = parsed.data.actions.map((action, index): BoundCommand => {
+      const lotId = parsed.data.lotIds[index];
+      if (action.type === 'ADD' ? lotId !== null : !lotId || !Object.hasOwn(claim.expectedVersions, lotId)) {
+        throw new RollbackPending('conflict');
+      }
+      return { index, commandId: claim.commandIds[index], action, lotId };
+    });
+    await client.query("SELECT pg_catalog.set_config('app.stock_source', 'ASSISTANT', true)");
+    const inventory = new Inventory(new PostgresInventoryStore(this.pool).forClient(client, actor));
+    const results: PendingActionOutcome[] = [];
+    for (const group of commandGroups(commands)) {
+      await client.query('SAVEPOINT assistant_stock_group');
+      for (const command of group) {
+        const outcome = await this.executeCommand(client, inventory, actor, householdId, command, claim.expectedVersions);
+        results[command.index] = outcome;
+        if (outcome.status !== 'rejected') continue;
+        await client.query('ROLLBACK TO SAVEPOINT assistant_stock_group');
+        for (const member of group) {
+          if (member.index !== command.index) results[member.index] = { status: 'rejected', reason: 'dependent', blockedBy: command.index };
+        }
+        break;
+      }
+      await client.query('RELEASE SAVEPOINT assistant_stock_group');
+    }
+    const completed = completedResultSchema.safeParse({ results, commands: claim.commandIds, descriptions: parsed.data.descriptions });
+    if (!completed.success) throw new RollbackPending('conflict');
+    const { rows: [{ finished }] } = await client.query<{ finished: boolean }>(
+      'SELECT app.finish_assistant_pending_action($1, $2, $3, $4::jsonb) AS finished',
+      [householdId, actionId, 'COMPLETED', JSON.stringify(completed.data)],
+    );
+    if (!finished) throw new RollbackPending('conflict');
+    return { status: 'completed' as const, ...completed.data };
+  }
+
+  private async executeCommand(
+    client: PoolClient, inventory: Inventory, actor: string, householdId: string,
+    { action, commandId, lotId }: BoundCommand, expectedVersions: Record<string, LotRevision>,
+  ): Promise<PendingActionOutcome> {
+    let result;
+    switch (action.type) {
+      case 'ADD':
+        result = await inventory.add(actor, householdId, commandId, action.input);
+        break;
+      case 'CHANGE':
+        result = await inventory.change(actor, householdId, commandId, action.input);
+        break;
+      case 'CORRECT': {
+        // Claim checked the original version. A successful command in this lot's
+        // savepoint can advance it before correcting another position.
+        const { rows: [lot] } = await client.query<{ id: string; version: number }>(`
+          SELECT lot.id, lot.version FROM app.stock_position p
+          JOIN app.stock_lot lot ON (lot.household_id, lot.id) = (p.household_id, p.lot_id)
+          WHERE (p.household_id, p.id) = ($1, $2)
+        `, [householdId, action.input.positionId]);
+        if (!lot) return { status: 'rejected', reason: 'unavailable' };
+        if (lot.id !== lotId || expectedVersions[lot.id]?.version !== action.input.expectedVersion) throw new RollbackPending('conflict');
+        result = await inventory.correct(actor, householdId, commandId, { ...action.input, expectedVersion: lot.version });
+        break;
+      }
+      case 'UNDO':
+        result = await inventory.undo(actor, householdId, commandId, action.movementId);
+        break;
+    }
+    if (result.status === 'created') return { status: 'created', stock: { lotId: result.stock.lotId } };
+    if (result.status === 'applied') return { status: 'applied' };
+    return { status: 'rejected', reason: result.status };
+  }
+}

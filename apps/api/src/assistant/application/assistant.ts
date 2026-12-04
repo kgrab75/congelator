@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { parseExplicitInventoryIntent, parseExplicitInventoryRequest } from './explicit-intent.js';
+import type { ExplicitInventoryIntent, ExplicitInventoryRequest } from './explicit-intent.js';
 import { BufferedAssistantSession } from './conversations.js';
 import type { AssistantConversationStore } from './conversations.js';
 
@@ -17,6 +20,7 @@ export interface AssistantPort {
   consult(
     message: string, readInventory: ReadTools, session?: unknown, signal?: AbortSignal,
   ): Promise<void>;
+  propose?(message: string, signal?: AbortSignal): Promise<string | undefined>;
 }
 
 export interface AssistantInventory {
@@ -25,6 +29,22 @@ export interface AssistantInventory {
   searchProducts?(actor: string, householdId: string, search: string): Promise<unknown[] | null>;
   freezerStructure?(actor: string, householdId: string): Promise<unknown[] | null>;
   stockHistory?(actor: string, householdId: string): Promise<unknown[] | null>;
+}
+
+export interface AssistantMutationRun {
+  readonly conversationId: string | undefined;
+  readonly runId: string;
+  readonly signal: AbortSignal;
+  readonly deadline: number;
+}
+
+export interface AssistantMutations {
+  perform(actor: string, householdId: string, sessionId: string, intents: readonly ExplicitInventoryIntent[], run: AssistantMutationRun): Promise<string>;
+  propose?(actor: string, householdId: string, sessionId: string, intent: ExplicitInventoryIntent, run: AssistantMutationRun): Promise<string>;
+  confirm(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun): Promise<string>;
+  cancel(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun): Promise<string>;
+  clarify(actor: string, householdId: string, sessionId: string, clarificationId: string, slot: number,
+    intents: readonly ExplicitInventoryIntent[], run: AssistantMutationRun): Promise<string>;
 }
 
 export class AssistantUnavailable extends Error {}
@@ -48,6 +68,42 @@ function parseMessage(input: unknown) {
     }
   }
   return message;
+}
+
+const politeVerbs = new Map([
+  ['ajouter', 'ajoute'], ['consommer', 'consomme'], ['déplacer', 'déplace'],
+  ['corriger', 'corrige'], ['jeter', 'jette'], ['annuler', 'annule'],
+  ['manger', 'consomme'], ['transférer', 'déplace'], ['rectifier', 'corrige'],
+]);
+const alternativeImperatives = new Map([
+  ['ajoutez', 'ajoute'], ['consommez', 'consomme'], ['déplacez', 'déplace'],
+  ['corrigez', 'corrige'], ['jetez', 'jette'], ['annulez', 'annule'],
+  ['mange', 'consomme'], ['mangez', 'consomme'], ['transfère', 'déplace'],
+  ['rectifie', 'corrige'], ['rectifiez', 'corrige'],
+]);
+function requestedProposal(message: string): ExplicitInventoryRequest | null {
+  const text = message.normalize('NFC');
+  const polite = /^(?:peux-tu|pouvez-vous|merci\p{Zs}+de)\p{Zs}+([^\p{Zs}]+)\p{Zs}+(.+?)\p{Zs}*\??$/iu.exec(text);
+  const imperative = /^([^\p{Zs}]+)\p{Zs}+(.+)$/u.exec(text);
+  const wording = polite ?? imperative;
+  if (!wording) return null;
+  const verb = (polite ? politeVerbs : alternativeImperatives).get(wording[1].toLocaleLowerCase('fr'));
+  if (!verb) return null;
+  // Only the request frame or the first verb may be rewritten. The established
+  // command parser still has to validate the proposed operation and its entire body.
+  const parsed = parseExplicitInventoryRequest(`${verb} ${wording[2]}`);
+  return parsed?.kind === 'COMMANDS' && parsed.intents.length !== 1 ? null : parsed;
+}
+
+function verifiedProposal(output: unknown, requested: ExplicitInventoryIntent) {
+  if (typeof output !== 'string' || output.length > 1000) return null;
+  const parsed = parseExplicitInventoryIntent(output);
+  return parsed?.length === 1 && isDeepStrictEqual(parsed[0], requested) ? parsed[0] : null;
+}
+
+function clarifyReference(field: 'product' | 'location') {
+  const name = field === 'product' ? 'produit' : 'emplacement';
+  return `Pour une action immédiate, quel ${name} désignes-tu ? Reformule l’action complète avec son nom exact entre guillemets français (« … ») ou son identifiant.`;
 }
 
 const responseLimit = 8000;
@@ -82,11 +138,14 @@ export class Assistant {
     private readonly inventory: AssistantInventory,
     private readonly conversations?: AssistantConversationStore,
     private readonly createRunId: () => string = randomUUID,
+    private readonly mutations?: AssistantMutations,
   ) {}
 
   async ask(actor: string, householdId: string, input: unknown, revalidate: () => Promise<boolean> = async () => true, sessionId?: string) {
     const message = parseMessage(input);
-    const runSignal = AbortSignal.timeout(60_000);
+    const requestTimeout = 60_000;
+    const deadline = performance.now() + requestTimeout;
+    const runSignal = AbortSignal.timeout(requestTimeout);
     if (!await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
     const runId = this.createRunId();
     const claim = await this.conversations?.claim(actor, householdId, runId);
@@ -145,11 +204,60 @@ export class Assistant {
         if (!this.inventory.stockHistory) throw new AssistantUnavailable();
         return capture('Historique du stock', this.inventory.stockHistory(actor, householdId));
       };
-      await this.agent.consult(message, readInventory, session, runSignal);
-      await ensureAccess();
-      const answer = otherAnswer ?? (!read
-        ? 'Je peux consulter le stock de ce foyer. Que souhaites-tu savoir ?'
-        : facts === null ? (() => { throw new AssistantUnavailable(); })() : describeInventory(facts));
+      const request = parseExplicitInventoryRequest(message);
+      const intents = request?.kind === 'COMMANDS' ? request.intents : null;
+      const confirmation = /^(confirme|annule action) ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[.!]?$/iu.exec(message);
+      const clarification = /^précise ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) ([1-9][0-9]?)\s*:\s*(.+)$/iu.exec(message);
+      const proposal = !request && !confirmation && !clarification && this.mutations ? requestedProposal(message) : null;
+      const parsedProposal = proposal?.kind === 'COMMANDS' ? proposal.intents[0] : null;
+      const ambiguousReference = request?.kind === 'AMBIGUOUS_REFERENCE' ? request.field
+        : proposal?.kind === 'AMBIGUOUS_REFERENCE' ? proposal.field : undefined;
+      const incompleteProposal = parsedProposal && (('amount' in parsedProposal && parsedProposal.amount?.kind === 'MISSING_UNIT')
+        || (parsedProposal.operation === 'ADD' && !parsedProposal.destination)
+        || (parsedProposal.operation === 'UNDO' && !parsedProposal.movementId));
+      const requestProposal = incompleteProposal || (this.agent.propose && this.mutations?.propose) ? parsedProposal : null;
+      let answer: string;
+      if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference)) {
+        if (!sessionId) throw new AssistantUnavailable();
+        const run = { conversationId, runId, deadline, signal: runSignal };
+        await ensureAccess();
+        if (ambiguousReference) {
+          answer = clarifyReference(ambiguousReference);
+        } else if (requestProposal && incompleteProposal) {
+          answer = await this.mutations.perform(actor, householdId, sessionId, [requestProposal], run);
+        } else if (requestProposal && this.agent.propose && this.mutations.propose) {
+          const output = await this.agent.propose(message, runSignal);
+          runSignal.throwIfAborted();
+          await ensureAccess();
+          const verified = verifiedProposal(output, requestProposal);
+          answer = verified ? await this.mutations.propose(actor, householdId, sessionId, verified, run)
+            : 'Reformule une demande de stock avec une action, un produit et les précisions nécessaires.';
+        } else if (clarification) {
+          const clarified = parseExplicitInventoryRequest(clarification[3]);
+          if (clarified?.kind === 'COMMANDS' && clarified.intents.length === 1) {
+            answer = await this.mutations.clarify(actor, householdId, sessionId, clarification[1], Number(clarification[2]), clarified.intents, run);
+          } else {
+            answer = clarified?.kind === 'AMBIGUOUS_REFERENCE' ? clarifyReference(clarified.field)
+              : 'Je ne reconnais pas cette précision. Reformule uniquement l’action demandée.';
+          }
+        } else if (intents) answer = await this.mutations.perform(actor, householdId, sessionId, intents, run);
+        else if (confirmation![1].toLowerCase() === 'confirme') {
+          answer = await this.mutations.confirm(actor, householdId, sessionId, confirmation![2], run);
+        } else answer = await this.mutations.cancel(actor, householdId, sessionId, confirmation![2], run);
+        await session.addItems([
+          { type: 'message', role: 'user', status: 'completed', content: [{ type: 'input_text', text: message }] },
+          { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: answer }] },
+        ]);
+      } else {
+        await this.agent.consult(message, readInventory, session, runSignal);
+        await ensureAccess();
+        const help = this.mutations
+          ? 'Je peux consulter ou mettre à jour le stock de ce foyer. Que souhaites-tu faire ?'
+          : 'Je peux consulter le stock de ce foyer. Que souhaites-tu savoir ?';
+        answer = otherAnswer ?? (!read
+          ? help
+          : facts === null ? (() => { throw new AssistantUnavailable(); })() : describeInventory(facts));
+      }
       if (conversationId && this.conversations) {
         const persisted = await this.conversations.complete({
           actor, householdId, conversationId, runId, userMessage: message, assistantMessage: answer,
