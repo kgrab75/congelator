@@ -3,6 +3,7 @@ import type { ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
+import type { IncomingHttpHeaders } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { assistantMessage, functionCall, ScriptedModel } from '@openai/agents/testing';
@@ -17,6 +18,8 @@ import { afterAll, assert, beforeAll, expect, it } from 'vitest';
 import { Migration20261201001300 } from '../database/household-migrations/Migration20261201001300.ts';
 import { migrateAuth } from '../database/migrate-auth.ts';
 import { migrateHouseholds } from '../database/migrate-households.ts';
+import type { AssistantPort } from '../src/assistant/application/assistant.js';
+import type { AssistantRunEvent } from '../src/assistant/application/run-events.js';
 import type { FreezerDetail, FreezerSummary, StorageLocation } from '../src/freezers/application/freezers.js';
 import type { HouseholdMembership } from '../src/households/application/households.js';
 import { reportedApiAddress } from './api-listener.ts';
@@ -26,6 +29,7 @@ const { createInventoryAssistant } = await import(new URL('../dist/assistant/inf
 const { PostgresAssistantInventory } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-inventory.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-inventory.js');
 const { PostgresAssistantConversations } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-conversations.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-conversations.js');
 const { PostgresAssistantRecovery } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-recovery.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-recovery.js');
+const { PostgresAssistantMutations } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-mutations.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-mutations.js');
 
 const origin = 'https://households.example.test';
 const password = 'Synthetic-password-1!';
@@ -236,7 +240,7 @@ it('rolls back the assistant conversation migration and can reapply it', async (
       to_regclass('app.stock_undo_snapshot') AS previous_migration
     `)).rows).toEqual([{ conversation: null, turn: null, claim: null, previous_migration: 'app.stock_undo_snapshot' }]);
   } finally {
-    expect(await migrateHouseholds(migrationConnection)).toHaveLength(3);
+    expect(await migrateHouseholds(migrationConnection)).toHaveLength(4);
   }
   expect(await migrateHouseholds(migrationConnection)).toEqual([]);
 });
@@ -3031,4 +3035,311 @@ it('retries a provider timeout using the same request without duplicating a turn
     expect(calls).toBe(2);
     expect((await bootstrap.query('SELECT 1 FROM app.assistant_conversation_turn WHERE conversation_id = $1', [conversationId])).rowCount).toBe(1);
   } finally { await app.close(); }
+});
+
+async function openAssistantStreams(householdId: string, agent: AssistantPort) {
+  const sessionId = `assistant-stream-${crypto.randomUUID()}`;
+  const anotherSession = `assistant-stream-${crypto.randomUUID()}`;
+  const outsiderSession = `assistant-stream-${crypto.randomUUID()}`;
+  const actors = new Map([
+    [sessionId, users[0].id], [anotherSession, users[0].id], [outsiderSession, users[2].id],
+  ]);
+  for (const [id, actor] of actors) {
+    await runtime.query(`INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt")
+      VALUES ($1, $2, $3, now() + interval '1 hour', now())`, [id, crypto.randomUUID(), actor]);
+  }
+  const resolveAssistantSession = async (headers: IncomingHttpHeaders) => {
+    const id = headers['x-fixture-session'];
+    const actor = typeof id === 'string' ? actors.get(id) : undefined;
+    return typeof id === 'string' && actor ? { actor, sessionId: id } : null;
+  };
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: runtime, origin, resolveActor: async (headers) => (await resolveAssistantSession(headers))?.actor ?? null },
+    resolveAssistantSession,
+    assistant: agent,
+  });
+  await app.listen(0, '127.0.0.1');
+  const address = app.getHttpServer().address() as { port: number };
+  const root = `http://127.0.0.1:${address.port}/api/households/${householdId}/assistant`;
+  const headers = { origin, 'content-type': 'application/json', 'x-fixture-session': sessionId };
+  const send = (path: string, body: unknown, overrides: Record<string, string> = {}) => fetch(root + path, {
+    method: 'POST', headers: { ...headers, ...overrides }, body: JSON.stringify(body),
+  });
+  const generation = await send('/conversation', {});
+  expect(generation.status).toBe(200);
+  const { conversationId } = await generation.json() as { conversationId: string };
+  const identity = (requestId: string = crypto.randomUUID()) => ({ conversationId, requestId });
+  const start = (message: string, id = identity()) => send('/runs', { ...id, message });
+  const get = (path: string, overrides: Record<string, string> = {}) => fetch(
+    root + path,
+    { headers: { 'x-fixture-session': sessionId, ...overrides }, signal: AbortSignal.timeout(8_000) },
+  );
+  const read = (requestId: string, events = false, overrides: Record<string, string> = {}) => get(
+    `/runs/${requestId}${events ? '/events' : ''}?conversationId=${conversationId}`, overrides,
+  );
+  return { app, sessionId, anotherSession, outsiderSession, identity, start, read, send, get };
+}
+
+function parseAssistantFrames(text: string): AssistantRunEvent[] {
+  return text.trim().split('\n\n').flatMap((frame) => {
+    if (frame.startsWith(':')) return [];
+    const [id, type, data] = frame.split('\n');
+    const event = JSON.parse(data.slice('data: '.length)) as AssistantRunEvent;
+    expect(id).toBe(`id: ${event.sequence}`);
+    expect(type).toBe(`event: ${event.type}`);
+    return [event];
+  });
+}
+
+it('streams grounded output before completion and replays the original ordered run after disconnection', async () => {
+  const { home } = await stockForChanges({ kind: 'EXACT', value: '4', unit: 'portion' });
+  const finish = Promise.withResolvers<void>();
+  let consultations = 0;
+  const api = await openAssistantStreams(home.id, { async consult(_message, read, _session, _signal, reportUsage) {
+    consultations += 1;
+    await read();
+    await finish.promise;
+    await reportUsage?.({ inputTokens: 7, outputTokens: 2 });
+  } });
+  try {
+    const run = api.identity();
+    expect((await api.read(run.requestId, true)).status).toBe(404);
+    for (const response of await Promise.all([api.start('Mon stock ?', run), api.start('Mon stock ?', run)])) {
+      expect(response.status).toBe(202);
+      expect(await response.json()).toEqual({ runId: run.requestId });
+    }
+    expect((await api.start('Une autre question', run)).status).toBe(409);
+    expect((await api.read(run.requestId, true, { 'sec-fetch-site': 'cross-site' })).status).toBe(403);
+    expect((await api.read(run.requestId, false, { 'x-fixture-session': api.anotherSession })).status).toBe(404);
+    expect((await api.read(run.requestId, true, { 'x-fixture-session': api.outsiderSession })).status).toBe(404);
+    const stream = await api.read(run.requestId, true);
+    expect(stream.status).toBe(200);
+    expect(stream.headers.get('content-type')).toContain('text/event-stream');
+    expect(stream.headers.get('cache-control')).toContain('no-store');
+    assert(stream.body);
+    const reader = stream.body.getReader();
+    const decoder = new TextDecoder();
+    let prefix = '';
+    while (!prefix.includes('event: text.delta')) {
+      const { done, value } = await reader.read();
+      expect(done).toBe(false);
+      prefix += decoder.decode(value, { stream: true });
+    }
+    expect(prefix).not.toContain('event: completed');
+    const second = await api.read(run.requestId, true);
+    expect(second.status).toBe(200);
+    expect((await api.read(run.requestId, true)).status).toBe(429);
+    await reader.cancel();
+    await second.body?.cancel();
+    finish.resolve();
+    const replay = await api.read(run.requestId, true);
+    expect(replay.status).toBe(200);
+    const events = parseAssistantFrames(await replay.text());
+    expect(events.map(({ sequence }) => sequence)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(events.map(({ type }) => type)).toEqual(['tool.started', 'tool.completed', 'component', 'text.delta', 'usage', 'completed']);
+    expect(events.at(-1)).toMatchObject({ payload: { message: expect.stringContaining('4 portion') } });
+    expect(await (await api.read(run.requestId)).json()).toEqual({ status: 'completed', events });
+    expect(await (await api.get('/messages')).json()).toEqual([
+      { role: 'user', text: 'Mon stock ?' },
+      { role: 'assistant', requestId: run.requestId, text: expect.stringContaining('4 portion') },
+    ]);
+    expect(consultations).toBe(1);
+    expect((await bootstrap.query('SELECT 1 FROM app.assistant_conversation_turn WHERE conversation_id = $1',
+      [run.conversationId])).rowCount).toBe(1);
+  } finally { finish.resolve(); await api.app.close(); }
+});
+
+it('closes an open assistant stream if its session is revoked', async () => {
+  const home = await create('Assistant streamed access revocation');
+  const finish = Promise.withResolvers<void>();
+  const api = await openAssistantStreams(home.id, { async consult() { await finish.promise; } });
+  try {
+    const run = api.identity();
+    expect((await api.start('Mon stock ?', run)).status).toBe(202);
+    const stream = await api.read(run.requestId, true);
+    expect(stream.status).toBe(200);
+    await bootstrap.query('DELETE FROM auth.session WHERE id = $1', [api.sessionId]);
+    expect(await stream.text()).toBe('');
+    expect((await api.read(run.requestId)).status).toBe(404);
+  } finally { finish.resolve(); await api.app.close(); }
+});
+
+it('replays the same terminal error before the confirmation and completion created by explicit recovery', async () => {
+  const { home, path } = await stockForChanges({ kind: 'EXACT', value: '4', unit: 'portion' });
+  const api = await openAssistantStreams(home.id, { async consult() { throw new Error('Expected deterministic recovery'); } });
+  try {
+    const identity = api.identity();
+    const requestId = identity.requestId;
+    const recovery = new PostgresAssistantRecovery(runtime);
+    const message = 'Jette 1 portion de soup';
+    const failed = { ...identity, actor: users[0].id, householdId: home.id, sessionId: api.sessionId,
+      runId: crypto.randomUUID(), message };
+    expect(await recovery.start(failed)).toMatchObject({ status: 'acquired' });
+    await bootstrap.query('UPDATE app.assistant_request_journal SET stream_expires_at = clock_timestamp() WHERE request_id = $1', [requestId]);
+    await bootstrap.query('UPDATE app.assistant_conversation SET lease_expires_at = clock_timestamp() WHERE id = $1', [identity.conversationId]);
+    const first = parseAssistantFrames(await (await api.read(requestId, true)).text());
+    expect(first).toEqual([{ version: 1, sequence: 1, type: 'error', payload: { code: 'interrupted' } }]);
+    expect((await api.send('/requests/resume', identity, { 'x-fixture-session': api.anotherSession })).status).toBe(404);
+    expect((await api.send('/messages', { ...identity, message })).status).toBe(409);
+    expect((await api.send('/requests/resume', identity)).status).toBe(200);
+    const replay = parseAssistantFrames(await (await api.read(requestId, true)).text());
+    expect(replay.slice(0, first.length)).toEqual(first);
+    expect(replay.map(({ type }) => type)).toEqual(['error', 'confirmation', 'text.delta', 'completed']);
+    expect(replay.map(({ sequence }) => sequence)).toEqual([1, 2, 3, 4]);
+    const confirmation = replay.find(({ type }) => type === 'confirmation');
+    assert(confirmation?.type === 'confirmation');
+    expect(await (await api.read(requestId)).json()).toEqual({ status: 'completed', events: replay });
+    const decision = api.identity();
+    expect((await api.send(`/actions/${confirmation.payload.actionId}/confirm`, decision)).status).toBe(202);
+    expect(parseAssistantFrames(await (await api.read(decision.requestId, true)).text()).at(-1)?.type).toBe('completed');
+    const stock = await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>;
+    expect(stock[0]?.quantity.value).toBe('3');
+  } finally { await api.app.close(); }
+});
+
+it.each([false, true])('fences an older session and preserves its conversation when a receipt commits: %s', async (commits) => {
+  const { home, path } = await stockForChanges({ kind: 'EXACT', value: '4', unit: 'portion' });
+  const api = await openAssistantStreams(home.id, { async consult() { throw new Error('Expected deterministic action'); } });
+  const recovery = new PostgresAssistantRecovery(runtime);
+  const identity = api.identity();
+  const active = { ...identity, actor: users[0].id, householdId: home.id, sessionId: api.sessionId,
+    runId: crypto.randomUUID(), message: 'Consomme 1 portion de soup' };
+  const context = { conversationId: active.conversationId, runId: active.runId, recovery: active,
+    deadline: performance.now() + 60_000, signal: AbortSignal.timeout(60_000), streaming: true };
+  const intents = [{ operation: 'CONSUME', product: 'soup', amount: { kind: 'EXACT', value: '1', unit: 'portion' } }] as const;
+  const currentSession = { 'x-fixture-session': api.anotherSession };
+  const discard = (headers = currentSession) => api.send('/requests/discard', identity, headers);
+  const receiptStaged = Promise.withResolvers<number>();
+  const commit = Promise.withResolvers<void>();
+  const delayedPool = { async connect() {
+    const client = await concurrentRuntime.connect();
+    let receiptWritten = false;
+    return {
+      async query(statement: string, parameters?: unknown[]) {
+        if (statement === 'COMMIT' && receiptWritten) {
+          const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+          receiptStaged.resolve(pid);
+          await commit.promise;
+        }
+        const result = await client.query(statement, parameters);
+        if (statement.startsWith('SELECT app.record_assistant_recovery_receipt')) receiptWritten = result.rows[0]?.result === true;
+        return result;
+      },
+      release: (error?: Error | boolean) => client.release(error),
+    };
+  } } as unknown as Pool;
+  let mutation: Promise<string> | undefined;
+  try {
+    expect(await recovery.start(active)).toMatchObject({ status: 'acquired' });
+    expect((await api.send('/requests/discard', identity)).status).toBe(404);
+    expect((await discard({ 'x-fixture-session': api.outsiderSession })).status).toBe(404);
+    const status = await api.get(`/requests/${active.requestId}?conversationId=${active.conversationId}`, currentSession);
+    expect(await status.json()).toEqual({ status: 'session_replaced' });
+    expect((await api.read(active.requestId, false, currentSession)).status).toBe(404);
+    let discarded: Response;
+    if (commits) {
+      mutation = new PostgresAssistantMutations(delayedPool).perform(active.actor, active.householdId, active.sessionId, intents, context);
+      const blocking = await Promise.race([receiptStaged.promise, mutation.then(() => { throw new Error('Receipt was not held before commit'); })]);
+      const pendingDiscard = discard();
+      await waitForBlockedQuery(blocking, 'SELECT app.lock_assistant_action_scope($1) AS result');
+      commit.resolve();
+      discarded = await pendingDiscard;
+    } else {
+      discarded = await discard();
+    }
+    expect(discarded.status).toBe(204);
+    expect((await discard()).status).toBe(204);
+    expect((await api.read(active.requestId)).status).toBe(404);
+    expect((await api.start(active.message, identity)).status).toBe(404);
+    // Exercise every retry entry point with the original attempt already expired.
+    await bootstrap.query(`UPDATE app.assistant_conversation SET run_id = $1, lease_expires_at = clock_timestamp()
+      WHERE id = $2`, [active.runId, active.conversationId]);
+    expect((await api.send('/requests/resume', identity)).status).toBe(404);
+    expect((await api.send('/requests/resume', identity, currentSession)).status).toBe(404);
+    expect((await api.send('/messages', { ...identity, message: active.message })).status).toBe(404);
+    expect((await api.send('/messages', { ...identity, message: active.message }, currentSession)).status).toBe(404);
+    expect((await api.send('/runs', { ...identity, message: active.message }, currentSession)).status).toBe(404);
+    await expect(runtime.query('SELECT app.claim_assistant_recovery($1, $2, $3, $4, NULL)',
+      [active.householdId, active.conversationId, active.requestId, crypto.randomUUID()])).rejects.toMatchObject({ code: '42501' });
+    await expect(new PostgresAssistantMutations(runtime).perform(active.actor, active.householdId, active.sessionId, intents, context))
+      .rejects.toThrow();
+    const transcript = await (await api.get('/messages', currentSession)).json();
+    expect(transcript).toEqual(commits ? [
+      { role: 'user', text: active.message },
+      { role: 'assistant', text: await mutation, requestId: active.requestId },
+    ] : []);
+    expect(await (await api.send('/conversation', {}, currentSession)).json()).toEqual({ conversationId: active.conversationId });
+    const stockBefore = await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>;
+    expect(stockBefore[0]?.quantity.value).toBe(commits ? '3' : '4');
+    const anotherRun = api.identity();
+    expect((await api.send('/runs', { ...anotherRun, message: active.message }, currentSession)).status).toBe(202);
+    expect(parseAssistantFrames(await (await api.read(anotherRun.requestId, true, currentSession)).text()).at(-1)?.type).toBe('completed');
+    const stockAfter = await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>;
+    expect(stockAfter[0]?.quantity.value).toBe(commits ? '2' : '3');
+  } finally {
+    commit.resolve();
+    await mutation?.catch(() => undefined);
+    await api.app.close();
+  }
+});
+
+it('persists authoritative interactions, authenticates the action endpoints and sanitizes run errors', async () => {
+  const { home, path, freezer, product } = await stockForChanges({ kind: 'EXACT', value: '4', unit: 'portion' });
+  const api = await openAssistantStreams(home.id, { async consult() { throw new Error('private provider details'); } });
+  const stock = async () => (await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>)[0]?.quantity.value;
+  const pending = async () => {
+    const run = api.identity();
+    expect((await api.start('Jette 1 portion de soup', run)).status).toBe(202);
+    const events = parseAssistantFrames(await (await api.read(run.requestId, true)).text());
+    expect(await (await api.read(run.requestId)).json()).toEqual({ status: 'completed', events });
+    const confirmation = events.find(({ type }) => type === 'confirmation');
+    assert(confirmation?.type === 'confirmation');
+    expect(confirmation.payload.message).not.toContain(confirmation.payload.actionId);
+    return confirmation.payload.actionId;
+  };
+  try {
+    const actionId = await pending();
+    expect(await stock()).toBe('4');
+    const confirm = api.identity();
+    expect((await api.send(`/actions/${actionId}/confirm`, confirm, { 'x-fixture-session': '' })).status).toBe(401);
+    expect((await api.send(`/actions/${actionId}/confirm`, confirm, { origin: 'https://other.example.test' })).status).toBe(403);
+    expect((await api.send(`/actions/${actionId}/confirm`, confirm, { 'x-fixture-session': api.outsiderSession })).status).toBe(404);
+    expect((await api.send(`/actions/${actionId}/confirm`, { ...confirm, quantity: 100 })).status).toBe(400);
+    expect((await api.send(`/actions/${actionId}/confirm`, confirm)).status).toBe(202);
+    expect(parseAssistantFrames(await (await api.read(confirm.requestId, true)).text()).at(-1)?.type).toBe('completed');
+    expect((await api.send(`/actions/${actionId}/confirm`, confirm)).status).toBe(202);
+    expect(await stock()).toBe('3');
+
+    const cancelledId = await pending();
+    const cancel = api.identity();
+    expect((await api.send(`/actions/${cancelledId}/cancel`, cancel)).status).toBe(202);
+    expect(parseAssistantFrames(await (await api.read(cancel.requestId, true)).text()).at(-1)).toMatchObject({
+      type: 'completed', payload: { message: expect.stringContaining('annulée') },
+    });
+    expect(await stock()).toBe('3');
+
+    const otherLocation = await addLocation(home.id, freezer, 'Second drawer', freezer.rootLocationId);
+    expect((await request(path, ownerCookie, { commandId: crypto.randomUUID(), productId: product.id,
+      freezerId: freezer.id, locationId: otherLocation, quantity: { kind: 'EXACT', value: '4', unit: 'portion' } })).status).toBe(201);
+    const ambiguous = api.identity();
+    expect((await api.start('Consomme 1 portion de soup', ambiguous)).status).toBe(202);
+    const saved = await (await api.read(ambiguous.requestId, true)).text();
+    const clarification = parseAssistantFrames(saved).find(({ type }) => type === 'clarification');
+    assert(clarification?.type === 'clarification' && clarification.payload.clarificationId);
+    expect(clarification.payload.slots).toEqual([1]);
+    expect(clarification.payload.message).not.toContain(clarification.payload.clarificationId);
+    expect(await (await api.read(ambiguous.requestId)).json()).toMatchObject({
+      status: 'completed', events: expect.arrayContaining([clarification]),
+    });
+    const dismiss = api.identity();
+    expect((await api.send(`/actions/${clarification.payload.clarificationId}/cancel`, dismiss)).status).toBe(202);
+    expect(parseAssistantFrames(await (await api.read(dismiss.requestId, true)).text()).at(-1)?.type).toBe('completed');
+
+    const error = api.identity();
+    expect((await api.start('Mon stock ?', error)).status).toBe(202);
+    const result = await (await api.read(error.requestId, true)).text();
+    expect(result).not.toContain('private provider details');
+    expect(parseAssistantFrames(result)).toEqual([{ version: 1, sequence: 1, type: 'error', payload: { code: 'unavailable' } }]);
+  } finally { await api.app.close(); }
 });

@@ -5,6 +5,7 @@ import type { ExplicitInventoryIntent, ExplicitInventoryRequest } from './explic
 import { BufferedAssistantSession } from './conversations.js';
 import type { AssistantConversationStore } from './conversations.js';
 import type { AssistantRecoveryClaim, AssistantRecoveryScope, AssistantRecoveryStore } from './recovery.js';
+import type { AssistantRunEventBody, AssistantRunStore, AssistantToolName, AssistantUsage } from './run-events.js';
 
 export interface InventoryFact {
   product: string;
@@ -20,8 +21,9 @@ export interface ReadTools {
 export interface AssistantPort {
   consult(
     message: string, readInventory: ReadTools, session?: unknown, signal?: AbortSignal,
+    reportUsage?: (usage: AssistantUsage) => Promise<void>,
   ): Promise<void>;
-  propose?(message: string, signal?: AbortSignal): Promise<string | undefined>;
+  propose?(message: string, signal?: AbortSignal, reportUsage?: (usage: AssistantUsage) => Promise<void>): Promise<string | undefined>;
 }
 
 export interface AssistantInventory {
@@ -38,6 +40,7 @@ export interface AssistantMutationRun {
   readonly signal: AbortSignal;
   readonly deadline: number;
   readonly recovery?: AssistantRecoveryScope;
+  readonly streaming?: boolean;
 }
 
 export interface AssistantMutations {
@@ -53,6 +56,9 @@ export interface AssistantMutations {
 export class AssistantUnavailable extends Error {}
 
 export class AssistantBusy extends Error {}
+
+type Publish = (events: readonly AssistantRunEventBody[]) => Promise<void>;
+type RequestIdentity = Pick<AssistantRecoveryScope, 'conversationId' | 'requestId'>;
 
 function parseMessage(input: unknown) {
   if (typeof input !== 'string' || !input.trim() || input.trim().length > 1000) {
@@ -143,7 +149,27 @@ export class Assistant {
     private readonly createRunId: () => string = randomUUID,
     private readonly mutations?: AssistantMutations,
     private readonly recovery?: AssistantRecoveryStore,
+    private readonly runs?: AssistantRunStore,
   ) {}
+
+  async startRun(actor: string, householdId: string, sessionId: string, identity: RequestIdentity, input: unknown,
+    revalidate: () => Promise<boolean>) {
+    const message = parseMessage(input);
+    if (!this.runs || !await revalidate() || !await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
+    const scope = { actor, householdId, sessionId, ...identity, runId: this.createRunId() };
+    const runs = this.runs;
+    const claim = await runs.start({ ...scope, message });
+    if (claim.status === 'existing') return identity.requestId;
+    if (claim.status === 'busy' || claim.status === 'conflict') throw new AssistantBusy();
+    if (claim.status !== 'acquired') throw new AssistantUnavailable();
+    const publish = this.runPublisher(scope, revalidate);
+    // The durable claim is independent of the client connection. All effects
+    // still require the originating session, household and fenced attempt.
+    void this.ask(actor, householdId, message, revalidate, sessionId, identity,
+      { scope, claim: { status: 'acquired', journal: claim.journal } }, publish)
+      .catch((error: unknown) => this.recordRunFailure(scope, error));
+    return identity.requestId;
+  }
 
   async resume(actor: string, householdId: string, sessionId: string, identity: { conversationId: string; requestId: string },
     revalidate: () => Promise<boolean> = async () => true) {
@@ -157,18 +183,40 @@ export class Assistant {
       return claim.answer;
     }
     if (claim.status !== 'acquired') throw new AssistantUnavailable();
-    return this.ask(actor, householdId, claim.message, revalidate, sessionId, identity,
-      { scope, claim: { status: 'acquired', journal: claim.journal } });
+    const publish = claim.streaming && this.runPublisher(scope, revalidate);
+    try {
+      return await this.ask(actor, householdId, claim.message, revalidate, sessionId, identity,
+        { scope, claim: { status: 'acquired', journal: claim.journal } }, publish);
+    } catch (error) {
+      if (publish) await this.recordRunFailure(scope, error);
+      throw error;
+    }
+  }
+
+  private runPublisher(scope: AssistantRecoveryScope, revalidate: () => Promise<boolean>): Publish {
+    const runs = this.runs;
+    if (!runs) throw new AssistantUnavailable();
+    return async (events) => {
+      if (!await revalidate() || !await runs.append(scope, events)) throw new AssistantUnavailable();
+    };
+  }
+
+  private async recordRunFailure(scope: AssistantRecoveryScope, error: unknown) {
+    try {
+      await this.runs?.fail(scope, error instanceof AssistantBusy ? 'busy' : 'unavailable');
+    } catch {
+      // The persisted lease bounds recovery when the database is unavailable.
+    }
   }
 
   async ask(actor: string, householdId: string, input: unknown, revalidate: () => Promise<boolean> = async () => true, sessionId?: string,
     identity?: { conversationId: string; requestId: string },
-    resumed?: { scope: AssistantRecoveryScope; claim: AssistantRecoveryClaim }) {
+    resumed?: { scope: AssistantRecoveryScope; claim: AssistantRecoveryClaim }, publish?: Publish) {
     const message = parseMessage(input);
     const requestTimeout = 60_000;
     const deadline = performance.now() + requestTimeout;
     const runSignal = AbortSignal.timeout(requestTimeout);
-    if (!await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
+    if ((!resumed || !publish) && !await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
     const runId = resumed?.scope.runId ?? this.createRunId();
     const scope = resumed?.scope ?? (identity && sessionId ? { actor, householdId, sessionId, ...identity, runId } : undefined);
     if (this.recovery && !scope) throw new AssistantUnavailable();
@@ -198,15 +246,35 @@ export class Assistant {
       const ensureAccess = async () => {
         if (!await revalidate() || !await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
       };
+      const reportUsage = publish && ((usage: AssistantUsage) => publish([{ type: 'usage', payload: usage }]));
+      let textPublished = false;
+      const publishText = async (answer: string, preceding: AssistantRunEventBody[] = []) => {
+        if (!publish) return;
+        if (textPublished) {
+          if (preceding.length) await publish(preceding);
+          return;
+        }
+        const chunks = answer.match(/[\s\S]{1,512}/gu) ?? [];
+        await publish([...preceding, ...chunks.map((delta) => ({ type: 'text.delta' as const, payload: { delta } }))]);
+        textPublished = true;
+      };
+      const toolEvent = (type: 'tool.started' | 'tool.completed', tool: AssistantToolName): AssistantRunEventBody =>
+        ({ type, payload: { tool } });
       const readInventory: ReadTools = async () => {
         await ensureAccess();
+        await publish?.([toolEvent('tool.started', 'inventory')]);
         facts = await this.inventory.list(actor, householdId);
         read = true;
         if (facts === null) throw new AssistantUnavailable();
+        if (publish) await publishText(describeInventory(facts), [
+          toolEvent('tool.completed', 'inventory'),
+          { type: 'component', payload: { kind: 'inventory', count: facts.length } },
+        ]);
         return facts;
       };
-      const capture = async (label: string, result: Promise<unknown[] | null>) => {
-        const values = await result;
+      const capture = async (tool: AssistantToolName, label: string, read: () => Promise<unknown[] | null>) => {
+        await publish?.([toolEvent('tool.started', tool)]);
+        const values = await read();
         if (values === null) throw new AssistantUnavailable();
         let answer = `${label} :`;
         let displayed = 0;
@@ -218,22 +286,23 @@ export class Assistant {
         }
         if (displayed < values.length) answer += '\nAffichage limité.';
         otherAnswer = answer;
+        await publishText(answer, [toolEvent('tool.completed', tool)]);
         return values;
       };
       readInventory.searchProducts = async (search) => {
         await ensureAccess();
         if (!this.inventory.searchProducts) throw new AssistantUnavailable();
-        return capture('Produits trouvés', this.inventory.searchProducts(actor, householdId, search));
+        return capture('products', 'Produits trouvés', () => this.inventory.searchProducts!(actor, householdId, search));
       };
       readInventory.freezerStructure = async () => {
         await ensureAccess();
         if (!this.inventory.freezerStructure) throw new AssistantUnavailable();
-        return capture('Structure des congélateurs', this.inventory.freezerStructure(actor, householdId));
+        return capture('freezers', 'Structure des congélateurs', () => this.inventory.freezerStructure!(actor, householdId));
       };
       readInventory.stockHistory = async () => {
         await ensureAccess();
         if (!this.inventory.stockHistory) throw new AssistantUnavailable();
-        return capture('Historique du stock', this.inventory.stockHistory(actor, householdId));
+        return capture('history', 'Historique du stock', () => this.inventory.stockHistory!(actor, householdId));
       };
       const request = parseExplicitInventoryRequest(message);
       const intents = request?.kind === 'COMMANDS' ? request.intents : null;
@@ -258,7 +327,7 @@ export class Assistant {
         if (!this.mutations?.resume || !sessionId || !scope) throw new AssistantUnavailable();
         await ensureAccess();
         answer = await this.mutations.resume(actor, householdId, sessionId, {
-          conversationId, runId, deadline, signal: runSignal, recovery: scope,
+          conversationId, runId, deadline, signal: runSignal, recovery: scope, streaming: !!publish,
         });
         await session.addItems([
           { type: 'message', role: 'user', status: 'completed', content: [{ type: 'input_text', text: message }] },
@@ -266,14 +335,15 @@ export class Assistant {
         ]);
       } else if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference)) {
         if (!sessionId) throw new AssistantUnavailable();
-        const run = { conversationId, runId, deadline, signal: runSignal, ...(scope && { recovery: scope }) };
+        const run = { conversationId, runId, deadline, signal: runSignal, ...(scope && { recovery: scope }), streaming: !!publish };
         await ensureAccess();
         if (ambiguousReference) {
           answer = clarifyReference(ambiguousReference);
+          await publish?.([{ type: 'clarification', payload: { message: answer } }]);
         } else if (requestProposal && incompleteProposal) {
           answer = await this.mutations.perform(actor, householdId, sessionId, [requestProposal], run);
         } else if (requestProposal && this.agent.propose && this.mutations.propose) {
-          const output = await this.agent.propose(message, runSignal);
+          const output = await this.agent.propose(message, runSignal, reportUsage);
           runSignal.throwIfAborted();
           await ensureAccess();
           const verified = verifiedProposal(output, requestProposal);
@@ -286,6 +356,7 @@ export class Assistant {
           } else {
             answer = clarified?.kind === 'AMBIGUOUS_REFERENCE' ? clarifyReference(clarified.field)
               : 'Je ne reconnais pas cette précision. Reformule uniquement l’action demandée.';
+            await publish?.([{ type: 'clarification', payload: { message: answer } }]);
           }
         } else if (intents) answer = await this.mutations.perform(actor, householdId, sessionId, intents, run);
         else if (confirmation![1].toLowerCase() === 'confirme') {
@@ -296,7 +367,7 @@ export class Assistant {
           { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: answer }] },
         ]);
       } else {
-        await this.agent.consult(message, readInventory, session, runSignal);
+        await this.agent.consult(message, readInventory, session, runSignal, reportUsage);
         await ensureAccess();
         const help = this.mutations
           ? 'Je peux consulter ou mettre à jour le stock de ce foyer. Que souhaites-tu faire ?'
@@ -304,6 +375,10 @@ export class Assistant {
         answer = otherAnswer ?? (!read
           ? help
           : facts === null ? (() => { throw new AssistantUnavailable(); })() : describeInventory(facts));
+      }
+      if (publish) {
+        runSignal.throwIfAborted();
+        await publishText(answer);
       }
       if (conversationId && this.conversations) {
         const persisted = this.recovery && scope

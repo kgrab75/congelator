@@ -1,6 +1,7 @@
 export interface AssistantTranscriptMessage {
   role: 'user' | 'assistant';
   text: string;
+  requestId?: string;
 }
 
 export type AssistantRunClaim = {

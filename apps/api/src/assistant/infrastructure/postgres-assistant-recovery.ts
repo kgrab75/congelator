@@ -6,6 +6,8 @@ import type {
   AssistantRecoveryClaim, AssistantRecoveryJournal, AssistantRecoveryRequest, AssistantRecoveryResume,
   AssistantRecoveryScope, AssistantRecoveryStatus, AssistantRecoveryStore,
 } from '../application/recovery.js';
+import { assistantRunEventSchema } from '../application/run-events.js';
+import type { AssistantRunEventBody, AssistantRunStore } from '../application/run-events.js';
 
 const journalSchema = z.strictObject({
   plan: z.strictObject({ value: z.record(z.string(), z.unknown()), expiresAt: z.iso.datetime({ offset: true }) }).nullable(),
@@ -15,12 +17,18 @@ const acquiredSchema = z.strictObject({ status: z.literal('acquired'), journal: 
 const completedSchema = z.strictObject({ status: z.literal('completed'), answer: z.string().min(1) });
 const claimFailureSchema = z.strictObject({ status: z.enum(['busy', 'conflict', 'unavailable']) });
 const claimSchema = z.union([acquiredSchema, completedSchema, claimFailureSchema]);
-const resumeSchema = z.union([acquiredSchema.extend({ message: z.string().min(1) }), completedSchema, claimFailureSchema]);
+const resumeSchema = z.union([acquiredSchema.extend({ message: z.string().min(1), streaming: z.literal(true).optional() }),
+  completedSchema, claimFailureSchema]);
 const statusSchema = z.union([
   completedSchema,
-  z.strictObject({ status: z.enum(['unknown', 'pending', 'received', 'unavailable']) }),
+  z.strictObject({ status: z.enum(['unknown', 'pending', 'received', 'unavailable', 'session_replaced']) }),
 ]);
 const unavailable = { status: 'unavailable' } as const;
+const startSchema = z.union([acquiredSchema, claimFailureSchema, z.strictObject({ status: z.literal('existing') })]);
+const streamSchema = z.strictObject({
+  events: z.array(z.unknown()).max(129),
+  status: z.enum(['running', 'completed', 'error']),
+}).nullable();
 
 function scopeParameters({ householdId, conversationId, requestId, runId }: AssistantRecoveryScope) {
   return [householdId, conversationId, requestId, runId];
@@ -31,7 +39,7 @@ async function queryValue(client: PoolClient, statement: string, parameters: rea
   return row?.result;
 }
 
-export class PostgresAssistantRecovery implements AssistantRecoveryStore {
+export class PostgresAssistantRecovery implements AssistantRecoveryStore, AssistantRunStore {
   constructor(private readonly pool: Pool) {}
 
   generation(actor: string, householdId: string, sessionId: string): Promise<string | null> {
@@ -48,19 +56,29 @@ export class PostgresAssistantRecovery implements AssistantRecoveryStore {
 
   claim(input: AssistantRecoveryRequest): Promise<AssistantRecoveryClaim> {
     return this.withAuthorizedSession(input.actor, input.householdId, input.sessionId, unavailable, async (client) => claimSchema.parse(
-      await queryValue(client, 'SELECT app.claim_assistant_recovery($1, $2, $3, $4, $5) AS result', [...scopeParameters(input), input.message]),
+      await queryValue(client, 'SELECT app.claim_assistant_request($1, $2, $3, $4, $5, $6) AS result',
+        [...scopeParameters(input), input.sessionId, input.message]),
     ));
   }
 
   resume(input: AssistantRecoveryScope): Promise<AssistantRecoveryResume> {
     return this.withAuthorizedSession(input.actor, input.householdId, input.sessionId, unavailable, async (client) => resumeSchema.parse(
-      await queryValue(client, 'SELECT app.claim_assistant_recovery($1, $2, $3, $4, NULL) AS result', scopeParameters(input)),
+      await queryValue(client, 'SELECT app.claim_assistant_request($1, $2, $3, $4, $5, NULL) AS result',
+        [...scopeParameters(input), input.sessionId]),
     ));
   }
 
   status(input: Omit<AssistantRecoveryScope, 'runId'>): Promise<AssistantRecoveryStatus> {
     return this.withAuthorizedSession(input.actor, input.householdId, input.sessionId, unavailable, async (client) => statusSchema.parse(
-      await queryValue(client, 'SELECT app.assistant_recovery_status($1, $2, $3) AS result', [input.householdId, input.conversationId, input.requestId]),
+      await queryValue(client, 'SELECT app.assistant_request_status($1, $2, $3, $4) AS result',
+        [input.householdId, input.conversationId, input.requestId, input.sessionId]),
+    ));
+  }
+
+  discard({ actor, householdId, sessionId, conversationId, requestId }: Omit<AssistantRecoveryScope, 'runId'>): Promise<boolean> {
+    return this.withAuthorizedSession(actor, householdId, sessionId, false, async (client) => (
+      await queryValue(client, 'SELECT app.discard_assistant_recovery($1, $2, $3, $4) AS result',
+        [householdId, conversationId, requestId, sessionId]) === true
     ));
   }
 
@@ -70,6 +88,45 @@ export class PostgresAssistantRecovery implements AssistantRecoveryStore {
         ...scopeParameters(input), input.message, input.assistantMessage, JSON.stringify(input.items),
       ]) === true
     ));
+  }
+
+  start(input: AssistantRecoveryRequest): ReturnType<AssistantRunStore['start']> {
+    return this.withAuthorizedSession(input.actor, input.householdId, input.sessionId, unavailable, async (client) => startSchema.parse(
+      await queryValue(client, 'SELECT app.start_assistant_stream($1, $2, $3, $4, $5, $6) AS result',
+        [...scopeParameters(input), input.sessionId, input.message]),
+    ));
+  }
+
+  append(input: AssistantRecoveryScope, events: readonly AssistantRunEventBody[]): Promise<boolean> {
+    return this.withAuthorizedSession(input.actor, input.householdId, input.sessionId, false, (client) => (
+      this.appendInTransaction(client, input, events)
+    ));
+  }
+
+  async appendInTransaction(client: PoolClient, input: AssistantRecoveryScope, events: readonly AssistantRunEventBody[]): Promise<boolean> {
+    for (const event of events) assistantRunEventSchema.parse({ version: 1, sequence: 1, ...event });
+    return await queryValue(client, 'SELECT app.append_assistant_stream($1, $2, $3, $4, $5, $6::jsonb) AS result',
+      [...scopeParameters(input), input.sessionId, JSON.stringify(events)]) === true;
+  }
+
+  async fail(input: AssistantRecoveryScope, code: 'unavailable' | 'busy'): Promise<void> {
+    await this.withAuthorizedSession(input.actor, input.householdId, input.sessionId, undefined, async (client) => {
+      await queryValue(client, 'SELECT app.fail_assistant_stream($1, $2, $3, $4, $5, $6) AS result',
+        [...scopeParameters(input), input.sessionId, code]);
+    });
+  }
+
+  async readStream({ actor, householdId, sessionId, conversationId, requestId }: Omit<AssistantRecoveryScope, 'runId'>) {
+    return withDatabaseActor(this.pool, actor, async (client) => {
+      if (!await lockActiveSession(client, actor, sessionId)) return null;
+      const stream = streamSchema.parse(await queryValue(client, 'SELECT app.read_assistant_stream($1, $2, $3, $4) AS result',
+        [householdId, conversationId, requestId, sessionId]));
+      if (!stream) return null;
+      const events = stream.events.map((body, index) => assistantRunEventSchema.parse({
+        ...z.record(z.string(), z.unknown()).parse(body), version: 1, sequence: index + 1,
+      }));
+      return { status: stream.status, events };
+    }, 'BEGIN ISOLATION LEVEL READ COMMITTED');
   }
 
   /** Call these methods within the actor, household and active session transaction. */

@@ -454,6 +454,135 @@ export interface ScopedStockEquivalence {
   rule: StockEquivalence;
 }
 
+export type AssistantRunEvent = {
+  version: 1;
+  /**
+     * @maximum 9007199254740991
+     * @exclusiveMinimum 0
+     */
+  sequence: number;
+  type: 'text.delta';
+  payload: {
+  /** @minLength 1 */
+  delta: string;
+};
+} | {
+  version: 1;
+  /**
+     * @maximum 9007199254740991
+     * @exclusiveMinimum 0
+     */
+  sequence: number;
+  type: 'tool.started';
+  payload: {
+  tool: 'inventory' | 'products' | 'freezers' | 'history';
+};
+} | {
+  version: 1;
+  /**
+     * @maximum 9007199254740991
+     * @exclusiveMinimum 0
+     */
+  sequence: number;
+  type: 'tool.completed';
+  payload: {
+  tool: 'inventory' | 'products' | 'freezers' | 'history';
+};
+} | {
+  version: 1;
+  /**
+     * @maximum 9007199254740991
+     * @exclusiveMinimum 0
+     */
+  sequence: number;
+  type: 'component';
+  payload: {
+  kind: 'inventory';
+  /**
+     * @minimum 0
+     * @maximum 9007199254740991
+     */
+  count: number;
+};
+} | {
+  version: 1;
+  /**
+     * @maximum 9007199254740991
+     * @exclusiveMinimum 0
+     */
+  sequence: number;
+  type: 'clarification';
+  payload: {
+  /** @pattern ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$ */
+  clarificationId?: string;
+  /**
+     * @maxItems 5
+     * @items.minimum 1
+     * @items.maximum 50
+     */
+  slots?: number[];
+  /** @minLength 1 */
+  message: string;
+};
+} | {
+  version: 1;
+  /**
+     * @maximum 9007199254740991
+     * @exclusiveMinimum 0
+     */
+  sequence: number;
+  type: 'confirmation';
+  payload: {
+  /** @pattern ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$ */
+  actionId: string;
+  /** @minLength 1 */
+  message: string;
+};
+} | {
+  version: 1;
+  /**
+     * @maximum 9007199254740991
+     * @exclusiveMinimum 0
+     */
+  sequence: number;
+  type: 'usage';
+  payload: {
+  /**
+     * @minimum 0
+     * @maximum 9007199254740991
+     */
+  inputTokens: number;
+  /**
+     * @minimum 0
+     * @maximum 9007199254740991
+     */
+  outputTokens: number;
+};
+} | {
+  version: 1;
+  /**
+     * @maximum 9007199254740991
+     * @exclusiveMinimum 0
+     */
+  sequence: number;
+  type: 'completed';
+  payload: {
+  /** @minLength 1 */
+  message: string;
+};
+} | {
+  version: 1;
+  /**
+     * @maximum 9007199254740991
+     * @exclusiveMinimum 0
+     */
+  sequence: number;
+  type: 'error';
+  payload: {
+  code: 'unavailable' | 'busy' | 'interrupted';
+};
+};
+
 export type SessionUser = {
   id: string;
   name: string;
@@ -578,6 +707,7 @@ export const GetAssistantConversation200ItemRole = {
 export type GetAssistantConversation200Item = {
   role: GetAssistantConversation200ItemRole;
   text: string;
+  requestId?: string;
 };
 
 export type AskAssistantBody = {
@@ -607,11 +737,68 @@ export const GetAssistantRequest200Status = {
   pending: 'pending',
   received: 'received',
   completed: 'completed',
+  session_replaced: 'session_replaced',
 } as const;
 
 export type GetAssistantRequest200 = {
   status: GetAssistantRequest200Status;
   answer?: string;
+};
+
+export type DiscardAssistantRecoveryBody = {
+  conversationId: string;
+  requestId: string;
+};
+
+export type StartAssistantRunBody = {
+  conversationId: string;
+  requestId: string;
+  /** @maxLength 1000 */
+  message: string;
+};
+
+export type StartAssistantRun202 = {
+  runId: string;
+};
+
+export type GetAssistantRunParams = {
+  conversationId: string;
+};
+
+export type GetAssistantRun200Status = typeof GetAssistantRun200Status[keyof typeof GetAssistantRun200Status];
+
+
+export const GetAssistantRun200Status = {
+  running: 'running',
+  completed: 'completed',
+  error: 'error',
+} as const;
+
+export type GetAssistantRun200 = {
+  status: GetAssistantRun200Status;
+  events: AssistantRunEvent[];
+};
+
+export type StreamAssistantRunParams = {
+  conversationId: string;
+};
+
+export type ConfirmAssistantActionBody = {
+  conversationId: string;
+  requestId: string;
+};
+
+export type ConfirmAssistantAction202 = {
+  runId: string;
+};
+
+export type CancelAssistantActionBody = {
+  conversationId: string;
+  requestId: string;
+};
+
+export type CancelAssistantAction202 = {
+  runId: string;
 };
 
 export type ResumeAssistantRequestBody = {
@@ -2460,6 +2647,301 @@ export const getAssistantRequest = async (householdId: string,
 
   const data: getAssistantRequestResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as getAssistantRequestResponse
+}
+
+
+
+export type discardAssistantRecoveryResponse204 = {
+  data: void
+  status: 204
+}
+
+export type discardAssistantRecoveryResponseSuccess = (discardAssistantRecoveryResponse204) & {
+  headers: Headers;
+};
+;
+
+export type discardAssistantRecoveryResponse = (discardAssistantRecoveryResponseSuccess)
+
+export const getDiscardAssistantRecoveryUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/assistant/requests/discard`
+}
+
+export const discardAssistantRecovery = async (householdId: string,
+    discardAssistantRecoveryBody: DiscardAssistantRecoveryBody, options?: RequestInit): Promise<discardAssistantRecoveryResponse> => {
+
+  const res = await fetch(getDiscardAssistantRecoveryUrl(householdId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(discardAssistantRecoveryBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: discardAssistantRecoveryResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as discardAssistantRecoveryResponse
+}
+
+
+
+export type startAssistantRunResponse202 = {
+  data: StartAssistantRun202
+  status: 202
+}
+
+export type startAssistantRunResponseSuccess = (startAssistantRunResponse202) & {
+  headers: Headers;
+};
+;
+
+export type startAssistantRunResponse = (startAssistantRunResponseSuccess)
+
+export const getStartAssistantRunUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/assistant/runs`
+}
+
+export const startAssistantRun = async (householdId: string,
+    startAssistantRunBody: StartAssistantRunBody, options?: RequestInit): Promise<startAssistantRunResponse> => {
+
+  const res = await fetch(getStartAssistantRunUrl(householdId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(startAssistantRunBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: startAssistantRunResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as startAssistantRunResponse
+}
+
+
+
+export type getAssistantRunResponse200 = {
+  data: GetAssistantRun200
+  status: 200
+}
+
+export type getAssistantRunResponseSuccess = (getAssistantRunResponse200) & {
+  headers: Headers;
+};
+;
+
+export type getAssistantRunResponse = (getAssistantRunResponseSuccess)
+
+export const getGetAssistantRunUrl = (householdId: string,
+    runId: string,
+    params: GetAssistantRunParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/households/${householdId}/assistant/runs/${runId}?${stringifiedParams}` : `/api/households/${householdId}/assistant/runs/${runId}`
+}
+
+export const getAssistantRun = async (householdId: string,
+    runId: string,
+    params: GetAssistantRunParams, options?: RequestInit): Promise<getAssistantRunResponse> => {
+
+  const res = await fetch(getGetAssistantRunUrl(householdId,runId,params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getAssistantRunResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getAssistantRunResponse
+}
+
+
+
+export type streamAssistantRunResponse200 = {
+  data: string
+  status: 200
+}
+
+export type streamAssistantRunResponse401 = {
+  data: void
+  status: 401
+}
+
+export type streamAssistantRunResponse403 = {
+  data: void
+  status: 403
+}
+
+export type streamAssistantRunResponse404 = {
+  data: void
+  status: 404
+}
+
+export type streamAssistantRunResponse429 = {
+  data: void
+  status: 429
+}
+
+export type streamAssistantRunResponseSuccess = (streamAssistantRunResponse200) & {
+  headers: Headers;
+};
+export type streamAssistantRunResponseError = (streamAssistantRunResponse401 | streamAssistantRunResponse403 | streamAssistantRunResponse404 | streamAssistantRunResponse429) & {
+  headers: Headers;
+};
+
+export type streamAssistantRunResponse = (streamAssistantRunResponseSuccess | streamAssistantRunResponseError)
+
+export const getStreamAssistantRunUrl = (householdId: string,
+    runId: string,
+    params: StreamAssistantRunParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/households/${householdId}/assistant/runs/${runId}/events?${stringifiedParams}` : `/api/households/${householdId}/assistant/runs/${runId}/events`
+}
+
+/**
+ * SSE replays from sequence 1. Each data field contains an AssistantRunEvent. The sequence is the SSE id.
+ */
+export const streamAssistantRun = async (householdId: string,
+    runId: string,
+    params: StreamAssistantRunParams, options?: RequestInit): Promise<streamAssistantRunResponse> => {
+
+  const res = await fetch(getStreamAssistantRunUrl(householdId,runId,params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+  const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: streamAssistantRunResponse['data'] = body ? (contentType.includes('json') ? JSON.parse(body) : body) : body !== null && contentType && !contentType.includes('json') ? body : {}
+  return { data, status: res.status, headers: res.headers } as streamAssistantRunResponse
+}
+
+
+
+export type confirmAssistantActionResponse202 = {
+  data: ConfirmAssistantAction202
+  status: 202
+}
+
+export type confirmAssistantActionResponseSuccess = (confirmAssistantActionResponse202) & {
+  headers: Headers;
+};
+;
+
+export type confirmAssistantActionResponse = (confirmAssistantActionResponseSuccess)
+
+export const getConfirmAssistantActionUrl = (householdId: string,
+    actionId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/assistant/actions/${actionId}/confirm`
+}
+
+export const confirmAssistantAction = async (householdId: string,
+    actionId: string,
+    confirmAssistantActionBody: ConfirmAssistantActionBody, options?: RequestInit): Promise<confirmAssistantActionResponse> => {
+
+  const res = await fetch(getConfirmAssistantActionUrl(householdId,actionId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(confirmAssistantActionBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: confirmAssistantActionResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as confirmAssistantActionResponse
+}
+
+
+
+export type cancelAssistantActionResponse202 = {
+  data: CancelAssistantAction202
+  status: 202
+}
+
+export type cancelAssistantActionResponseSuccess = (cancelAssistantActionResponse202) & {
+  headers: Headers;
+};
+;
+
+export type cancelAssistantActionResponse = (cancelAssistantActionResponseSuccess)
+
+export const getCancelAssistantActionUrl = (householdId: string,
+    actionId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/assistant/actions/${actionId}/cancel`
+}
+
+export const cancelAssistantAction = async (householdId: string,
+    actionId: string,
+    cancelAssistantActionBody: CancelAssistantActionBody, options?: RequestInit): Promise<cancelAssistantActionResponse> => {
+
+  const res = await fetch(getCancelAssistantActionUrl(householdId,actionId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(cancelAssistantActionBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: cancelAssistantActionResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as cancelAssistantActionResponse
 }
 
 
