@@ -14,10 +14,10 @@ export type AssistantRecoveryClaim = { status: 'acquired'; journal: AssistantRec
   | { status: 'completed'; answer: string }
   | { status: 'busy' | 'conflict' | 'unavailable' };
 
-export type AssistantRecoveryResume = { status: 'acquired'; journal: AssistantRecoveryJournal; message: string }
+export type AssistantRecoveryResume = { status: 'acquired'; journal: AssistantRecoveryJournal; message: string; streaming?: true }
   | { status: 'completed'; answer: string }
   | { status: 'busy' | 'conflict' | 'unavailable' };
-export type AssistantRecoveryStatus = { status: 'unknown' | 'pending' | 'received' | 'unavailable' }
+export type AssistantRecoveryStatus = { status: 'unknown' | 'pending' | 'received' | 'unavailable' | 'session_replaced' }
   | { status: 'completed'; answer: string };
 
 export interface AssistantRecoveryStore {

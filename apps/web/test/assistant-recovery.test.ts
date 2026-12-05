@@ -35,3 +35,14 @@ describe('assistant recovery identity', () => {
   });
 
 });
+
+it('stores only an opaque completed run identity scoped to actor and household', async () => {
+  const { loadLatestAssistantRun, saveLatestAssistantRun, clearLatestAssistantRun } = await import('../src/features/assistant-recovery');
+  const scope = { actor: 'actor-latest', household: 'household-latest' };
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  saveLatestAssistantRun(sessionStorage, scope, identity);
+  expect(loadLatestAssistantRun(sessionStorage, scope)).toEqual(identity);
+  expect(loadLatestAssistantRun(sessionStorage, { ...scope, household: 'other' })).toBeNull();
+  clearLatestAssistantRun(sessionStorage, scope);
+  expect(loadLatestAssistantRun(sessionStorage, scope)).toBeNull();
+});

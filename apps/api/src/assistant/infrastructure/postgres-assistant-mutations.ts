@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { lockActiveSession } from '../../auth/infrastructure/active-session.js';
 import { AssistantUnavailable } from '../application/assistant.js';
 import type { AssistantMutationRun, AssistantMutations } from '../application/assistant.js';
+import type { AssistantInteraction } from '../application/run-events.js';
 import type { ExplicitInventoryIntent, InventoryReference } from '../application/explicit-intent.js';
 import { acceptsClarification, matchesStockReferences, planRemainingStockActions, planStockActions, positionLabel } from '../application/plan-stock-action.js';
 import type { ClarificationField, PlannedStockResult, ResolvedIntent, StockSnapshot } from '../application/plan-stock-action.js';
@@ -85,12 +86,14 @@ function describeQuestion({ field, choices }: { field: ClarificationField; choic
   return `${questionLabels[field]}${options ? ` Choix : ${options}.` : ''}`;
 }
 
+function clarificationQuestions(progress: ClarificationProgress) {
+  return progress.remaining.flatMap(({ slot, intent, issue }) => issue
+    ? [{ slot, question: `Action ${slot} — ${describeIntent(intent)}. ${describeQuestion(issue)}` }] : []).slice(0, 5);
+}
+
 function clarificationPrompt(id: string, progress: ClarificationProgress) {
-  const lines = progress.remaining.flatMap(({ slot, intent, issue }) => {
-    if (!issue) return [];
-    return [`Action ${slot} — ${describeIntent(intent)}. ${describeQuestion(issue)}\n`
-      + `Écris « précise ${id} ${slot} : » suivi de cette seule action, avec la référence précisée.`];
-  }).slice(0, 5);
+  const lines = clarificationQuestions(progress).map(({ slot, question }) => `${question}\n`
+    + `Écris « précise ${id} ${slot} : » suivi de cette seule action, avec la référence précisée.`);
   return [...lines, `Pour abandonner les actions restantes, écris « annule action ${id} ».`].join('\n');
 }
 
@@ -105,6 +108,28 @@ function activePrompt({ id, progress, hasAmbiguousStoredReferences }: Clarificat
   }
   return `${recordedActions(progress)}${progress.pendingActionId
     ? confirmationPrompt(progress.pendingActionId, progress.pendingDescription) : clarificationPrompt(id, progress)}`;
+}
+
+type EffectResult = string | { answer: string; interaction: AssistantInteraction };
+
+function confirmationResult(answer: string, actionId: string, description?: string, notice?: string): EffectResult {
+  const message = [notice, 'Cette opération nécessite une confirmation dans les cinq minutes.', description].filter(Boolean).join('\n');
+  return { answer, interaction: { type: 'confirmation', payload: { actionId, message } } };
+}
+
+function clarificationResult(answer: string, clarificationId: string, progress: ClarificationProgress,
+  notice?: string, hasAmbiguousStoredReferences = false): EffectResult {
+  const questions = hasAmbiguousStoredReferences ? [] : clarificationQuestions(progress);
+  const prompt = hasAmbiguousStoredReferences
+    ? 'Annule les actions restantes, puis reformule-les avec leurs références exactes.'
+    : 'Précise les références des actions restantes.';
+  const message = [notice?.trim(), ...(questions.length ? questions.map(({ question }) => question) : [prompt])]
+    .filter(Boolean).join('\n');
+  return { answer, interaction: { type: 'clarification', payload: { clarificationId, slots: questions.map(({ slot }) => slot), message } } };
+}
+
+function answerText(result: EffectResult) {
+  return typeof result === 'string' ? result : result.answer;
 }
 
 type Scope = { client: PoolClient; actor: string; householdId: string; assertRun: () => Promise<void> };
@@ -188,7 +213,7 @@ export class PostgresAssistantMutations implements AssistantMutations {
     };
     if (!recovery) {
       if (!draft) throw new AssistantUnavailable();
-      return answer(await inScope(async (scope) => this.applyEffect(scope, await draft(scope))));
+      return answer(await inScope(async (scope) => answerText(await this.applyEffect(scope, await draft(scope)))));
     }
     if (recovery.actor !== actor || recovery.householdId !== householdId || recovery.sessionId !== sessionId
       || recovery.conversationId !== run.conversationId || recovery.runId !== run.runId) throw new AssistantUnavailable();
@@ -217,8 +242,11 @@ export class PostgresAssistantMutations implements AssistantMutations {
       if (journal.receipt !== null) return journal.receipt;
       const plan = recoveryPlanSchema.safeParse(journal.plan?.value);
       if (!plan.success) throw new RollbackPending('conflict');
-      const receipt = await this.applyEffect(scope, plan.data.effect);
+      const result = await this.applyEffect(scope, plan.data.effect);
+      const receipt = answerText(result);
       if (!await this.recovery.receiptInTransaction(client, recovery, receipt)) throw new RollbackPending('unavailable');
+      if (run.streaming && typeof result !== 'string'
+        && !await this.recovery.appendInTransaction(client, recovery, [result.interaction])) throw new RollbackPending('unavailable');
       return receipt;
     });
     if (typeof result === 'string' || result.status === 'unavailable') return answer(result);
@@ -364,7 +392,7 @@ export class PostgresAssistantMutations implements AssistantMutations {
       pending, slots: plan.ready.map(({ slot }) => slot), clarification, revisions: { ...pending.expectedVersions, ...expected } };
   }
 
-  private async applyEffect(scope: Scope, effect: Effect): Promise<string> {
+  private async applyEffect(scope: Scope, effect: Effect): Promise<EffectResult> {
     if (effect.type === 'REPLY') return effect.answer;
     const { client, householdId, assertRun } = scope;
     const current = await readClarification(client, householdId);
@@ -373,14 +401,20 @@ export class PostgresAssistantMutations implements AssistantMutations {
     }
     await assertRun();
     switch (effect.type) {
-      case 'REMIND':
+      case 'REMIND': {
         if (!current) throw new RollbackPending('conflict');
-        return [effect.notice, activePrompt(current)].filter(Boolean).join('\n');
+        const answer = [effect.notice, activePrompt(current)].filter(Boolean).join('\n');
+        const notice = [effect.notice, recordedActions(current.progress).trim()].filter(Boolean).join('\n');
+        return current.progress.pendingActionId && !current.hasAmbiguousStoredReferences
+          ? confirmationResult(answer, current.progress.pendingActionId, current.progress.pendingDescription, notice)
+          : clarificationResult(answer, current.id, current.progress, notice, current.hasAmbiguousStoredReferences);
+      }
       case 'CLARIFY': {
         const { id, revision, progress } = effect.draft;
         await this.pending.requireRevisions(client, householdId, effect.revisions);
         await saveClarification(client, householdId, id, revision, 'OPEN', progress);
-        return `${recordedActions(progress)}${clarificationPrompt(id, progress)}`;
+        const notice = recordedActions(progress);
+        return clarificationResult(`${notice}${clarificationPrompt(id, progress)}`, id, progress, notice);
       }
       case 'STOCK':
         return this.applyStock(scope, effect);
@@ -401,13 +435,14 @@ export class PostgresAssistantMutations implements AssistantMutations {
     const pendingId = prepared.actionId;
     if (mode === 'PREPARE') {
       const description = pending.payload.descriptions.join(' ; ');
-      if (!clarification) return confirmationPrompt(pendingId, description);
+      if (!clarification) return confirmationResult(confirmationPrompt(pendingId, description), pendingId, description);
       const { id, revision, progress } = clarification;
       await assertRun();
       await saveClarification(client, householdId, id, revision, 'OPEN', {
         applied: progress.applied, remaining: [], pendingActionId: pendingId, pendingDescription: description,
       });
-      return `${recordedActions(progress)}${confirmationPrompt(pendingId, description)}`;
+      const notice = recordedActions(progress);
+      return confirmationResult(`${notice}${confirmationPrompt(pendingId, description)}`, pendingId, description, notice.trim());
     }
 
     await assertRun();
@@ -430,7 +465,7 @@ export class PostgresAssistantMutations implements AssistantMutations {
     const progress = { applied: [...applied, ...receipts], remaining };
     await assertRun();
     await saveClarification(client, householdId, id, revision, remaining.length ? 'OPEN' : 'CLOSED', progress);
-    return remaining.length ? `${success}\n${clarificationPrompt(id, progress)}` : success;
+    return remaining.length ? clarificationResult(`${success}\n${clarificationPrompt(id, progress)}`, id, progress, success) : success;
   }
 
   async cancel(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun) {

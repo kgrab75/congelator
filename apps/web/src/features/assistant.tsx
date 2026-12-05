@@ -4,16 +4,16 @@ import { useTranslation } from 'react-i18next';
 import * as api from '../api/generated';
 import { RequestError, requestError, result } from '../api/request';
 import { Notice, Panel } from '../ui/components';
-import { clearPendingRequest, loadPendingRequest, savePendingRequest } from './assistant-recovery';
+import { clearLatestAssistantRun, clearPendingRequest, loadLatestAssistantRun, loadPendingRequest, saveLatestAssistantRun, savePendingRequest } from './assistant-recovery';
 import type { PendingAssistantRequest } from './assistant-recovery';
+import { AssistantInteraction, AssistantInventory } from './assistant-components';
+import type { AssistantInteractionData } from './assistant-components';
+import { attachAssistantStream, eventSequence } from './assistant-stream';
 import { privateOptions } from './private-scope';
 import type { useHouseholdActions } from './private-scope';
 
 type Actions = ReturnType<typeof useHouseholdActions>;
-type Message = { role: 'user' | 'assistant'; text: string };
-const actionPrompt = /^Écris « confirme ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) » pour continuer, ou « annule action \1 » pour refuser\.$/imu;
-const cancelClarificationPrompt = /^Pour abandonner les actions restantes, écris « annule action ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) »\.$/imu;
-const clarificationPrompt = /^Écris « précise ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) ([1-9][0-9]?) : » suivi de cette seule action, avec la référence précisée\.$/gimu;
+type Message = api.GetAssistantConversation200Item;
 
 export function AssistantConversation({ householdId, actions }: { householdId: string; actions: Actions }) {
   const { t } = useTranslation();
@@ -39,12 +39,48 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
       { conversationId: recoveryIdentity!.conversationId }, privateOptions(actions, signal ?? options.signal)), false, true),
   });
   const [input, setInput] = useState('');
-  const [clarificationTarget, setClarificationTarget] = useState<{ id: string; slot: string } | null>(null);
+  const [interaction, setInteraction] = useState<AssistantInteractionData | null>(null);
+  const [streamText, setStreamText] = useState('');
+  const [inventoryCount, setInventoryCount] = useState<number | null>(null);
+  const [recoveredMessage, setRecoveredMessage] = useState<{ requestId: string; text: string } | null>(null);
+  const [clarificationTarget, setClarificationTarget] = useState<{ id: string; slot: number } | null>(null);
   useEffect(() => {
     setInput('');
+    setInteraction(null);
+    setStreamText('');
+    setInventoryCount(null);
+    setRecoveredMessage(null);
     setClarificationTarget(null);
     setRecoveryIdentity(loadPendingRequest(sessionStorage, { actor: actions.user.id, household: householdId }));
   }, [householdId, actions.user.id]);
+  useEffect(() => {
+    let active = true;
+    const identity = loadLatestAssistantRun(sessionStorage, { actor: actions.user.id, household: householdId });
+    if (!identity) return;
+    void (async () => {
+      try {
+        const snapshot = await result(api.getAssistantRun(householdId, identity.requestId,
+          { conversationId: identity.conversationId }, privateOptions(actions)));
+        const accept = eventSequence((event) => {
+          const current = loadLatestAssistantRun(sessionStorage, { actor: actions.user.id, household: householdId });
+          if (!active || current?.requestId !== identity.requestId || current.conversationId !== identity.conversationId) return;
+          if (event.type === 'confirmation') setInteraction({ kind: 'confirmation', ...event.payload });
+          if (event.type === 'clarification') setInteraction({ kind: 'clarification', ...event.payload });
+          if (event.type === 'component' && event.payload.kind === 'inventory') setInventoryCount(event.payload.count);
+          if (event.type === 'completed') setRecoveredMessage({ requestId: identity.requestId, text: event.payload.message });
+        });
+        for (const event of snapshot.events) accept({ id: String(event.sequence), type: event.type, data: JSON.stringify(event) });
+        if (active && snapshot.status === 'running') {
+          setPending(true);
+          setStreamText('');
+          try { await followRun(identity); } finally { if (active) setPending(false); }
+        }
+      } catch {
+        // A missing or inaccessible run must never restore a stale action.
+      }
+    })();
+    return () => { active = false; };
+  }, [actions.user.id, householdId]);
   const [completedRefresh, setCompletedRefresh] = useState(0);
   const [completedSyncError, setCompletedSyncError] = useState(false);
   useEffect(() => {
@@ -53,6 +89,27 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
     async function synchronizeCompleted() {
       try {
         setCompletedSyncError(false);
+        const latest = loadLatestAssistantRun(sessionStorage, { actor: actions.user.id, household: householdId });
+        let snapshot: Awaited<ReturnType<typeof api.getAssistantRun>>['data'] | null = null;
+        try {
+          snapshot = await result(api.getAssistantRun(householdId, recoveryIdentity!.requestId,
+            { conversationId: recoveryIdentity!.conversationId }, privateOptions(actions)));
+        } catch (reason) {
+          if (latest || !(reason instanceof RequestError && reason.status === 404)) throw reason;
+        }
+        if (snapshot) {
+          if (snapshot.status !== 'completed') throw new Error('Run result unavailable');
+          const accept = eventSequence((event) => {
+            if (cancelled || actions.signal.aborted) return;
+            if (event.type === 'confirmation') setInteraction({ kind: 'confirmation', ...event.payload });
+            if (event.type === 'clarification') setInteraction({ kind: 'clarification', ...event.payload });
+            if (event.type === 'component' && event.payload.kind === 'inventory') setInventoryCount(event.payload.count);
+            if (event.type === 'completed') setRecoveredMessage({ requestId: recoveryIdentity!.requestId, text: event.payload.message });
+          });
+          for (const event of snapshot.events) accept({ id: String(event.sequence), type: event.type, data: JSON.stringify(event) });
+          if (cancelled || actions.signal.aborted) return;
+          saveLatestAssistantRun(sessionStorage, { actor: actions.user.id, household: householdId }, recoveryIdentity!);
+        }
         // A read already in flight may have taken its snapshot before completion.
         await queryClient.cancelQueries({ queryKey: conversationKey, exact: true });
         if (cancelled) return;
@@ -116,7 +173,25 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
     });
   }
 
-  async function sendMessage(value: string) {
+  async function followRun(identity: PendingAssistantRequest) {
+    let completed = false;
+    await attachAssistantStream(api.getStreamAssistantRunUrl(householdId, identity.requestId,
+      { conversationId: identity.conversationId }), privateOptions(actions), (event) => {
+      if (event.type === 'text.delta') setStreamText((text) => text + event.payload.delta);
+      if (event.type === 'confirmation') setInteraction({ kind: 'confirmation', ...event.payload });
+      if (event.type === 'clarification') setInteraction({ kind: 'clarification', ...event.payload });
+      if (event.type === 'component' && event.payload.kind === 'inventory') setInventoryCount(event.payload.count);
+      if (event.type === 'completed') {
+        completed = true;
+        setRecoveredMessage({ requestId: identity.requestId, text: event.payload.message });
+      }
+    });
+    if (!completed) throw new Error('Run did not complete');
+    await markRequestCompleted(identity);
+    setStreamText('');
+  }
+
+  async function sendMessage(value: string, decision?: { actionId: string; kind: 'confirm' | 'cancel' }) {
     const message = value.trim();
     if (!message || pending || deleting || (recoveryIdentity && recoveryStatus.data?.status !== 'unknown')) return;
     setError('');
@@ -132,9 +207,19 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
       }
       setInput('');
       setClarificationTarget(null);
-      await result(api.askAssistant(householdId, { message, ...identity }, privateOptions(actions)));
+      const started = decision
+        ? await result(decision.kind === 'confirm'
+          ? api.confirmAssistantAction(householdId, decision.actionId, identity, privateOptions(actions))
+          : api.cancelAssistantAction(householdId, decision.actionId, identity, privateOptions(actions)))
+        : await result(api.startAssistantRun(householdId, { message, ...identity }, privateOptions(actions)));
+      if (started.runId !== identity.requestId) throw new Error('Run identity mismatch');
+      saveLatestAssistantRun(sessionStorage, recoveryScope, identity);
+      setInteraction(null);
+      setStreamText('');
+      setInventoryCount(null);
+      setRecoveredMessage(null);
       actions.signal.throwIfAborted();
-      await markRequestCompleted(identity);
+      await followRun(identity);
     } catch (reason) {
       if (actions.signal.aborted) return;
       if (reason instanceof RequestError && reason.status === 401) await actions.refreshSession();
@@ -150,6 +235,19 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
     setError('');
     setPending(true);
     try {
+      let snapshot: Awaited<ReturnType<typeof api.getAssistantRun>>['data'] | null = null;
+      try {
+        snapshot = await result(api.getAssistantRun(householdId, recoveryIdentity.requestId,
+          { conversationId: recoveryIdentity.conversationId }, privateOptions(actions)));
+      } catch (reason) {
+        if (!(reason instanceof RequestError && reason.status === 404)) throw reason;
+      }
+      if (snapshot && snapshot.status !== 'error') {
+        saveLatestAssistantRun(sessionStorage, recoveryScope, recoveryIdentity);
+        setStreamText('');
+        await followRun(recoveryIdentity);
+        return;
+      }
       await result(api.resumeAssistantRequest(householdId, recoveryIdentity, privateOptions(actions)));
       actions.signal.throwIfAborted();
       await markRequestCompleted(recoveryIdentity);
@@ -165,8 +263,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
 
   function send(event: FormEvent) {
     event.preventDefault();
-    void sendMessage(clarificationTarget
-      ? `précise ${clarificationTarget.id} ${clarificationTarget.slot} : ${input}` : input);
+    void sendMessage(clarificationTarget ? `précise ${clarificationTarget.id} ${clarificationTarget.slot} : ${input}` : input);
   }
 
   async function discardStaleRecovery() {
@@ -174,17 +271,43 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
     setError('');
     setPending(true);
     try {
-      const current = await result(api.initializeAssistantConversation(householdId, privateOptions(actions)));
+      const sessionReplaced = recoveryStatus.data?.status === 'session_replaced';
+      if (sessionReplaced) {
+        await result(api.discardAssistantRecovery(householdId, recoveryIdentity, privateOptions(actions)));
+        actions.signal.throwIfAborted();
+        await queryClient.cancelQueries({ queryKey: conversationKey, exact: true });
+        await queryClient.fetchQuery({
+          queryKey: conversationKey,
+          queryFn: ({ signal }) => actions.run(
+            (options) => api.getAssistantConversation(householdId, privateOptions(actions, signal ?? options.signal)), false,
+          ),
+          staleTime: 0,
+        });
+      } else {
+        const current = await result(api.initializeAssistantConversation(householdId, privateOptions(actions)));
+        if (current.conversationId === recoveryIdentity.conversationId) {
+          setError(t('unavailable'));
+          return;
+        }
+      }
       actions.signal.throwIfAborted();
       const stored = loadPendingRequest(sessionStorage, recoveryScope);
       if (!mounted.current || stored?.requestId !== recoveryIdentity.requestId
         || stored.conversationId !== recoveryIdentity.conversationId) return;
-      if (current.conversationId !== recoveryIdentity.conversationId) {
-        clearPendingRequest(sessionStorage, recoveryScope);
-        setRecoveryIdentity(null);
-        await queryClient.invalidateQueries({ queryKey: conversationKey, exact: true });
+      const latest = loadLatestAssistantRun(sessionStorage, recoveryScope);
+      if (latest?.conversationId === recoveryIdentity.conversationId) clearLatestAssistantRun(sessionStorage, recoveryScope);
+      clearPendingRequest(sessionStorage, recoveryScope);
+      setRecoveryIdentity(null);
+      if (sessionReplaced) {
+        setInteraction(null);
+        setStreamText('');
+        setInventoryCount(null);
+        setRecoveredMessage(null);
+        setClarificationTarget(null);
+        void Promise.all(['stock', 'totals', 'history', 'equivalences'].map((key) =>
+          queryClient.invalidateQueries({ queryKey: ['inventory', actions.user.id, householdId, key] })));
       } else {
-        setError(t('unavailable'));
+        await queryClient.invalidateQueries({ queryKey: conversationKey, exact: true });
       }
     } catch (reason) {
       if (actions.signal.aborted) return;
@@ -219,8 +342,13 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
       actions.signal.throwIfAborted();
       queryClient.setQueryData<Message[]>(conversationKey, []);
       setInput('');
+      setInteraction(null);
+      setStreamText('');
+      setInventoryCount(null);
+      setRecoveredMessage(null);
       setClarificationTarget(null);
       clearPendingRequest(sessionStorage, recoveryScope);
+      clearLatestAssistantRun(sessionStorage, recoveryScope);
       setRecoveryIdentity(null);
       deleted = true;
     } catch (reason) {
@@ -239,47 +367,34 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
     <p className="muted">{t('assistantIntro')}</p>
     {messages.length > 0 && <ol className="assistant-messages" aria-live="polite">
       {messages.map((item, index) => {
-        const active = item.role === 'assistant' && index === messages.length - 1;
-        const action = active ? actionPrompt.exec(item.text) : null;
-        const clarifications = active ? [...item.text.matchAll(clarificationPrompt)] : [];
-        const cancelClarification = active ? cancelClarificationPrompt.exec(item.text) : null;
-        const content = item.text.replace(actionPrompt, t('assistantActionPrompt'))
-          .replace(clarificationPrompt, t('assistantClarificationPrompt'))
-          .replace(cancelClarificationPrompt, t('assistantCancelClarificationPrompt'))
-          .replace(/^précise [0-9a-f-]{36} [1-9][0-9]? : /iu, '')
-          .replace(/^confirme [0-9a-f-]{36}$/iu, t('assistantConfirmationSent'))
-          .replace(/^annule action [0-9a-f-]{36}$/iu, t('assistantCancellationSent'));
         return <li key={`${index}-${item.role}`} className={`assistant-message assistant-message-${item.role}`}>
           <strong>{t(item.role === 'user' ? 'you' : 'assistant')}</strong>
-          <p>{content}</p>
-          {action && <div>
-            <button type="button" className="button" disabled={pending || deleting}
-              onClick={() => void sendMessage(`confirme ${action[1]}`)}>{t('assistantConfirmAction')}</button>
-            <button type="button" className="button button-secondary" disabled={pending || deleting}
-              onClick={() => void sendMessage(`annule action ${action[1]}`)}>{t('assistantCancelAction')}</button>
-          </div>}
-          {clarifications.map((match) => <button key={`${match[1]}-${match[2]}`} type="button"
-            className="button button-secondary" disabled={pending || deleting}
-            onClick={() => { setInput(''); setClarificationTarget({ id: match[1], slot: match[2] }); }}>
-            {t('assistantClarifyAction', { number: match[2] })}</button>)}
-          {cancelClarification && <button type="button" className="button button-secondary" disabled={pending || deleting}
-            onClick={() => void sendMessage(`annule action ${cancelClarification[1]}`)}>{t('assistantCancelRemaining')}</button>}
+          <p>{item.text}</p>
         </li>;
       })}
     </ol>}
+    {streamText && <p aria-live="polite">{streamText}</p>}
+    {recoveredMessage && !streamText && !messages.some((item) => item.role === 'assistant' && item.requestId === recoveredMessage.requestId)
+      && <p>{recoveredMessage.text}</p>}
+    {inventoryCount !== null && <AssistantInventory count={inventoryCount} />}
+    {interaction && <AssistantInteraction interaction={interaction} disabled={pending || deleting || Boolean(recoveryIdentity && recoveryStatus.data?.status !== 'unknown')}
+      onClarify={(id, slot) => { setInput(''); setClarificationTarget({ id, slot }); }}
+      onDecision={(actionId, kind) => void sendMessage(kind === 'confirm' ? 'Confirmation' : 'Annulation', { actionId, kind })} />}
     {conversation.isError && <Notice error>{requestError(conversation.error)}</Notice>}
     {error && <Notice error>{error}</Notice>}
     {recoveryIdentity && recoveryStatus.data?.status === 'unknown' && <Notice>{t('assistantRetryOriginal')}</Notice>}
     {recoveryIdentity && (recoveryStatus.isError || recoveryStatus.data?.status === 'unknown')
       && <button className="button button-secondary" type="button" disabled={pending || deleting || recoveryStatus.isFetching}
         onClick={() => void recoveryStatus.refetch()}>{t('assistantCheckRequest')}</button>}
-    {recoveryIdentity && recoveryStatus.data && recoveryStatus.data.status !== 'unknown' && recoveryStatus.data.status !== 'completed'
+    {recoveryIdentity && (recoveryStatus.data?.status === 'pending' || recoveryStatus.data?.status === 'received')
       && <button className="button button-secondary" type="button" disabled={pending || deleting}
         onClick={() => void resumeRequest()}>{t('assistantResumeRequest')}</button>}
     {recoveryStatus.isError && <Notice error>{requestError(recoveryStatus.error)}</Notice>}
     {recoveryIdentity && completedSyncError && <button className="button button-secondary" type="button" disabled={pending || deleting}
       onClick={() => setCompletedRefresh((value) => value + 1)}>{t('assistantCheckRequest')}</button>}
-    {recoveryIdentity && recoveryStatus.error instanceof RequestError && recoveryStatus.error.status === 404
+    {recoveryIdentity && recoveryStatus.data?.status === 'session_replaced' && <Notice>{t('assistantSessionReplaced')}</Notice>}
+    {recoveryIdentity && (recoveryStatus.data?.status === 'session_replaced'
+      || (recoveryStatus.error instanceof RequestError && recoveryStatus.error.status === 404))
       && <button className="button button-secondary" type="button" disabled={pending || deleting}
         onClick={() => void discardStaleRecovery()}>{t('assistantDiscardStaleRecovery')}</button>}
     {(messages.length > 0 || recoveryIdentity) && <button className="button button-secondary" type="button" disabled={pending || deleting}

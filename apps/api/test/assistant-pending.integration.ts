@@ -7,12 +7,13 @@ import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { Client, Pool } from 'pg';
 import type { PoolClient } from 'pg';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, assert, beforeAll, expect, it } from 'vitest';
 import { migrateAuth } from '../database/migrate-auth.ts';
 import { migrateHouseholds } from '../database/migrate-households.ts';
 import { withDatabaseActor } from '../src/persistence/actor-transaction.ts';
 import type { AssistantMutationRun } from '../src/assistant/application/assistant.js';
 import type { ExplicitInventoryIntent } from '../src/assistant/application/explicit-intent.js';
+import type { AssistantRecoveryRequest, AssistantRecoveryResume } from '../src/assistant/application/recovery.js';
 import { registerAssistantRecoveryJournalTests } from './assistant-recovery-journal.ts';
 
 const alice = 'pending-alice';
@@ -281,19 +282,27 @@ it('deletes pending actions when their conversation is deleted', async () => {
   expect((await bootstrap.query('SELECT 1 FROM app.assistant_clarification WHERE id = $1', [clarificationId])).rowCount).toBe(0);
 });
 
-it('rolls back and reapplies the pending-action and recovery migrations in order', async () => {
+it('rolls back and reapplies the pending-action, recovery and stream migrations in order', async () => {
   const { Migration20261201001400 } = await import('../database/household-migrations/Migration20261201001400.ts');
   const { Migration20261201001500 } = await import('../database/household-migrations/Migration20261201001500.ts');
+  const { Migration20261201001600 } = await import('../database/household-migrations/Migration20261201001600.ts');
   await using orm = await MikroORM.init({
     ...migrationConnection, user: 'congelator_migrator', dbName: 'congelator',
     entities: [], discovery: { warnWhenNoEntities: false }, extensions: [Migrator],
     migrations: {
-      tableName: 'poc_migrations.household_migrations', migrationsList: [Migration20261201001400, Migration20261201001500],
+      tableName: 'poc_migrations.household_migrations',
+      migrationsList: [Migration20261201001400, Migration20261201001500, Migration20261201001600],
       disableForeignKeys: false, transactional: true, snapshot: false,
     },
   });
   let reapplied: string[];
   try {
+    expect(await orm.migrator.down({ migrations: [Migration20261201001600.name] }))
+      .toMatchObject([{ name: Migration20261201001600.name }]);
+    expect((await bootstrap.query(`SELECT
+      to_regprocedure('app.read_assistant_stream(uuid,uuid,uuid,text)') AS stream,
+      to_regclass('app.assistant_request_journal') AS journal
+    `)).rows).toEqual([{ stream: null, journal: 'app.assistant_request_journal' }]);
     expect(await orm.migrator.down({ migrations: [Migration20261201001500.name] }))
       .toMatchObject([{ name: Migration20261201001500.name }]);
     expect((await bootstrap.query(`SELECT
@@ -312,12 +321,44 @@ it('rolls back and reapplies the pending-action and recovery migrations in order
   } finally {
     reapplied = (await migrateHouseholds(migrationConnection)).map(({ name }) => name);
   }
-  expect(reapplied).toEqual([Migration20261201001400.name, Migration20261201001500.name]);
+  expect(reapplied).toEqual([Migration20261201001400.name, Migration20261201001500.name, Migration20261201001600.name]);
 });
 
 registerAssistantRecoveryJournalTests(async () => ({
   actor: alice, householdId: await createHousehold(alice), sessionId: await createSession(alice),
 }), () => runtime, () => bootstrap);
+
+it('recovers a streamed run from persisted state after its worker lease expires', async () => {
+  const { PostgresAssistantRecovery } = await import(
+    new URL('../dist/assistant/infrastructure/postgres-assistant-recovery.js', import.meta.url).href
+  ) as typeof import('../src/assistant/infrastructure/postgres-assistant-recovery.js');
+  const recovery = new PostgresAssistantRecovery(runtime);
+  for (const receipt of [null, 'Modification enregistrée.']) {
+    const householdId = await createHousehold(alice);
+    const sessionId = await createSession(alice);
+    const conversationId = await recovery.generation(alice, householdId, sessionId);
+    assert(conversationId);
+    const run = { actor: alice, householdId, sessionId, conversationId, requestId: randomUUID(),
+      runId: randomUUID(), message: 'Demande de stock' };
+    expect(await recovery.start(run)).toMatchObject({ status: 'acquired' });
+    expect(await recovery.append(run, [{ type: 'tool.started', payload: { tool: 'inventory' } }])).toBe(true);
+    expect(await recovery.readStream(run)).toMatchObject({ status: 'running' });
+    await bootstrap.query(`UPDATE app.assistant_request_journal SET stream_expires_at = clock_timestamp(), receipt = $2
+      WHERE request_id = $1`, [run.requestId, receipt]);
+    await bootstrap.query('UPDATE app.assistant_conversation SET lease_expires_at = clock_timestamp() WHERE id = $1', [conversationId]);
+    const terminal = receipt ? { type: 'completed', payload: { message: receipt } }
+      : { type: 'error', payload: { code: 'interrupted' } };
+    const snapshot = { status: terminal.type, events: [
+      { type: 'tool.started', version: 1, sequence: 1, payload: { tool: 'inventory' } },
+      { ...terminal, version: 1, sequence: 2 },
+    ] };
+    expect(await recovery.readStream(run)).toEqual(snapshot);
+    expect(await recovery.start({ ...run, runId: randomUUID() })).toEqual({ status: 'existing' });
+    expect(await recovery.append(run, [{ type: 'tool.completed', payload: { tool: 'inventory' } }])).toBe(false);
+    await recovery.fail(run, 'unavailable');
+    expect(await recovery.readStream(run)).toEqual(snapshot);
+  }
+});
 
 const exactPortion = { kind: 'EXACT' as const, value: '1', unit: 'portion' as const };
 
@@ -388,6 +429,164 @@ async function assistantMovements(household: string) {
     WHERE household_id = $1 AND source = 'ASSISTANT' ORDER BY id
   `, [household])).rows;
 }
+
+it('cannot execute a discarded stock plan with a valid legacy lease for its former attempt', async () => {
+  const { household, sessionId, add, service, run } = await stockClarificationFixture();
+  const { PostgresAssistantRecovery } = await import(
+    new URL('../dist/assistant/infrastructure/postgres-assistant-recovery.js', import.meta.url).href
+  ) as typeof import('../src/assistant/infrastructure/postgres-assistant-recovery.js');
+  const repository = new PostgresAssistantRecovery(runtime);
+  const { conversationId } = run;
+  assert(conversationId);
+  const release = (runId: string) => withDatabaseActor(runtime, alice, (client) => client.query(
+    'SELECT app.release_assistant_run($1, $2, $3)', [household, conversationId, runId],
+  ));
+  await release(run.runId);
+  const request = { actor: alice, householdId: household, sessionId, conversationId,
+    requestId: randomUUID(), runId: randomUUID(), message: 'Ajoute 1 portion de fraises dans tiroir 3' };
+  const attempt = { ...run, runId: request.runId, recovery: request, streaming: true };
+  const interruptedPool = {
+    connect: async () => {
+      const client = await runtime.connect();
+      return {
+        release: client.release.bind(client),
+        query: (sql: string, values?: unknown[]) => {
+          if (sql.includes('app.record_assistant_recovery_receipt')) throw new Error('Interrupted before stock commit');
+          return client.query(sql, values);
+        },
+      };
+    },
+  } as unknown as Pool;
+  expect(await repository.start(request)).toMatchObject({ status: 'acquired' });
+  await expect(service(interruptedPool).perform(alice, household, sessionId, [add], attempt))
+    .rejects.toThrow('Interrupted before stock commit');
+  const before = await withDatabaseActor(runtime, alice, (client) => repository.readInTransaction(client, request));
+  expect(before).toMatchObject({ plan: { value: { effect: { type: 'STOCK', mode: 'APPLY' } } }, receipt: null });
+  expect(await assistantMovements(household)).toEqual([]);
+  expect(await repository.discard({ ...request, sessionId: await createSession(alice) })).toBe(true);
+
+  const reclaimed = await withDatabaseActor(runtime, alice, (client) => client.query(
+    'SELECT status, conversation_id, lease_expires_at > clock_timestamp() AS live FROM app.claim_assistant_run($1, $2)',
+    [household, request.runId],
+  ));
+  expect(reclaimed.rows).toEqual([{ status: 'acquired', conversation_id: conversationId, live: true }]);
+  const rejected = await service().resume(alice, household, sessionId, attempt);
+  expect(await assistantMovements(household)).toEqual([]);
+  expect(rejected).toContain('n’a pas été appliquée');
+  await withDatabaseActor(runtime, alice, async (client) => {
+    expect(await repository.readInTransaction(client, request)).toBeNull();
+    expect(await repository.prepareInTransaction(client, request, { blocked: true })).toBeNull();
+    expect(await repository.receiptInTransaction(client, request, 'Modification enregistrée.')).toBe(false);
+  });
+  expect(await repository.complete({ ...request, assistantMessage: 'Modification enregistrée.', items: [] })).toBe(false);
+  expect((await bootstrap.query(`SELECT stream_discarded, receipt, final_answer FROM app.assistant_request_journal
+    WHERE request_id = $1`, [request.requestId])).rows)
+    .toEqual([{ stream_discarded: true, receipt: null, final_answer: null }]);
+
+  await release(request.runId);
+  const fresh = { ...request, requestId: randomUUID(), runId: randomUUID() };
+  expect(await repository.claim(fresh)).toMatchObject({ status: 'acquired' });
+  const receipt = await service().perform(alice, household, sessionId, [add], { ...run, runId: fresh.runId, recovery: fresh });
+  expect(receipt).toContain('enregistrée');
+  expect(await repository.complete({ ...fresh, assistantMessage: receipt, items: [] })).toBe(true);
+  expect(await assistantMovements(household)).toMatchObject([{ operation: 'ADD' }]);
+});
+
+it('cannot replay an abandoned mutation after rolling back to AST-005', async () => {
+  const { household, sessionId, add, service, run } = await stockClarificationFixture();
+  const { PostgresAssistantRecovery } = await import(
+    new URL('../dist/assistant/infrastructure/postgres-assistant-recovery.js', import.meta.url).href
+  ) as typeof import('../src/assistant/infrastructure/postgres-assistant-recovery.js');
+  const { Migration20261201001600 } = await import('../database/household-migrations/Migration20261201001600.ts');
+  const repository = new PostgresAssistantRecovery(runtime);
+  const { conversationId } = run;
+  assert(conversationId);
+  const identity = (): AssistantRecoveryRequest => ({
+    actor: alice, householdId: household, sessionId, conversationId, requestId: randomUUID(), runId: randomUUID(),
+    message: 'Ajoute 1 portion de fraises dans tiroir 3',
+  });
+  const attempt = (request: AssistantRecoveryRequest): AssistantMutationRun => ({ ...run, runId: request.runId, recovery: request });
+  const release = (runId: string) => withDatabaseActor(runtime, alice, (client) => client.query(
+    'SELECT app.release_assistant_run($1, $2, $3)', [household, conversationId, runId],
+  ));
+  const replacementSession = await createSession(alice);
+  const discard = (request: AssistantRecoveryRequest) => repository.discard({ ...request, sessionId: replacementSession });
+  const interruptedPool = {
+    connect: async () => {
+      const client = await runtime.connect();
+      return {
+        release: client.release.bind(client),
+        query: (sql: string, values?: unknown[]) => {
+          if (sql.includes('app.record_assistant_recovery_receipt')) throw new Error('Interrupted before stock commit');
+          return client.query(sql, values);
+        },
+      };
+    },
+  } as unknown as Pool;
+  const freeze = async (request: AssistantRecoveryRequest) => {
+    await expect(service(interruptedPool).perform(alice, household, sessionId, [add], attempt(request)))
+      .rejects.toThrow('Interrupted before stock commit');
+    const journal = await withDatabaseActor(runtime, alice, (client) => repository.readInTransaction(client, request));
+    expect(journal).toMatchObject({ plan: { value: { effect: { type: 'STOCK', mode: 'APPLY' } } }, receipt: null });
+  };
+  await release(run.runId);
+  const committed = identity();
+  expect(await repository.start(committed)).toMatchObject({ status: 'acquired' });
+  const retainedReceipt = await service().perform(alice, household, sessionId, [add], attempt(committed));
+  expect(retainedReceipt).toContain('enregistrée');
+  expect(await discard(committed)).toBe(true);
+
+  const legitimate = identity();
+  expect(await repository.claim(legitimate)).toMatchObject({ status: 'acquired' });
+  await freeze(legitimate);
+  await release(legitimate.runId);
+  const abandoned = identity();
+  expect(await repository.start(abandoned)).toMatchObject({ status: 'acquired' });
+  await freeze(abandoned);
+  expect(await discard(abandoned)).toBe(true);
+  const movements = await assistantMovements(household);
+  expect(movements).toMatchObject([{ operation: 'ADD' }]);
+
+  await using orm = await MikroORM.init({
+    ...migrationConnection, user: 'congelator_migrator', dbName: 'congelator',
+    entities: [], discovery: { warnWhenNoEntities: false }, extensions: [Migrator],
+    migrations: {
+      tableName: 'poc_migrations.household_migrations', migrationsList: [Migration20261201001600],
+      disableForeignKeys: false, transactional: true, snapshot: false,
+    },
+  });
+  const legacyClaim = (request: AssistantRecoveryRequest, message: string | null = null) =>
+    withDatabaseActor(runtime, alice, async (client) => {
+      const { rows: [{ result }] } = await client.query<{ result: AssistantRecoveryResume }>(
+        'SELECT app.claim_assistant_recovery($1, $2, $3, $4, $5) AS result',
+        [household, conversationId, request.requestId, request.runId, message],
+      );
+      return result;
+    });
+  try {
+    expect(await orm.migrator.down({ migrations: [Migration20261201001600.name] }))
+      .toMatchObject([{ name: Migration20261201001600.name }]);
+    const replay = { ...abandoned, runId: randomUUID() };
+    const result = await legacyClaim(replay);
+    if (result.status === 'acquired') await service().resume(alice, household, sessionId, attempt(replay));
+    expect(await assistantMovements(household)).toEqual(movements);
+    expect(result).toEqual({ status: 'completed', answer: 'Cette demande a été abandonnée avant son exécution.' });
+    expect(await legacyClaim({ ...abandoned, runId: randomUUID() }, abandoned.message)).toEqual(result);
+    expect(await legacyClaim({ ...abandoned, runId: randomUUID() }, 'Un autre message')).toEqual({ status: 'conflict' });
+    expect(await legacyClaim({ ...committed, runId: randomUUID() })).toEqual({ status: 'completed', answer: retainedReceipt });
+    expect((await bootstrap.query(`SELECT assistant_message FROM app.assistant_conversation_turn
+      WHERE conversation_id = $1 ORDER BY sequence`, [conversationId])).rows).toEqual([{ assistant_message: retainedReceipt }]);
+
+    const ordinary = { ...legitimate, runId: randomUUID() };
+    expect(await legacyClaim(ordinary)).toMatchObject({ status: 'acquired', journal: { plan: expect.any(Object), receipt: null } });
+    const receipt = await service().resume(alice, household, sessionId, attempt(ordinary));
+    expect(receipt).toContain('enregistrée');
+    expect(await repository.complete({ ...ordinary, assistantMessage: receipt, items: [] })).toBe(true);
+    expect(await assistantMovements(household)).toMatchObject([{ operation: 'ADD' }, { operation: 'ADD' }]);
+  } finally {
+    expect(await migrateHouseholds(migrationConnection)).toMatchObject([{ name: Migration20261201001600.name }]);
+  }
+});
 
 it('revalidates a frozen clarification reminder after a different request closes it', async () => {
   const { household, sessionId, add, consume, service, run } = await stockClarificationFixture();

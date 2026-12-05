@@ -25,18 +25,20 @@ export function createInventoryAssistant(model: string | Model, apiKey?: string)
     toolUseBehavior: 'stop_on_first_tool',
   });
   return {
-    async propose(message, runSignal) {
+    async propose(message, runSignal, reportUsage) {
       try {
         runSignal?.throwIfAborted();
-        const { finalOutput } = await runner.run(configureAgent('proposal'), message, {
+        const { finalOutput, state } = await runner.run(configureAgent('proposal'), message, {
           maxTurns: 1, signal: runSignal ?? AbortSignal.timeout(60_000),
         });
+        const { inputTokens, outputTokens } = state.usage;
+        await reportUsage?.({ inputTokens, outputTokens });
         return typeof finalOutput === 'string' ? finalOutput : undefined;
       } catch {
         throw new Error('Assistant provider unavailable');
       }
     },
-    async consult(message, readInventory, history, runSignal) {
+    async consult(message, readInventory, history, runSignal, reportUsage) {
       let inventoryError: unknown;
       const inventoryTool = tool({
         name: 'consulter_stock',
@@ -85,10 +87,12 @@ export function createInventoryAssistant(model: string | Model, apiKey?: string)
       const agent = configureAgent('read', [inventoryTool, productTool, freezerTool, historyTool]);
       try {
         runSignal?.throwIfAborted();
-        await runner.run(agent, message, {
+        const { state } = await runner.run(agent, message, {
           maxTurns: 1, signal: runSignal ?? AbortSignal.timeout(60_000),
           ...(history === undefined ? {} : { session: history as Session }),
         });
+        const { inputTokens, outputTokens } = state.usage;
+        await reportUsage?.({ inputTokens, outputTokens });
       } catch {
         if (inventoryError instanceof AssistantUnavailable) throw inventoryError;
         throw new Error('Assistant provider unavailable');

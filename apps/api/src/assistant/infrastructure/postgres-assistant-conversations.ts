@@ -121,8 +121,8 @@ export class PostgresAssistantConversations implements AssistantConversationStor
 
   list(actor: string, householdId: string): Promise<AssistantTranscriptMessage[] | null> {
     return withDatabaseActor(this.pool, actor, async (client) => {
-      const { rows } = await client.query<{ user_message: string; assistant_message: string }>(`
-        SELECT turn.user_message, turn.assistant_message
+      const { rows } = await client.query<{ user_message: string; assistant_message: string; request_id: string | null }>(`
+        SELECT turn.user_message, turn.assistant_message, turn.request_id
         FROM app.assistant_conversation AS conversation
         JOIN app.assistant_conversation_turn AS turn ON turn.conversation_id = conversation.id
         WHERE conversation.household_id = $1
@@ -133,9 +133,9 @@ export class PostgresAssistantConversations implements AssistantConversationStor
         'SELECT 1 FROM app.membership WHERE household_id = $1', [householdId],
       );
       if (!rowCount) return null;
-      return rows.flatMap(({ user_message, assistant_message }) => [
+      return rows.flatMap(({ user_message, assistant_message, request_id }) => [
         { role: 'user' as const, text: user_message },
-        { role: 'assistant' as const, text: assistant_message },
+        { role: 'assistant' as const, text: assistant_message, ...(request_id && { requestId: request_id }) },
       ]);
     });
   }
