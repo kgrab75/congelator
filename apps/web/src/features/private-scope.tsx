@@ -63,7 +63,7 @@ export function useHouseholdActions(householdId: string) {
     ]);
   }
 
-  async function run<T>(operation: Operation<T>, revalidate = true) {
+  async function run<T>(operation: Operation<T>, revalidate = true, ignoreNotFound = false) {
     try {
       const data = await result(operation(privateOptions(scope, abort.signal)));
       signal.throwIfAborted();
@@ -73,7 +73,7 @@ export function useHouseholdActions(householdId: string) {
     } catch (error) {
       if (!signal.aborted && error instanceof RequestError) {
         if (error.status === 401) await scope.refreshSession();
-        if (error.status === 403 || error.status === 404) await refresh();
+        if (error.status === 403 || (error.status === 404 && !ignoreNotFound)) await refresh();
       }
       throw error;
     }

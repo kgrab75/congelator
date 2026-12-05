@@ -50,12 +50,13 @@ const remainingIntent = z.object({
 }).strict().refine(({ references, sourceEquivalenceVersion }) => (
   (references?.source !== undefined) === (sourceEquivalenceVersion !== undefined)
 ));
-const progress = z.object({
+export const clarificationProgressSchema = z.object({
   remaining: z.array(remainingIntent).max(50),
   applied: z.array(z.object({ slot, lotId: uuid, commandId: uuid }).strict()).max(50),
   pendingActionId: uuid.optional(),
   pendingDescription: z.string().min(1).max(7000).optional(),
 }).strict();
+const progress = clarificationProgressSchema;
 const stored = z.object({ id: uuid, revision: z.number().int().positive(), state: z.enum(['OPEN', 'CLOSED']), progress }).strict();
 
 export type ClarificationProgress = z.input<typeof progress>;

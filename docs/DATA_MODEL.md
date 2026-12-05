@@ -21,6 +21,7 @@ Références : PRODUCT, TA-003 à TA-006, TA-008. Les champs et contraintes ci-d
 | ConversationItem / Message | conversationId, sequence, role/type, payload, timestamp ; décider modèle unique ou projection |
 | AssistantRun / ToolExecution | runId, actor scope, state, model/prompt version, idempotency, result, usage |
 | PendingAction | id, owner scope, immutable validated payload, state, expiresAt, expected version |
+| AssistantRequestJournal | actor, request ID, conversation generation, message digest, attempt fence, frozen plan, receipt and final answer |
 | Preference / Habit | scope user/household, type, value, provenance, consent si pertinent |
 | Notification / Delivery | householdId, userId, source, channel, state, dedupeKey, scheduledAt |
 | Recipe / Favorite | scope, ingredients, instructions, provenance, userId selon visibilité |
@@ -134,3 +135,7 @@ Grant the role directly to each trusted individual operator login using `GRANT c
 - `app.merge_global_products(duplicate_id, canonical_id, source)`.
 
 Brand and barcode may be null; names and sources are required. The correction and merge functions return `false` if the requested operation cannot be applied. Inspect `app.global_product` and `app.global_product_provenance` to verify the result, then `RESET ROLE`. No credentials or real catalog data belong in the repository. This procedure does not authorize applying migrations or role changes to a live environment.
+
+## AST-005 assistant request recovery
+
+A conversation-scoped request journal binds an actor-wide request ID to one conversation generation and one message digest. Its request text is retained only until the turn is completed; the plan and receipt are retained with the conversation and deleted with it. An attempt fence prevents a stale run from completing or applying a frozen plan. A five-minute plan expiry applies only before execution; a committed receipt remains recoverable. The stock mutation, audit, command records, clarification progress and receipt are atomic. Recovery rechecks the current actor, household, session and membership, and never treats an absent stock-command row as proof of a failed mutation.

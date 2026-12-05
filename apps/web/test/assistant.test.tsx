@@ -3,17 +3,29 @@ import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/reac
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 vi.mock('../src/api/generated', () => ({
   getAssistantConversation: vi.fn(),
   deleteAssistantConversation: vi.fn(),
+  deleteAssistantConversationGeneration: vi.fn(),
   askAssistant: vi.fn(),
+  initializeAssistantConversation: vi.fn(),
+  getAssistantRequest: vi.fn(),
+  resumeAssistantRequest: vi.fn(),
 }));
 
 import * as api from '../src/api/generated';
+import { RequestError } from '../src/api/request';
 import { AssistantConversation } from '../src/features/assistant';
-import type { useHouseholdActions } from '../src/features/private-scope';
+import { clearPendingRequest, loadPendingRequest, savePendingRequest } from '../src/features/assistant-recovery';
+import { PrivateWorkspace, useHouseholdActions } from '../src/features/private-scope';
+
+beforeEach(() => {
+  sessionStorage.clear();
+  vi.mocked(api.initializeAssistantConversation).mockResolvedValue({ data: { conversationId: '00000000-0000-4000-8000-000000000001' }, status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'pending' }, status: 200 } as never);
+});
 
 afterEach(() => {
   cleanup();
@@ -101,6 +113,10 @@ it.each(['deleted', 'already loaded', 'stale read'] as const)(
     }) as never);
     vi.mocked(api.askAssistant).mockReturnValue(delayedSend as never);
     vi.mocked(api.deleteAssistantConversation).mockImplementation(async () => {
+      serverTranscript = [];
+      return { data: undefined, status: 204 } as never;
+    });
+    vi.mocked(api.deleteAssistantConversationGeneration).mockImplementation(async () => {
       serverTranscript = [];
       return { data: undefined, status: 204 } as never;
     });
@@ -213,7 +229,7 @@ it('offers a confirmation button bound to the exact server action', async () => 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
   await user.click(await screen.findByRole('button', { name: 'Confirmer l’action' }));
-  await waitFor(() => expect(api.askAssistant).toHaveBeenCalledWith(householdId, { message: `confirme ${actionId}` }, expect.anything()));
+  await waitFor(() => expect(api.askAssistant).toHaveBeenCalledWith(householdId, expect.objectContaining({ message: `confirme ${actionId}`, requestId: expect.any(String) }), expect.anything()));
 });
 
 it('prepares a clarification without asking the user to type its identifier', async () => {
@@ -237,9 +253,9 @@ it('prepares a clarification without asking the user to type its identifier', as
   expect(input.value).toBe('');
   await user.type(input, 'consomme 1 portion de soupe dans tiroir haut');
   await user.click(screen.getByRole('button', { name: 'Envoyer' }));
-  await waitFor(() => expect(api.askAssistant).toHaveBeenCalledWith(householdId, {
-    message: `précise ${clarificationId} 2 : consomme 1 portion de soupe dans tiroir haut`,
-  }, expect.anything()));
+  await waitFor(() => expect(api.askAssistant).toHaveBeenCalledWith(householdId, expect.objectContaining({
+    message: `précise ${clarificationId} 2 : consomme 1 portion de soupe dans tiroir haut`, requestId: expect.any(String),
+  }), expect.anything()));
 });
 
 it('clears a selected clarification when the conversation is deleted', async () => {
@@ -265,5 +281,302 @@ it('clears a selected clarification when the conversation is deleted', async () 
   await waitFor(() => expect(api.deleteAssistantConversation).toHaveBeenCalledOnce());
   await user.type(screen.getByLabelText('Votre question'), 'Que reste-t-il ?');
   await user.click(screen.getByRole('button', { name: 'Envoyer' }));
-  await waitFor(() => expect(api.askAssistant).toHaveBeenCalledWith(householdId, { message: 'Que reste-t-il ?' }, expect.anything()));
+  await waitFor(() => expect(api.askAssistant).toHaveBeenCalledWith(householdId, expect.objectContaining({ message: 'Que reste-t-il ?', requestId: expect.any(String) }), expect.anything()));
+});
+
+
+it('recovers a lost reply using the same opaque request after a reload', async () => {
+  const user = userEvent.setup();
+  const householdId = 'household-recovery';
+  const signal = new AbortController().signal;
+  const actions = {
+    user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', householdId],
+    refreshSession: vi.fn(async () => undefined),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.askAssistant).mockRejectedValue(new Error('network lost'));
+  vi.mocked(api.resumeAssistantRequest).mockResolvedValue({ data: { message: 'Enregistrée.' }, status: 200 } as never);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const view = render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  const input = await screen.findByLabelText('Votre question') as HTMLTextAreaElement;
+  await waitFor(() => expect(input.disabled).toBe(false));
+  await user.type(input, 'Ajoute 1 portion de soupe dans tiroir haut');
+  await user.click(screen.getByRole('button', { name: 'Envoyer' }));
+  await waitFor(() => expect(api.askAssistant).toHaveBeenCalledOnce());
+  const submitted = vi.mocked(api.askAssistant).mock.calls[0][1];
+  expect(submitted.requestId).toBeTruthy();
+  expect(submitted.conversationId).toBe('00000000-0000-4000-8000-000000000001');
+  expect(Object.values(sessionStorage).join(' ')).not.toContain('soupe');
+  view.unmount();
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  await user.click(await screen.findByRole('button', { name: 'Reprendre la demande' }));
+  await waitFor(() => expect(api.resumeAssistantRequest).toHaveBeenCalledWith(householdId, {
+    conversationId: submitted.conversationId, requestId: submitted.requestId,
+  }, expect.anything()));
+  expect(api.askAssistant).toHaveBeenCalledOnce();
+});
+
+
+it('refreshes the private inventory after discovering an already completed request', async () => {
+  const householdId = 'household-recovery';
+  const scope = { actor: 'actor-1', household: householdId };
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  savePendingRequest(sessionStorage, scope, identity);
+  const signal = new AbortController().signal;
+  const actions = { user: { id: scope.actor }, signal, queryKey: ['household', scope.actor, householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'completed', answer: 'Enregistrée.' }, status: 200 } as never);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const stock = ['inventory', scope.actor, householdId, 'stock'];
+  client.setQueryData(stock, ['old stock']);
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  await waitFor(() => expect(client.getQueryState(stock)?.isInvalidated).toBe(true));
+  expect(loadPendingRequest(sessionStorage, scope)).toBeNull();
+});
+
+it('refreshes an early unknown status after a lost response and allows safe recovery', async () => {
+  const user = userEvent.setup();
+  const householdId = 'household-recovery';
+  const signal = new AbortController().signal;
+  const actions = { user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  let rejectSend!: (error: Error) => void;
+  const failed = new Promise<never>((_, reject) => { rejectSend = reject; });
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockResolvedValueOnce({ data: { status: 'unknown' }, status: 200 } as never)
+    .mockResolvedValue({ data: { status: 'pending' }, status: 200 } as never);
+  vi.mocked(api.askAssistant).mockReturnValue(failed as never);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  const input = await screen.findByLabelText('Votre question') as HTMLTextAreaElement;
+  await waitFor(() => expect(input.disabled).toBe(false));
+  await user.type(input, 'Ajoute 1 portion de soupe dans tiroir haut');
+  await user.click(screen.getByRole('button', { name: 'Envoyer' }));
+  await waitFor(() => expect(api.getAssistantRequest).toHaveBeenCalledOnce());
+  rejectSend(new TypeError('network lost'));
+  expect(await screen.findByRole('button', { name: 'Reprendre la demande' })).toBeTruthy();
+  expect(api.getAssistantRequest).toHaveBeenCalledTimes(2);
+});
+
+it('allows retrying a failed recovery-status lookup without losing the request identity', async () => {
+  const user = userEvent.setup();
+  const householdId = 'household-recovery';
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  savePendingRequest(sessionStorage, { actor: 'actor-1', household: householdId }, identity);
+  const signal = new AbortController().signal;
+  const actions = { user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockRejectedValueOnce(new TypeError('network lost'))
+    .mockResolvedValue({ data: { status: 'pending' }, status: 200 } as never);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  await user.click(await screen.findByRole('button', { name: 'Vérifier la demande' }));
+  expect(await screen.findByRole('button', { name: 'Reprendre la demande' })).toBeTruthy();
+  expect(loadPendingRequest(sessionStorage, { actor: 'actor-1', household: householdId })).toEqual(identity);
+});
+
+
+it.each([true, false])('only discards a stale recovery after checking its generation (replaced: %s)', async (replaced) => {
+  const user = userEvent.setup();
+  const householdId = 'household-recovery';
+  const scope = { actor: 'actor-1', household: householdId };
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  savePendingRequest(sessionStorage, scope, identity);
+  const signal = new AbortController().signal;
+  const actions = { user: { id: scope.actor }, signal, queryKey: ['household', scope.actor, householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [{ role: 'assistant', text: 'Nouvelle conversation' }], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockRejectedValue(new RequestError(404));
+  vi.mocked(api.initializeAssistantConversation).mockResolvedValue({ data: { conversationId: replaced
+    ? '00000000-0000-4000-8000-000000000003' : identity.conversationId }, status: 200 } as never);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  await user.click(await screen.findByRole('button', { name: 'Abandonner cette reprise' }));
+  await waitFor(() => expect(api.initializeAssistantConversation).toHaveBeenCalledOnce());
+  await waitFor(() => expect(loadPendingRequest(sessionStorage, scope)).toEqual(replaced ? null : identity));
+  expect(screen.getByText('Nouvelle conversation')).toBeTruthy();
+  expect(api.deleteAssistantConversation).not.toHaveBeenCalled();
+});
+
+it('targets the pending generation when deleting a conversation from a stale tab', async () => {
+  const user = userEvent.setup();
+  const householdId = 'household-recovery';
+  const scope = { actor: 'actor-1', household: householdId };
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  savePendingRequest(sessionStorage, scope, identity);
+  const signal = new AbortController().signal;
+  const actions = { user: { id: scope.actor }, signal, queryKey: ['household', scope.actor, householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [{ role: 'assistant', text: 'Nouvelle conversation' }], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockRejectedValue(new RequestError(404));
+  vi.mocked(api.deleteAssistantConversationGeneration).mockResolvedValue({ data: undefined, status: 404 } as never);
+  vi.stubGlobal('confirm', vi.fn(() => true));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  await user.click(await screen.findByRole('button', { name: 'Supprimer la conversation' }));
+  await waitFor(() => expect(api.deleteAssistantConversationGeneration).toHaveBeenCalledWith(householdId, identity.conversationId, expect.anything()));
+  expect(api.deleteAssistantConversation).not.toHaveBeenCalled();
+  expect(loadPendingRequest(sessionStorage, scope)).toEqual(identity);
+  expect(screen.getByText('Nouvelle conversation')).toBeTruthy();
+});
+
+it('replaces an in-flight stale transcript before clearing a completed recovery', async () => {
+  const householdId = 'household-recovery';
+  const scope = { actor: 'actor-1', household: householdId };
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  savePendingRequest(sessionStorage, scope, identity);
+  const signal = new AbortController().signal;
+  const actions = { user: { id: scope.actor }, signal, queryKey: ['household', scope.actor, householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  let finishOld!: (value: { data: never[]; status: number }) => void;
+  const old = new Promise<{ data: never[]; status: number }>((resolve) => { finishOld = resolve; });
+  vi.mocked(api.getAssistantConversation).mockReturnValueOnce(old as never)
+    .mockResolvedValue({ data: [{ role: 'assistant', text: 'Mutation enregistrée' }], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'completed', answer: 'Mutation enregistrée' }, status: 200 } as never);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  await waitFor(() => expect(api.getAssistantConversation).toHaveBeenCalledTimes(2));
+  finishOld({ data: [], status: 200 });
+  expect(await screen.findByText('Mutation enregistrée')).toBeTruthy();
+  await waitFor(() => expect(loadPendingRequest(sessionStorage, scope)).toBeNull());
+});
+
+it('keeps a completed recovery until its fresh transcript can be loaded', async () => {
+  const user = userEvent.setup();
+  const householdId = 'household-recovery';
+  const scope = { actor: 'actor-1', household: householdId };
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  savePendingRequest(sessionStorage, scope, identity);
+  const signal = new AbortController().signal;
+  const actions = { user: { id: scope.actor }, signal, queryKey: ['household', scope.actor, householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  const old = new Promise<never>(() => undefined);
+  vi.mocked(api.getAssistantConversation).mockReturnValueOnce(old as never).mockRejectedValueOnce(new TypeError('network lost'))
+    .mockResolvedValue({ data: [{ role: 'assistant', text: 'Mutation enregistrée' }], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'completed', answer: 'Mutation enregistrée' }, status: 200 } as never);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  const retry = await screen.findByRole('button', { name: 'Vérifier la demande' });
+  expect(loadPendingRequest(sessionStorage, scope)).toEqual(identity);
+  await user.click(retry);
+  expect(await screen.findByText('Mutation enregistrée')).toBeTruthy();
+  await waitFor(() => expect(loadPendingRequest(sessionStorage, scope)).toBeNull());
+});
+
+it.each(['send', 'resume'] as const)('retains the recovery after a successful %s when transcript refresh fails', async (operation) => {
+  const user = userEvent.setup();
+  const householdId = 'household-recovery';
+  const scope = { actor: 'actor-1', household: householdId };
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  if (operation === 'resume') savePendingRequest(sessionStorage, scope, identity);
+  const signal = new AbortController().signal;
+  const actions = { user: { id: scope.actor }, signal, queryKey: ['household', scope.actor, householdId], refreshSession: vi.fn(),
+    async run<T>(request: (options: RequestInit) => Promise<{ data: T; status: number }>) { return (await request({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValueOnce({ data: [], status: 200 } as never)
+    .mockRejectedValue(new TypeError('network lost'));
+  vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'pending' }, status: 200 } as never);
+  const complete = async () => {
+    vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'completed' }, status: 200 } as never);
+    return { data: { message: 'Enregistrée' }, status: 200 } as never;
+  };
+  vi.mocked(api.askAssistant).mockImplementation(complete);
+  vi.mocked(api.resumeAssistantRequest).mockImplementation(complete);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  if (operation === 'send') {
+    const input = await screen.findByLabelText('Votre question');
+    await waitFor(() => expect((input as HTMLTextAreaElement).disabled).toBe(false));
+    await user.type(input, 'Ajoute une portion');
+    await user.click(screen.getByRole('button', { name: 'Envoyer' }));
+  } else {
+    await user.click(await screen.findByRole('button', { name: 'Reprendre la demande' }));
+  }
+  await waitFor(() => expect(vi.mocked(api.getAssistantConversation).mock.calls.length).toBeGreaterThanOrEqual(3));
+  await waitFor(() => expect(loadPendingRequest(sessionStorage, scope)).not.toBeNull());
+  expect((screen.getByLabelText('Votre question') as HTMLTextAreaElement).disabled).toBe(true);
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [{ role: 'assistant', text: 'Mutation enregistrée' }], status: 200 } as never);
+  await user.click(await screen.findByRole('button', { name: 'Vérifier la demande' }));
+  expect(await screen.findByText('Mutation enregistrée')).toBeTruthy();
+  await waitFor(() => expect(loadPendingRequest(sessionStorage, scope)).toBeNull());
+});
+
+
+it('keeps a replacement request and transcript when an earlier deletion response arrives', async () => {
+  const user = userEvent.setup();
+  const householdId = 'household-recovery';
+  const scope = { actor: 'actor-1', household: householdId };
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000003', requestId: '00000000-0000-4000-8000-000000000004' };
+  let finishDelete!: (response: { data: undefined; status: number }) => void;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [{ role: 'assistant', text: 'Ancien message' }], status: 200 } as never);
+  vi.mocked(api.deleteAssistantConversation).mockReturnValue(new Promise((resolve) => { finishDelete = resolve; }) as never);
+  vi.stubGlobal('confirm', vi.fn(() => true));
+  const signal = new AbortController().signal;
+  const actions = { user: { id: scope.actor }, signal, queryKey: ['household', scope.actor, householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const key = [...actions.queryKey, 'assistant-conversation'];
+  const view = render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  await user.click(await screen.findByRole('button', { name: 'Supprimer la conversation' }));
+  await waitFor(() => expect(api.deleteAssistantConversation).toHaveBeenCalledOnce());
+  view.unmount();
+  savePendingRequest(sessionStorage, scope, identity);
+  client.setQueryData(key, [{ role: 'assistant', text: 'Nouvelle conversation' }]);
+  await act(async () => { finishDelete({ data: undefined, status: 204 }); });
+  expect(loadPendingRequest(sessionStorage, scope)).toEqual(identity);
+  expect(client.getQueryData(key)).toEqual([{ role: 'assistant', text: 'Nouvelle conversation' }]);
+});
+
+it('shows stale recovery controls after a status 404 through real household actions', async () => {
+  const householdId = 'household-recovery';
+  const scope = { actor: 'actor-1', household: householdId };
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  savePendingRequest(sessionStorage, scope, identity);
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockRejectedValue(new RequestError(404));
+  function Fixture() {
+    const actions = useHouseholdActions(householdId);
+    return <AssistantConversation householdId={householdId} actions={actions} />;
+  }
+  render(<PrivateWorkspace user={{ id: scope.actor } as never} refreshSession={async () => undefined}><Fixture /></PrivateWorkspace>);
+  expect(await screen.findByRole('button', { name: 'Abandonner cette reprise' })).toBeTruthy();
+  expect(loadPendingRequest(sessionStorage, scope)).toEqual(identity);
+});
+
+
+it('keeps a replacement request when an earlier discard response arrives', async () => {
+  const user = userEvent.setup();
+  const householdId = 'household-recovery';
+  const scope = { actor: 'actor-1', household: householdId };
+  const old = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  const replacement = { conversationId: '00000000-0000-4000-8000-000000000003', requestId: '00000000-0000-4000-8000-000000000004' };
+  savePendingRequest(sessionStorage, scope, old);
+  let finishDiscard!: (value: { data: { conversationId: string }; status: number }) => void;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockRejectedValue(new RequestError(404));
+  vi.mocked(api.initializeAssistantConversation).mockReturnValue(new Promise((resolve) => { finishDiscard = resolve; }) as never);
+  const signal = new AbortController().signal;
+  const actions = { user: { id: scope.actor }, signal, queryKey: ['household', scope.actor, householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const view = render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  await user.click(await screen.findByRole('button', { name: 'Abandonner cette reprise' }));
+  await waitFor(() => expect(api.initializeAssistantConversation).toHaveBeenCalledOnce());
+  view.unmount();
+  clearPendingRequest(sessionStorage, scope);
+  savePendingRequest(sessionStorage, scope, replacement);
+  await act(async () => { finishDiscard({ data: { conversationId: replacement.conversationId }, status: 200 }); });
+  expect(loadPendingRequest(sessionStorage, scope)).toEqual(replacement);
 });

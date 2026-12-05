@@ -1,16 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { z } from 'zod';
 import { lockActiveSession } from '../../auth/infrastructure/active-session.js';
 import { AssistantUnavailable } from '../application/assistant.js';
 import type { AssistantMutationRun, AssistantMutations } from '../application/assistant.js';
 import type { ExplicitInventoryIntent, InventoryReference } from '../application/explicit-intent.js';
 import { acceptsClarification, matchesStockReferences, planRemainingStockActions, planStockActions, positionLabel } from '../application/plan-stock-action.js';
 import type { ClarificationField, PlannedStockResult, ResolvedIntent, StockSnapshot } from '../application/plan-stock-action.js';
-import { actionSignature, readClarification, saveClarification } from './postgres-assistant-clarifications.js';
+import { actionSignature, clarificationProgressSchema, readClarification, saveClarification } from './postgres-assistant-clarifications.js';
 import type { Clarification, ClarificationProgress } from './postgres-assistant-clarifications.js';
 import { PostgresAssistantInventory } from './postgres-assistant-inventory.js';
-import { PostgresPendingActions, RollbackPending } from './postgres-pending-actions.js';
-import type { PendingActionOutcome, PendingActionPlan } from './postgres-pending-actions.js';
+import { PostgresAssistantRecovery } from './postgres-assistant-recovery.js';
+import { pendingActionDraftSchema, PostgresPendingActions, RollbackPending, stockRevisionsSchema } from './postgres-pending-actions.js';
+import type { LotRevision, PendingActionOutcome } from './postgres-pending-actions.js';
 
 const conflict = 'La modification demandée n’a pas été appliquée car le stock ou la demande a changé.';
 const questionLabels: Record<ClarificationField, string> = {
@@ -107,6 +109,32 @@ function activePrompt({ id, progress, hasAmbiguousStoredReferences }: Clarificat
 
 type Scope = { client: PoolClient; actor: string; householdId: string; assertRun: () => Promise<void> };
 
+const uuid = z.uuid();
+const clarificationBindingSchema = z.strictObject({ id: uuid, revision: z.number().int().positive() });
+const clarificationDraftSchema = clarificationBindingSchema.extend({
+  revision: z.number().int().nonnegative(),
+  progress: clarificationProgressSchema,
+});
+const current = clarificationBindingSchema.nullable();
+const effectSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('REPLY'), answer: z.string().min(1) }),
+  z.strictObject({ type: z.literal('REMIND'), current: clarificationBindingSchema, notice: z.string() }),
+  z.strictObject({ type: z.literal('CLARIFY'), current, draft: clarificationDraftSchema, revisions: stockRevisionsSchema }),
+  z.strictObject({
+    type: z.literal('STOCK'), current, mode: z.enum(['PREPARE', 'APPLY']),
+    pending: pendingActionDraftSchema, slots: z.array(z.number().int().min(1).max(50)).min(1).max(50),
+    clarification: clarificationDraftSchema.nullable(), revisions: stockRevisionsSchema,
+  }),
+  z.strictObject({ type: z.literal('CONFIRM'), current, actionId: uuid }),
+  z.strictObject({ type: z.literal('CANCEL'), current, actionId: uuid }),
+]);
+const recoveryPlanSchema = z.strictObject({ version: z.literal(1), effect: effectSchema });
+type Effect = z.output<typeof effectSchema>;
+
+const reply = (answer: string): Effect => ({ type: 'REPLY', answer });
+const remind = ({ id, revision }: Clarification, notice = ''): Effect => ({ type: 'REMIND', current: { id, revision }, notice });
+const bind = (value: Clarification | null) => value && { id: value.id, revision: value.revision };
+
 function assertDeadline(run: AssistantMutationRun) {
   if (run.signal.aborted || !Number.isFinite(run.deadline) || performance.now() >= run.deadline) {
     throw new RollbackPending('unavailable');
@@ -116,16 +144,18 @@ function assertDeadline(run: AssistantMutationRun) {
 export class PostgresAssistantMutations implements AssistantMutations {
   private readonly reads: PostgresAssistantInventory;
   private readonly pending: PostgresPendingActions;
+  private readonly recovery: PostgresAssistantRecovery;
   constructor(pool: Pool) {
     this.reads = new PostgresAssistantInventory(pool);
     this.pending = new PostgresPendingActions(pool);
+    this.recovery = new PostgresAssistantRecovery(pool);
   }
 
-  private async inScope(
-    actor: string, householdId: string, sessionId: string, run: AssistantMutationRun, work: (scope: Scope) => Promise<string>,
+  private async inScope<T>(
+    actor: string, householdId: string, sessionId: string, run: AssistantMutationRun, work: (scope: Scope) => Promise<T>,
   ) {
     if (!run?.conversationId) throw new AssistantUnavailable();
-    const result = await this.pending.withActionScope(actor, householdId, sessionId, run.deadline, async (client) => {
+    return this.pending.withActionScope(actor, householdId, sessionId, run.deadline, async (client) => {
       const assertRun = async () => {
         assertDeadline(run);
         // Claim, release and deletion all take the household lock held by this transaction.
@@ -144,9 +174,67 @@ export class PostgresAssistantMutations implements AssistantMutations {
       assertDeadline(run);
       return answer;
     });
-    if (typeof result === 'string') return result;
-    if (result.status === 'unavailable') throw new AssistantUnavailable();
-    return conflict;
+  }
+
+  private async execute(
+    actor: string, householdId: string, sessionId: string, run: AssistantMutationRun, draft?: (scope: Scope) => Promise<Effect>,
+  ): Promise<string> {
+    const recovery = run.recovery;
+    const inScope = <T>(work: (scope: Scope) => Promise<T>) => this.inScope(actor, householdId, sessionId, run, work);
+    const answer = (result: string | { status: 'unavailable' | 'conflict' }) => {
+      if (typeof result === 'string') return result;
+      if (result.status === 'unavailable') throw new AssistantUnavailable();
+      return conflict;
+    };
+    if (!recovery) {
+      if (!draft) throw new AssistantUnavailable();
+      return answer(await inScope(async (scope) => this.applyEffect(scope, await draft(scope))));
+    }
+    if (recovery.actor !== actor || recovery.householdId !== householdId || recovery.sessionId !== sessionId
+      || recovery.conversationId !== run.conversationId || recovery.runId !== run.runId) throw new AssistantUnavailable();
+
+    // The first transaction freezes the complete plan and leaves stock and clarification untouched.
+    const prepared = await inScope(async (scope) => {
+      const { client } = scope;
+      const journal = await this.recovery.readInTransaction(client, recovery);
+      if (!journal) throw new RollbackPending('conflict');
+      if (journal.receipt !== null || journal.plan !== null) return journal;
+      if (!draft) throw new RollbackPending('unavailable');
+      const plan = recoveryPlanSchema.safeParse({ version: 1, effect: await draft(scope) });
+      if (!plan.success) throw new RollbackPending('conflict');
+      const saved = await this.recovery.prepareInTransaction(client, recovery, plan.data);
+      if (!saved) throw new RollbackPending('unavailable');
+      return saved;
+    });
+    if ('status' in prepared) return answer(prepared);
+    if (prepared.receipt !== null) return prepared.receipt;
+
+    // The second transaction validates the frozen state, then commits the effect and receipt together.
+    const result = await inScope(async (scope) => {
+      const { client } = scope;
+      const journal = await this.recovery.readInTransaction(client, recovery);
+      if (!journal) throw new RollbackPending('conflict');
+      if (journal.receipt !== null) return journal.receipt;
+      const plan = recoveryPlanSchema.safeParse(journal.plan?.value);
+      if (!plan.success) throw new RollbackPending('conflict');
+      const receipt = await this.applyEffect(scope, plan.data.effect);
+      if (!await this.recovery.receiptInTransaction(client, recovery, receipt)) throw new RollbackPending('unavailable');
+      return receipt;
+    });
+    if (typeof result === 'string' || result.status === 'unavailable') return answer(result);
+
+    // If execution required rolling back, record its refusal in a fresh transaction.
+    return answer(await inScope(async ({ client }) => {
+      const journal = await this.recovery.readInTransaction(client, recovery);
+      if (!journal) return conflict;
+      if (journal.receipt !== null) return journal.receipt;
+      if (!await this.recovery.receiptInTransaction(client, recovery, conflict)) throw new RollbackPending('unavailable');
+      return conflict;
+    }));
+  }
+
+  resume(actor: string, householdId: string, sessionId: string, run: AssistantMutationRun) {
+    return this.execute(actor, householdId, sessionId, run);
   }
 
   private async snapshot({ client, actor, householdId }: Scope) {
@@ -156,56 +244,47 @@ export class PostgresAssistantMutations implements AssistantMutations {
   }
 
   async perform(actor: string, householdId: string, sessionId: string, intents: readonly ExplicitInventoryIntent[], run: AssistantMutationRun) {
-    return this.inScope(actor, householdId, sessionId, run, async (scope) => {
+    return this.execute(actor, householdId, sessionId, run, async (scope) => {
       const current = await readClarification(scope.client, householdId);
-      if (current) return activePrompt(current);
+      if (current) return remind(current);
       const snapshot = await this.snapshot(scope);
-      return this.applyPlan(scope, planStockActions(intents, snapshot), snapshot, null);
+      return this.draftEffect(scope, planStockActions(intents, snapshot), snapshot, null);
     });
   }
 
   async propose(actor: string, householdId: string, sessionId: string, intent: ExplicitInventoryIntent, run: AssistantMutationRun) {
-    return this.inScope(actor, householdId, sessionId, run, async (scope) => {
+    return this.execute(actor, householdId, sessionId, run, async (scope) => {
       const current = await readClarification(scope.client, householdId);
-      if (current) return activePrompt(current);
+      if (current) return remind(current);
       const snapshot = await this.snapshot(scope);
       const plan = planStockActions([intent], snapshot);
       if (plan.status !== 'ready') {
         const questions = plan.remaining.flatMap(({ issue }) => issue ? [describeQuestion(issue)] : []);
-        return [...questions, 'Reformule la demande complète avec cette précision.'].join('\n');
+        return reply([...questions, 'Reformule la demande complète avec cette précision.'].join('\n'));
       }
-      const descriptions = descriptionsFor(plan.ready, snapshot);
-      const pendingId = await this.prepare(scope, plan, descriptions);
-      return confirmationPrompt(pendingId, descriptions.join(' ; '));
+      return this.draftEffect(scope, { ...plan, requiresConfirmation: true }, snapshot, null);
     });
-  }
-
-  private async prepare({ client, householdId, assertRun }: Scope, plan: PendingActionPlan, descriptions: readonly string[]) {
-    await assertRun();
-    const prepared = await this.pending.prepareInTransaction(client, householdId, plan, descriptions);
-    if (prepared.status !== 'prepared') throw new RollbackPending(prepared.status);
-    return prepared.actionId;
   }
 
   async clarify(
     actor: string, householdId: string, sessionId: string, clarificationId: string, slot: number,
     intents: readonly ExplicitInventoryIntent[], run: AssistantMutationRun,
   ) {
-    return this.inScope(actor, householdId, sessionId, run, async (scope) => {
+    return this.execute(actor, householdId, sessionId, run, async (scope) => {
       const current = await readClarification(scope.client, householdId, clarificationId);
-      if (!current || current.state !== 'OPEN') return 'Cette clarification n’est plus disponible.';
-      if (current.hasAmbiguousStoredReferences) return activePrompt(current);
+      if (!current || current.state !== 'OPEN') return reply('Cette clarification n’est plus disponible.');
+      if (current.hasAmbiguousStoredReferences) return remind(current);
       const target = current.progress.remaining.find((entry) => entry.slot === slot);
       const [answer] = intents;
       if (!target?.issue || intents.length !== 1 || !answer || !acceptsClarification(target.intent, target.issue.field, answer)) {
-        return `La précision doit porter sur une seule référence de l’action demandée.\n${activePrompt(current)}`;
+        return remind(current, 'La précision doit porter sur une seule référence de l’action demandée.');
       }
 
       const snapshot = await this.snapshot(scope);
       const remaining = current.progress.remaining.map((entry) => entry.slot === slot ? { ...entry, intent: answer } : entry);
-      await this.verifyBindings(scope, current.progress, remaining, snapshot);
+      const revisions = await this.verifyBindings(scope, current.progress, remaining, snapshot);
       const plan = planRemainingStockActions(remaining, snapshot, current.progress.applied.map(({ lotId }) => lotId));
-      return this.applyPlan(scope, plan, snapshot, current);
+      return this.draftEffect(scope, plan, snapshot, current, revisions);
     });
   }
 
@@ -232,12 +311,9 @@ export class PostgresAssistantMutations implements AssistantMutations {
       if (plan.status !== 'ready' || actionSignature(plan.ready[0]) !== binding.signature) throw new RollbackPending('conflict');
       if (binding.lot) bindLot(binding.lot.id, binding.lot);
     }
-    const revisions = await this.pending.revisions(client, householdId, {
-      lots: [...boundLots.keys()], versions: Object.fromEntries([...boundLots].map(([id, revision]) => [id, revision.version])),
-    });
-    if ([...boundLots].some(([id, revision]) => revisions[id]?.equivalenceVersion !== revision.equivalenceVersion)) {
-      throw new RollbackPending('conflict');
-    }
+    const revisions = Object.fromEntries(boundLots);
+    await this.pending.requireRevisions(client, householdId, revisions);
+    return revisions;
   }
 
   private async remainingProgress({ client, householdId }: Scope, plan: PlannedStockResult, previous: ClarificationProgress['remaining']) {
@@ -246,7 +322,7 @@ export class PostgresAssistantMutations implements AssistantMutations {
       ...(references?.source ? [[references.source.lotId, references.source.version]] : []),
     ]));
     const revisions = await this.pending.revisions(client, householdId, { lots: Object.keys(versions), versions });
-    return plan.remaining.map(({ slot, intent, issue, binding, references }): ClarificationProgress['remaining'][number] => {
+    const remaining = plan.remaining.map(({ slot, intent, issue, binding, references }): ClarificationProgress['remaining'][number] => {
       const prior = previous.find((entry) => entry.slot === slot);
       const existing = prior?.binding;
       if (existing) return { slot, intent, binding: existing };
@@ -265,32 +341,73 @@ export class PostgresAssistantMutations implements AssistantMutations {
       const lotId = binding.revision?.lotId;
       return { slot, intent, binding: { signature: actionSignature(binding), lot: lotId ? { id: lotId, ...revisions[lotId] } : undefined } };
     });
+    return { remaining, revisions };
   }
 
-  private async applyPlan(scope: Scope, plan: PlannedStockResult, snapshot: StockSnapshot, current: Clarification | null) {
-    const { client, actor, householdId, assertRun } = scope;
-    const id = current?.id ?? randomUUID();
-    const revision = current?.revision ?? 0;
-    const applied = current?.progress.applied ?? [];
-    const remaining = await this.remainingProgress(scope, plan, current?.progress.remaining ?? []);
+  private async draftEffect(
+    scope: Scope, plan: PlannedStockResult, snapshot: StockSnapshot, existing: Clarification | null, bound: Record<string, LotRevision> = {},
+  ): Promise<Effect> {
+    const { client, householdId } = scope;
+    const { remaining, revisions } = await this.remainingProgress(scope, plan, existing?.progress.remaining ?? []);
+    const draft = { id: existing?.id ?? randomUUID(), revision: existing?.revision ?? 0,
+      progress: { applied: existing?.progress.applied ?? [], remaining } };
+    const expected = { ...revisions, ...bound };
     if (plan.status === 'clarification') {
-      if (!remaining.length) return 'Précise le produit ou son emplacement.';
-      const progress = { applied, remaining };
-      await assertRun();
-      await saveClarification(client, householdId, id, revision, 'OPEN', progress);
-      return `${recordedActions(progress)}${clarificationPrompt(id, progress)}`;
+      return remaining.length ? { type: 'CLARIFY', current: bind(existing), draft, revisions: expected }
+        : reply('Précise le produit ou son emplacement.');
     }
+    const pending = await this.pending.draft(client, householdId, plan, descriptionsFor(plan.ready, snapshot));
+    // A brand new request only creates clarification progress when an action
+    // was applied and there are remaining questions for the same request.
+    const clarification = existing || (plan.status === 'partial' && !plan.requiresConfirmation) ? draft : null;
+    return { type: 'STOCK', current: bind(existing), mode: plan.requiresConfirmation ? 'PREPARE' : 'APPLY',
+      pending, slots: plan.ready.map(({ slot }) => slot), clarification, revisions: { ...pending.expectedVersions, ...expected } };
+  }
 
-    const descriptions = descriptionsFor(plan.ready, snapshot);
-    const pendingId = await this.prepare(scope, plan, descriptions);
-    if (plan.requiresConfirmation) {
-      if (current) {
-        await assertRun();
-        await saveClarification(client, householdId, id, revision, 'OPEN', {
-          applied, remaining: [], pendingActionId: pendingId, pendingDescription: descriptions.join(' ; '),
-        });
+  private async applyEffect(scope: Scope, effect: Effect): Promise<string> {
+    if (effect.type === 'REPLY') return effect.answer;
+    const { client, householdId, assertRun } = scope;
+    const current = await readClarification(client, householdId);
+    if (current?.id !== effect.current?.id || current?.revision !== effect.current?.revision) {
+      throw new RollbackPending('conflict');
+    }
+    await assertRun();
+    switch (effect.type) {
+      case 'REMIND':
+        if (!current) throw new RollbackPending('conflict');
+        return [effect.notice, activePrompt(current)].filter(Boolean).join('\n');
+      case 'CLARIFY': {
+        const { id, revision, progress } = effect.draft;
+        await this.pending.requireRevisions(client, householdId, effect.revisions);
+        await saveClarification(client, householdId, id, revision, 'OPEN', progress);
+        return `${recordedActions(progress)}${clarificationPrompt(id, progress)}`;
       }
-      return `${recordedActions({ applied, remaining })}${confirmationPrompt(pendingId, descriptions.join(' ; '))}`;
+      case 'STOCK':
+        return this.applyStock(scope, effect);
+      case 'CANCEL':
+        return this.cancelAction(scope, effect.actionId, current);
+      case 'CONFIRM':
+        return this.confirmAction(scope, effect.actionId, current);
+    }
+  }
+
+  private async applyStock(
+    { client, actor, householdId, assertRun }: Scope, { pending, slots, mode, clarification, revisions }: Extract<Effect, { type: 'STOCK' }>,
+  ) {
+    if (slots.length !== pending.commands.length) throw new RollbackPending('conflict');
+    await this.pending.requireRevisions(client, householdId, revisions);
+    const prepared = await this.pending.prepareDraft(client, householdId, pending);
+    if (prepared.status !== 'prepared') throw new RollbackPending(prepared.status);
+    const pendingId = prepared.actionId;
+    if (mode === 'PREPARE') {
+      const description = pending.payload.descriptions.join(' ; ');
+      if (!clarification) return confirmationPrompt(pendingId, description);
+      const { id, revision, progress } = clarification;
+      await assertRun();
+      await saveClarification(client, householdId, id, revision, 'OPEN', {
+        applied: progress.applied, remaining: [], pendingActionId: pendingId, pendingDescription: description,
+      });
+      return `${recordedActions(progress)}${confirmationPrompt(pendingId, description)}`;
     }
 
     await assertRun();
@@ -298,57 +415,61 @@ export class PostgresAssistantMutations implements AssistantMutations {
     if (result.status !== 'completed' || !('results' in result)) {
       throw new RollbackPending(result.status === 'unavailable' ? 'unavailable' : 'conflict');
     }
-    if (!current && plan.status === 'ready') return formatOutcomes(result.results, result.descriptions);
+    const success = formatOutcomes(result.results, result.descriptions);
+    if (!clarification) return success;
 
-    const receipts = plan.ready.flatMap((entry, index) => {
+    const receipts = slots.flatMap((slot, index) => {
       const actionResult = result.results[index];
       if (!actionResult || actionResult.status === 'rejected') return [];
-      const lotId = actionResult.status === 'created' ? actionResult.stock.lotId : entry.revision?.lotId;
+      const lotId = actionResult.status === 'created' ? actionResult.stock.lotId : pending.payload.lotIds[index];
       const commandId = result.commands[index];
       if (!lotId || !commandId) throw new RollbackPending('conflict');
-      return [{ slot: entry.slot, lotId, commandId }];
+      return [{ slot, lotId, commandId }];
     });
+    const { id, revision, progress: { applied, remaining } } = clarification;
     const progress = { applied: [...applied, ...receipts], remaining };
     await assertRun();
     await saveClarification(client, householdId, id, revision, remaining.length ? 'OPEN' : 'CLOSED', progress);
-    const success = formatOutcomes(result.results, result.descriptions);
     return remaining.length ? `${success}\n${clarificationPrompt(id, progress)}` : success;
   }
 
   async cancel(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun) {
-    const id = actionId.toLowerCase();
-    return this.inScope(actor, householdId, sessionId, run, async ({ client, assertRun }) => {
-      const current = await readClarification(client, householdId);
-      await assertRun();
-      if (current && (current.id === id || current.progress.pendingActionId === id)) {
-        if (current.progress.pendingActionId) {
-          await this.pending.cancelInTransaction(client, householdId, current.progress.pendingActionId);
-        }
-        const progress = { ...current.progress, remaining: [] };
-        await assertRun();
-        await saveClarification(client, householdId, current.id, current.revision, 'CLOSED', progress);
-        return `${recordedActions(progress)}Les actions restantes ont été annulées.`;
-      }
-      return await this.pending.cancelInTransaction(client, householdId, id)
-        ? 'La demande a été annulée.' : 'Cette demande n’est plus disponible.';
-    });
+    return this.execute(actor, householdId, sessionId, run, async ({ client }) => ({
+      type: 'CANCEL', actionId: actionId.toLowerCase(), current: bind(await readClarification(client, householdId)),
+    }));
   }
 
   async confirm(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun) {
-    const id = actionId.toLowerCase();
-    return this.inScope(actor, householdId, sessionId, run, async ({ client, assertRun }) => {
-      const result = await this.pending.confirmInTransaction(client, actor, householdId, id);
-      if (result.status === 'completed') {
-        const current = await readClarification(client, householdId);
-        if (current?.progress.pendingActionId === id) {
-          await assertRun();
-          await saveClarification(client, householdId, current.id, current.revision, 'CLOSED', current.progress);
-        }
-        return formatOutcomes(result.results, result.descriptions);
+    return this.execute(actor, householdId, sessionId, run, async ({ client }) => ({
+      type: 'CONFIRM', actionId: actionId.toLowerCase(), current: bind(await readClarification(client, householdId)),
+    }));
+  }
+
+  private async cancelAction({ client, householdId, assertRun }: Scope, id: string, current: Clarification | null) {
+    if (current && (current.id === id || current.progress.pendingActionId === id)) {
+      if (current.progress.pendingActionId) {
+        await this.pending.cancelInTransaction(client, householdId, current.progress.pendingActionId);
       }
-      if (result.status === 'expired') return 'Cette confirmation a expiré. Annule la demande avant de reformuler les actions restantes.';
-      if (result.status === 'unavailable') throw new RollbackPending('unavailable');
-      return conflict;
-    });
+      const progress = { ...current.progress, remaining: [] };
+      await assertRun();
+      await saveClarification(client, householdId, current.id, current.revision, 'CLOSED', progress);
+      return `${recordedActions(progress)}Les actions restantes ont été annulées.`;
+    }
+    return await this.pending.cancelInTransaction(client, householdId, id)
+      ? 'La demande a été annulée.' : 'Cette demande n’est plus disponible.';
+  }
+
+  private async confirmAction({ client, actor, householdId, assertRun }: Scope, id: string, current: Clarification | null) {
+    const result = await this.pending.confirmInTransaction(client, actor, householdId, id);
+    if (result.status === 'completed') {
+      if (current?.progress.pendingActionId === id) {
+        await assertRun();
+        await saveClarification(client, householdId, current.id, current.revision, 'CLOSED', current.progress);
+      }
+      return formatOutcomes(result.results, result.descriptions);
+    }
+    if (result.status === 'expired') return 'Cette confirmation a expiré. Annule la demande avant de reformuler les actions restantes.';
+    if (result.status === 'unavailable') throw new RollbackPending('unavailable');
+    return conflict;
   }
 }

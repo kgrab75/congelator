@@ -4,6 +4,7 @@ import { parseExplicitInventoryIntent, parseExplicitInventoryRequest } from './e
 import type { ExplicitInventoryIntent, ExplicitInventoryRequest } from './explicit-intent.js';
 import { BufferedAssistantSession } from './conversations.js';
 import type { AssistantConversationStore } from './conversations.js';
+import type { AssistantRecoveryClaim, AssistantRecoveryScope, AssistantRecoveryStore } from './recovery.js';
 
 export interface InventoryFact {
   product: string;
@@ -36,9 +37,11 @@ export interface AssistantMutationRun {
   readonly runId: string;
   readonly signal: AbortSignal;
   readonly deadline: number;
+  readonly recovery?: AssistantRecoveryScope;
 }
 
 export interface AssistantMutations {
+  resume?(actor: string, householdId: string, sessionId: string, run: AssistantMutationRun): Promise<string>;
   perform(actor: string, householdId: string, sessionId: string, intents: readonly ExplicitInventoryIntent[], run: AssistantMutationRun): Promise<string>;
   propose?(actor: string, householdId: string, sessionId: string, intent: ExplicitInventoryIntent, run: AssistantMutationRun): Promise<string>;
   confirm(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun): Promise<string>;
@@ -139,19 +142,47 @@ export class Assistant {
     private readonly conversations?: AssistantConversationStore,
     private readonly createRunId: () => string = randomUUID,
     private readonly mutations?: AssistantMutations,
+    private readonly recovery?: AssistantRecoveryStore,
   ) {}
 
-  async ask(actor: string, householdId: string, input: unknown, revalidate: () => Promise<boolean> = async () => true, sessionId?: string) {
+  async resume(actor: string, householdId: string, sessionId: string, identity: { conversationId: string; requestId: string },
+    revalidate: () => Promise<boolean> = async () => true) {
+    if (!this.recovery || !await revalidate() || !await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
+    const scope = { actor, householdId, sessionId, ...identity, runId: this.createRunId() };
+    const claim = await this.recovery.resume(scope);
+    if (claim.status === 'busy' || claim.status === 'conflict') throw new AssistantBusy();
+    if (claim.status === 'unavailable') throw new AssistantUnavailable();
+    if (claim.status === 'completed') {
+      if (!await revalidate() || !await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
+      return claim.answer;
+    }
+    if (claim.status !== 'acquired') throw new AssistantUnavailable();
+    return this.ask(actor, householdId, claim.message, revalidate, sessionId, identity,
+      { scope, claim: { status: 'acquired', journal: claim.journal } });
+  }
+
+  async ask(actor: string, householdId: string, input: unknown, revalidate: () => Promise<boolean> = async () => true, sessionId?: string,
+    identity?: { conversationId: string; requestId: string },
+    resumed?: { scope: AssistantRecoveryScope; claim: AssistantRecoveryClaim }) {
     const message = parseMessage(input);
     const requestTimeout = 60_000;
     const deadline = performance.now() + requestTimeout;
     const runSignal = AbortSignal.timeout(requestTimeout);
     if (!await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
-    const runId = this.createRunId();
-    const claim = await this.conversations?.claim(actor, householdId, runId);
+    const runId = resumed?.scope.runId ?? this.createRunId();
+    const scope = resumed?.scope ?? (identity && sessionId ? { actor, householdId, sessionId, ...identity, runId } : undefined);
+    if (this.recovery && !scope) throw new AssistantUnavailable();
+    const recoveryClaim = resumed?.claim ?? (this.recovery && scope ? await this.recovery.claim({ ...scope, message }) : undefined);
+    if (recoveryClaim?.status === 'busy' || recoveryClaim?.status === 'conflict') throw new AssistantBusy();
+    if (recoveryClaim?.status === 'unavailable') throw new AssistantUnavailable();
+    if (recoveryClaim?.status === 'completed') {
+      if (!await revalidate() || !await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
+      return recoveryClaim.answer;
+    }
+    const claim = recoveryClaim ? undefined : await this.conversations?.claim(actor, householdId, runId);
     if (claim?.status === 'busy') throw new AssistantBusy();
     if (claim?.status === 'unavailable') throw new AssistantUnavailable();
-    const conversationId = claim?.conversationId;
+    const conversationId = recoveryClaim ? scope?.conversationId : claim?.conversationId;
     if (claim && (!conversationId || claim.status !== 'acquired')) throw new AssistantUnavailable();
     let facts: InventoryFact[] | null = null;
     let read = false;
@@ -217,9 +248,25 @@ export class Assistant {
         || (parsedProposal.operation === 'UNDO' && !parsedProposal.movementId));
       const requestProposal = incompleteProposal || (this.agent.propose && this.mutations?.propose) ? parsedProposal : null;
       let answer: string;
-      if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference)) {
+      if (recoveryClaim?.status === 'acquired' && recoveryClaim.journal.receipt !== null) {
+        answer = recoveryClaim.journal.receipt;
+        await session.addItems([
+          { type: 'message', role: 'user', status: 'completed', content: [{ type: 'input_text', text: message }] },
+          { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: answer }] },
+        ]);
+      } else if (recoveryClaim?.status === 'acquired' && recoveryClaim.journal.plan !== null) {
+        if (!this.mutations?.resume || !sessionId || !scope) throw new AssistantUnavailable();
+        await ensureAccess();
+        answer = await this.mutations.resume(actor, householdId, sessionId, {
+          conversationId, runId, deadline, signal: runSignal, recovery: scope,
+        });
+        await session.addItems([
+          { type: 'message', role: 'user', status: 'completed', content: [{ type: 'input_text', text: message }] },
+          { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: answer }] },
+        ]);
+      } else if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference)) {
         if (!sessionId) throw new AssistantUnavailable();
-        const run = { conversationId, runId, deadline, signal: runSignal };
+        const run = { conversationId, runId, deadline, signal: runSignal, ...(scope && { recovery: scope }) };
         await ensureAccess();
         if (ambiguousReference) {
           answer = clarifyReference(ambiguousReference);
@@ -259,10 +306,12 @@ export class Assistant {
           : facts === null ? (() => { throw new AssistantUnavailable(); })() : describeInventory(facts));
       }
       if (conversationId && this.conversations) {
-        const persisted = await this.conversations.complete({
-          actor, householdId, conversationId, runId, userMessage: message, assistantMessage: answer,
-          items: session.appendedItems(), sessionId,
-        });
+        const persisted = this.recovery && scope
+          ? await this.recovery.complete({ ...scope, message, assistantMessage: answer, items: session.appendedItems() })
+          : await this.conversations.complete({
+            actor, householdId, conversationId, runId, userMessage: message, assistantMessage: answer,
+            items: session.appendedItems(), sessionId,
+          });
         if (!persisted) throw new AssistantUnavailable();
       }
       completed = true;
