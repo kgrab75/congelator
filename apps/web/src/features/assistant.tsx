@@ -1,9 +1,11 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import * as api from '../api/generated';
 import { RequestError, requestError, result } from '../api/request';
 import { Notice, Panel } from '../ui/components';
+import { clearPendingRequest, loadPendingRequest, savePendingRequest } from './assistant-recovery';
+import type { PendingAssistantRequest } from './assistant-recovery';
 import { privateOptions } from './private-scope';
 import type { useHouseholdActions } from './private-scope';
 
@@ -16,6 +18,8 @@ const clarificationPrompt = /^Écris « précise ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-
 export function AssistantConversation({ householdId, actions }: { householdId: string; actions: Actions }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const conversationKey = [...actions.queryKey, 'assistant-conversation'];
   const [deleting, setDeleting] = useState(false);
   const conversation = useQuery({
@@ -26,32 +30,134 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
     ),
   });
   const messages = conversation.data ?? [];
+  const recoveryScope = { actor: actions.user.id, household: householdId };
+  const [recoveryIdentity, setRecoveryIdentity] = useState<PendingAssistantRequest | null>(() => loadPendingRequest(sessionStorage, recoveryScope));
+  const recoveryStatus = useQuery({
+    queryKey: [...conversationKey, 'request', recoveryIdentity?.requestId],
+    enabled: recoveryIdentity !== null && !deleting,
+    queryFn: ({ signal }) => actions.run((options) => api.getAssistantRequest(householdId, recoveryIdentity!.requestId,
+      { conversationId: recoveryIdentity!.conversationId }, privateOptions(actions, signal ?? options.signal)), false, true),
+  });
   const [input, setInput] = useState('');
   const [clarificationTarget, setClarificationTarget] = useState<{ id: string; slot: string } | null>(null);
-  useEffect(() => { setInput(''); setClarificationTarget(null); }, [householdId, actions.user.id]);
+  useEffect(() => {
+    setInput('');
+    setClarificationTarget(null);
+    setRecoveryIdentity(loadPendingRequest(sessionStorage, { actor: actions.user.id, household: householdId }));
+  }, [householdId, actions.user.id]);
+  const [completedRefresh, setCompletedRefresh] = useState(0);
+  const [completedSyncError, setCompletedSyncError] = useState(false);
+  useEffect(() => {
+    if (!recoveryIdentity || recoveryStatus.data?.status !== 'completed' || deleting) return;
+    let cancelled = false;
+    async function synchronizeCompleted() {
+      try {
+        setCompletedSyncError(false);
+        // A read already in flight may have taken its snapshot before completion.
+        await queryClient.cancelQueries({ queryKey: conversationKey, exact: true });
+        if (cancelled) return;
+        await queryClient.fetchQuery({
+          queryKey: conversationKey,
+          queryFn: ({ signal }) => actions.run(
+            (options) => api.getAssistantConversation(householdId, privateOptions(actions, signal ?? options.signal)), false,
+          ),
+          staleTime: 0,
+        });
+        if (cancelled || actions.signal.aborted) return;
+        clearPendingRequest(sessionStorage, { actor: actions.user.id, household: householdId });
+        setRecoveryIdentity(null);
+        void Promise.all(['stock', 'totals', 'history', 'equivalences'].map((key) =>
+          queryClient.invalidateQueries({ queryKey: ['inventory', actions.user.id, householdId, key] })));
+      } catch {
+        if (!cancelled && !actions.signal.aborted) setCompletedSyncError(true);
+      }
+    }
+    void synchronizeCompleted();
+    return () => { cancelled = true; };
+  }, [recoveryIdentity, recoveryStatus.data?.status, actions.user.id, householdId, queryClient, deleting, completedRefresh]);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
 
+  async function markRequestCompleted(identity: PendingAssistantRequest) {
+    const requestKey = [...conversationKey, 'request', identity.requestId];
+    // Do not let an earlier status read overwrite this confirmed completion.
+    await queryClient.cancelQueries({ queryKey: requestKey, exact: true });
+    await queryClient.cancelQueries({ queryKey: conversationKey, exact: true });
+    actions.signal.throwIfAborted();
+    // Refresh even if this component was unmounted while the POST was in flight.
+    try {
+      await queryClient.fetchQuery({
+        queryKey: conversationKey,
+        queryFn: ({ signal }) => actions.run(
+          (options) => api.getAssistantConversation(householdId, privateOptions(actions, signal ?? options.signal)), false,
+        ),
+        staleTime: 0,
+      });
+    } catch {
+      // The completed state keeps the identity and lets the mounted view retry.
+    }
+    actions.signal.throwIfAborted();
+    const stored = loadPendingRequest(sessionStorage, recoveryScope);
+    if (stored?.requestId === identity.requestId && stored.conversationId === identity.conversationId) {
+      await queryClient.cancelQueries({ queryKey: requestKey, exact: true });
+      actions.signal.throwIfAborted();
+      queryClient.setQueryData(requestKey, { status: 'completed' });
+    }
+  }
+
+  async function refreshRecoveryStatus(identity: PendingAssistantRequest) {
+    const requestKey = [...conversationKey, 'request', identity.requestId];
+    await queryClient.cancelQueries({ queryKey: requestKey, exact: true });
+    await queryClient.fetchQuery({
+      queryKey: requestKey,
+      queryFn: ({ signal }) => actions.run((options) => api.getAssistantRequest(householdId, identity.requestId,
+        { conversationId: identity.conversationId }, privateOptions(actions, signal ?? options.signal)), false, true),
+      retry: false,
+    });
+  }
+
   async function sendMessage(value: string) {
     const message = value.trim();
-    if (!message || pending || deleting) return;
-    setInput('');
-    setClarificationTarget(null);
+    if (!message || pending || deleting || (recoveryIdentity && recoveryStatus.data?.status !== 'unknown')) return;
     setError('');
     setPending(true);
+    let identity = recoveryIdentity;
     try {
-      await result(api.askAssistant(householdId, { message }, privateOptions(actions)));
+      if (!identity) {
+        const generation = await result(api.initializeAssistantConversation(householdId, privateOptions(actions)));
+        actions.signal.throwIfAborted();
+        identity = { conversationId: generation.conversationId, requestId: crypto.randomUUID() };
+        savePendingRequest(sessionStorage, recoveryScope, identity);
+        setRecoveryIdentity(identity);
+      }
+      setInput('');
+      setClarificationTarget(null);
+      await result(api.askAssistant(householdId, { message, ...identity }, privateOptions(actions)));
       actions.signal.throwIfAborted();
-      // Discard any read started before the server committed this exchange.
-      await queryClient.cancelQueries({ queryKey: conversationKey, exact: true });
-      actions.signal.throwIfAborted();
-      await queryClient.invalidateQueries({ queryKey: conversationKey, exact: true });
-      await Promise.all(['stock', 'totals', 'history', 'equivalences'].map((key) =>
-        queryClient.invalidateQueries({ queryKey: ['inventory', actions.user.id, householdId, key] })));
+      await markRequestCompleted(identity);
     } catch (reason) {
       if (actions.signal.aborted) return;
       if (reason instanceof RequestError && reason.status === 401) await actions.refreshSession();
       else setError(requestError(reason));
+      if (identity) await refreshRecoveryStatus(identity).catch(() => undefined);
+    } finally {
+      if (!actions.signal.aborted) setPending(false);
+    }
+  }
+
+  async function resumeRequest() {
+    if (!recoveryIdentity || pending || deleting) return;
+    setError('');
+    setPending(true);
+    try {
+      await result(api.resumeAssistantRequest(householdId, recoveryIdentity, privateOptions(actions)));
+      actions.signal.throwIfAborted();
+      await markRequestCompleted(recoveryIdentity);
+    } catch (reason) {
+      if (actions.signal.aborted) return;
+      if (reason instanceof RequestError && reason.status === 401) await actions.refreshSession();
+      else setError(requestError(reason));
+      void recoveryStatus.refetch();
     } finally {
       if (!actions.signal.aborted) setPending(false);
     }
@@ -63,6 +169,32 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
       ? `précise ${clarificationTarget.id} ${clarificationTarget.slot} : ${input}` : input);
   }
 
+  async function discardStaleRecovery() {
+    if (!recoveryIdentity || pending || deleting) return;
+    setError('');
+    setPending(true);
+    try {
+      const current = await result(api.initializeAssistantConversation(householdId, privateOptions(actions)));
+      actions.signal.throwIfAborted();
+      const stored = loadPendingRequest(sessionStorage, recoveryScope);
+      if (!mounted.current || stored?.requestId !== recoveryIdentity.requestId
+        || stored.conversationId !== recoveryIdentity.conversationId) return;
+      if (current.conversationId !== recoveryIdentity.conversationId) {
+        clearPendingRequest(sessionStorage, recoveryScope);
+        setRecoveryIdentity(null);
+        await queryClient.invalidateQueries({ queryKey: conversationKey, exact: true });
+      } else {
+        setError(t('unavailable'));
+      }
+    } catch (reason) {
+      if (actions.signal.aborted) return;
+      if (reason instanceof RequestError && reason.status === 401) await actions.refreshSession();
+      else setError(requestError(reason));
+    } finally {
+      if (!actions.signal.aborted) setPending(false);
+    }
+  }
+
   async function clearConversation() {
     if (!window.confirm(t('assistantDeleteConfirm'))) return;
     setError('');
@@ -70,13 +202,26 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
     let deleted = false;
     try {
       await queryClient.cancelQueries({ queryKey: conversationKey, exact: true });
-      await result(api.deleteAssistantConversation(householdId, privateOptions(actions)));
+      if (recoveryIdentity) {
+        await result(api.deleteAssistantConversationGeneration(householdId, recoveryIdentity.conversationId, privateOptions(actions)));
+      } else {
+        await result(api.deleteAssistantConversation(householdId, privateOptions(actions)));
+      }
       actions.signal.throwIfAborted();
+      const stored = loadPendingRequest(sessionStorage, recoveryScope);
+      const sameRequest = stored?.requestId === recoveryIdentity?.requestId
+        && stored?.conversationId === recoveryIdentity?.conversationId;
+      if (!mounted.current || !sameRequest) {
+        void queryClient.invalidateQueries({ queryKey: conversationKey, exact: true });
+        return;
+      }
       await queryClient.cancelQueries({ queryKey: conversationKey, exact: true });
       actions.signal.throwIfAborted();
       queryClient.setQueryData<Message[]>(conversationKey, []);
       setInput('');
       setClarificationTarget(null);
+      clearPendingRequest(sessionStorage, recoveryScope);
+      setRecoveryIdentity(null);
       deleted = true;
     } catch (reason) {
       if (actions.signal.aborted) return;
@@ -124,14 +269,27 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
     </ol>}
     {conversation.isError && <Notice error>{requestError(conversation.error)}</Notice>}
     {error && <Notice error>{error}</Notice>}
-    {messages.length > 0 && <button className="button button-secondary" type="button" disabled={pending || deleting}
+    {recoveryIdentity && recoveryStatus.data?.status === 'unknown' && <Notice>{t('assistantRetryOriginal')}</Notice>}
+    {recoveryIdentity && (recoveryStatus.isError || recoveryStatus.data?.status === 'unknown')
+      && <button className="button button-secondary" type="button" disabled={pending || deleting || recoveryStatus.isFetching}
+        onClick={() => void recoveryStatus.refetch()}>{t('assistantCheckRequest')}</button>}
+    {recoveryIdentity && recoveryStatus.data && recoveryStatus.data.status !== 'unknown' && recoveryStatus.data.status !== 'completed'
+      && <button className="button button-secondary" type="button" disabled={pending || deleting}
+        onClick={() => void resumeRequest()}>{t('assistantResumeRequest')}</button>}
+    {recoveryStatus.isError && <Notice error>{requestError(recoveryStatus.error)}</Notice>}
+    {recoveryIdentity && completedSyncError && <button className="button button-secondary" type="button" disabled={pending || deleting}
+      onClick={() => setCompletedRefresh((value) => value + 1)}>{t('assistantCheckRequest')}</button>}
+    {recoveryIdentity && recoveryStatus.error instanceof RequestError && recoveryStatus.error.status === 404
+      && <button className="button button-secondary" type="button" disabled={pending || deleting}
+        onClick={() => void discardStaleRecovery()}>{t('assistantDiscardStaleRecovery')}</button>}
+    {(messages.length > 0 || recoveryIdentity) && <button className="button button-secondary" type="button" disabled={pending || deleting}
       onClick={() => void clearConversation()}>{t('assistantDelete')}</button>}
     <form className="assistant-form" onSubmit={(event) => void send(event)}>
       <label className="field" htmlFor="assistant-message">{t('assistantPrompt')}
-        <textarea id="assistant-message" value={input} maxLength={1000} rows={3} disabled={pending || deleting || conversation.isLoading}
+        <textarea id="assistant-message" value={input} maxLength={1000} rows={3} disabled={pending || deleting || conversation.isLoading || Boolean(recoveryIdentity && recoveryStatus.data?.status !== 'unknown')}
           onChange={(event) => setInput(event.target.value)} />
       </label>
-      <button className="button" type="submit" disabled={pending || deleting || conversation.isLoading || !input.trim()}>
+      <button className="button" type="submit" disabled={pending || deleting || conversation.isLoading || !input.trim() || Boolean(recoveryIdentity && recoveryStatus.data?.status !== 'unknown')}>
         {t(pending || deleting || conversation.isLoading ? 'assistantThinking' : 'assistantSend')}
       </button>
     </form>

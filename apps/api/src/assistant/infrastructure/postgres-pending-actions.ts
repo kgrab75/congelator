@@ -30,6 +30,23 @@ const payloadSchema = z.object({
   lotIds: z.array(uuid.nullable()).min(1).max(50),
   descriptions: descriptionsSchema,
 }).strict();
+export const stockRevisionsSchema = z.record(uuid, z.strictObject({
+  version: z.number().int().positive(),
+  equivalenceVersion: z.string().regex(/^[0-9]+$/u),
+}));
+export const pendingActionDraftSchema = z.strictObject({
+  actionId: uuid,
+  commands: z.array(uuid).min(1).max(50),
+  payload: payloadSchema,
+  expectedVersions: stockRevisionsSchema,
+}).refine(({ commands, payload, expectedVersions }) => (
+  commands.length === payload.actions.length && commands.length === payload.lotIds.length
+  && commands.length === payload.descriptions.length && new Set(commands).size === commands.length
+  && payload.actions.every((action, index) => {
+    const lotId = payload.lotIds[index];
+    return action.type === 'ADD' ? lotId === null : lotId !== null && Object.hasOwn(expectedVersions, lotId);
+  })
+));
 const outcomeSchema = z.union([
   z.object({ status: z.literal('created'), stock: z.object({ lotId: uuid }).strict() }).strict(),
   z.object({ status: z.literal('applied') }).strict(),
@@ -43,6 +60,7 @@ const completedResultSchema = z.object({
 }).strict();
 export type PendingActionOutcome = z.output<typeof outcomeSchema>;
 export type PendingActionPlan = ExecutableStockPlan & { ready: readonly Pick<ResolvedIntent, 'revision'>[] };
+type PendingActionDraft = z.output<typeof pendingActionDraftSchema>;
 type Action = z.output<typeof actionSchema>;
 type BoundCommand = { index: number; commandId: string; lotId: string | null; action: Action };
 
@@ -50,7 +68,7 @@ export class RollbackPending extends Error {
   constructor(readonly status: 'unavailable' | 'conflict') { super(status); }
 }
 
-type LotRevision = { version: number; equivalenceVersion: string };
+export type LotRevision = z.output<typeof stockRevisionsSchema>[string];
 type Claim = { status: 'claimed'; commandIds: string[]; payload: unknown; expectedVersions: Record<string, LotRevision> }
   | { status: 'completed'; result: unknown }
   | { status: 'unavailable' | 'expired' | 'conflict' };
@@ -114,24 +132,45 @@ export class PostgresPendingActions {
   }
 
   async prepareInTransaction(client: PoolClient, householdId: string, plan: PendingActionPlan, descriptions: readonly string[]) {
-    const expected = await this.revisions(client, householdId, plan);
-    const actionId = randomUUID();
-    const commands = plan.actions.map(() => randomUUID());
-    const payload = payloadSchema.safeParse({
-      actions: plan.actions,
-      lotIds: plan.ready.map(({ revision }) => revision?.lotId ?? null),
-      descriptions,
+    const draft = await this.draft(client, householdId, plan, descriptions);
+    return this.prepareDraft(client, householdId, draft);
+  }
+
+  async requireRevisions(client: PoolClient, householdId: string, expected: Record<string, LotRevision>) {
+    const current = await this.revisions(client, householdId, {
+      lots: Object.keys(expected),
+      versions: Object.fromEntries(Object.entries(expected).map(([id, revision]) => [id, revision.version])),
     });
-    if (!payload.success || plan.ready.length !== commands.length || descriptions.length !== commands.length
-      || plan.actions.some((action, index) => {
+    if (Object.entries(expected).some(([id, revision]) => current[id]?.equivalenceVersion !== revision.equivalenceVersion)) {
+      throw new RollbackPending('conflict');
+    }
+  }
+
+  async draft(client: PoolClient, householdId: string, plan: PendingActionPlan, descriptions: readonly string[]): Promise<PendingActionDraft> {
+    const expected = await this.revisions(client, householdId, plan);
+    const draft = pendingActionDraftSchema.safeParse({
+      actionId: randomUUID(),
+      commands: plan.actions.map(() => randomUUID()),
+      payload: {
+        actions: plan.actions,
+        lotIds: plan.ready.map(({ revision }) => revision?.lotId ?? null),
+        descriptions,
+      },
+      expectedVersions: expected,
+    });
+    if (!draft.success || plan.actions.some((action, index) => {
         const revision = plan.ready[index].revision;
         return action.type === 'ADD' ? revision !== undefined : !revision || expected[revision.lotId]?.version !== revision.version;
       })) {
       throw new RollbackPending('conflict');
     }
+    return draft.data;
+  }
+
+  async prepareDraft(client: PoolClient, householdId: string, { actionId, commands, payload, expectedVersions }: PendingActionDraft) {
     const { rows: [{ result }] } = await client.query<{ result: { status: 'prepared'; expiresAt: string } | { status: 'unavailable' | 'conflict' } }>(
       'SELECT app.prepare_assistant_pending_action($1, $2, $3::uuid[], $4::jsonb, $5::jsonb) AS result',
-      [householdId, actionId, commands, JSON.stringify(payload.data), JSON.stringify(expected)],
+      [householdId, actionId, commands, JSON.stringify(payload), JSON.stringify(expectedVersions)],
     );
     return result.status === 'prepared' ? { ...result, actionId } : result;
   }

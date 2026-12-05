@@ -13,6 +13,7 @@ import { migrateHouseholds } from '../database/migrate-households.ts';
 import { withDatabaseActor } from '../src/persistence/actor-transaction.ts';
 import type { AssistantMutationRun } from '../src/assistant/application/assistant.js';
 import type { ExplicitInventoryIntent } from '../src/assistant/application/explicit-intent.js';
+import { registerAssistantRecoveryJournalTests } from './assistant-recovery-journal.ts';
 
 const alice = 'pending-alice';
 const bob = 'pending-bob';
@@ -280,18 +281,28 @@ it('deletes pending actions when their conversation is deleted', async () => {
   expect((await bootstrap.query('SELECT 1 FROM app.assistant_clarification WHERE id = $1', [clarificationId])).rowCount).toBe(0);
 });
 
-it('rolls back only this migration and reapplies it', async () => {
+it('rolls back and reapplies the pending-action and recovery migrations in order', async () => {
   const { Migration20261201001400 } = await import('../database/household-migrations/Migration20261201001400.ts');
+  const { Migration20261201001500 } = await import('../database/household-migrations/Migration20261201001500.ts');
   await using orm = await MikroORM.init({
     ...migrationConnection, user: 'congelator_migrator', dbName: 'congelator',
     entities: [], discovery: { warnWhenNoEntities: false }, extensions: [Migrator],
     migrations: {
-      tableName: 'poc_migrations.household_migrations', migrationsList: [Migration20261201001400],
+      tableName: 'poc_migrations.household_migrations', migrationsList: [Migration20261201001400, Migration20261201001500],
       disableForeignKeys: false, transactional: true, snapshot: false,
     },
   });
+  let reapplied: string[];
   try {
-    expect(await orm.migrator.down('Migration20261201001400')).toHaveLength(1);
+    expect(await orm.migrator.down({ migrations: [Migration20261201001500.name] }))
+      .toMatchObject([{ name: Migration20261201001500.name }]);
+    expect((await bootstrap.query(`SELECT
+      to_regclass('app.assistant_request_journal') AS journal,
+      to_regprocedure('app.assistant_recovery_generation(uuid)') AS generation,
+      to_regclass('app.assistant_pending_action') AS pending
+    `)).rows).toEqual([{ journal: null, generation: null, pending: 'app.assistant_pending_action' }]);
+    expect(await orm.migrator.down({ migrations: [Migration20261201001400.name] }))
+      .toMatchObject([{ name: Migration20261201001400.name }]);
     expect((await bootstrap.query(`SELECT
       to_regclass('app.assistant_pending_action') AS pending,
       to_regclass('app.assistant_clarification') AS clarification,
@@ -299,9 +310,14 @@ it('rolls back only this migration and reapplies it', async () => {
       to_regclass('app.assistant_conversation') AS previous_migration
     `)).rows).toEqual([{ pending: null, clarification: null, claim: null, previous_migration: 'app.assistant_conversation' }]);
   } finally {
-    expect(await migrateHouseholds(migrationConnection)).toHaveLength(1);
+    reapplied = (await migrateHouseholds(migrationConnection)).map(({ name }) => name);
   }
+  expect(reapplied).toEqual([Migration20261201001400.name, Migration20261201001500.name]);
 });
+
+registerAssistantRecoveryJournalTests(async () => ({
+  actor: alice, householdId: await createHousehold(alice), sessionId: await createSession(alice),
+}), () => runtime, () => bootstrap);
 
 const exactPortion = { kind: 'EXACT' as const, value: '1', unit: 'portion' as const };
 
@@ -343,7 +359,7 @@ async function stockClarificationFixture() {
   const otherRun = await claimMutationRun(alice, otherHousehold);
   return {
     household, otherHousehold, sessionId, bobSession, add, consume, stock, run, bobRun, otherRun,
-    service: () => new PostgresAssistantMutations(runtime),
+    service: (pool = runtime) => new PostgresAssistantMutations(pool),
   };
 }
 
@@ -372,6 +388,59 @@ async function assistantMovements(household: string) {
     WHERE household_id = $1 AND source = 'ASSISTANT' ORDER BY id
   `, [household])).rows;
 }
+
+it('revalidates a frozen clarification reminder after a different request closes it', async () => {
+  const { household, sessionId, add, consume, service, run } = await stockClarificationFixture();
+  const { PostgresAssistantRecovery } = await import(
+    new URL('../dist/assistant/infrastructure/postgres-assistant-recovery.js', import.meta.url).href
+  ) as typeof import('../src/assistant/infrastructure/postgres-assistant-recovery.js');
+  const repository = new PostgresAssistantRecovery(runtime);
+  const { conversationId } = run;
+  expect(conversationId).toBeTruthy();
+  const initial = await service().perform(alice, household, sessionId, [consume], run);
+  const clarificationId = /précise ([0-9a-f-]{36}) 1/u.exec(initial)?.[1];
+  expect(clarificationId).toBeTruthy();
+  const release = (runId: string) => withDatabaseActor(runtime, alice, (client) => client.query(
+    'SELECT app.release_assistant_run($1, $2, $3)', [household, conversationId, runId],
+  ));
+  await release(run.runId);
+
+  const reminder = {
+    actor: alice, householdId: household, sessionId, conversationId: conversationId!,
+    requestId: randomUUID(), runId: randomUUID(), message: 'Ajoute une portion de fraises.',
+  };
+  const reminderRun = { ...run, runId: reminder.runId, recovery: reminder };
+  const interruptedPool = {
+    connect: async () => {
+      const client = await runtime.connect();
+      return {
+        release: client.release.bind(client),
+        query: (sql: string, values?: unknown[]) => {
+          if (sql.includes('app.record_assistant_recovery_receipt')) throw new Error('Interrupted before reminder commit');
+          return client.query(sql, values);
+        },
+      };
+    },
+  } as unknown as Pool;
+  expect(await repository.claim(reminder)).toMatchObject({ status: 'acquired' });
+  await expect(service(interruptedPool).perform(alice, household, sessionId, [add], reminderRun))
+    .rejects.toThrow('Interrupted before reminder commit');
+  expect(await repository.status(reminder)).toEqual({ status: 'pending' });
+  await release(reminder.runId);
+
+  const cancellation = { ...reminder, requestId: randomUUID(), runId: randomUUID(), message: `annule action ${clarificationId}` };
+  expect(await repository.claim(cancellation)).toMatchObject({ status: 'acquired' });
+  const cancelled = await service().cancel(alice, household, sessionId, clarificationId!, { ...run, runId: cancellation.runId, recovery: cancellation });
+  expect(cancelled).toContain('Les actions restantes ont été annulées');
+  expect(await repository.complete({ ...cancellation, assistantMessage: cancelled, items: [] })).toBe(true);
+
+  const retry = { ...reminder, runId: randomUUID() };
+  expect(await repository.resume(retry)).toMatchObject({ status: 'acquired' });
+  const response = await service().resume(alice, household, sessionId, { ...run, runId: retry.runId, recovery: retry });
+  expect(response).toContain('la demande a changé');
+  expect(response).not.toContain(clarificationId);
+  expect(await assistantMovements(household)).toEqual([]);
+});
 
 it('commits only independent stock, retains the unresolved slot and isolates concurrent clarification retries', async () => {
   const { household, otherHousehold, sessionId, bobSession, add, consume, stock, service, run, bobRun, otherRun } = await stockClarificationFixture();

@@ -583,9 +583,43 @@ export type GetAssistantConversation200Item = {
 export type AskAssistantBody = {
   /** @maxLength 1000 */
   message: string;
+  conversationId: string;
+  requestId: string;
 };
 
 export type AskAssistant200 = {
+  message: string;
+};
+
+export type InitializeAssistantConversation200 = {
+  conversationId: string;
+};
+
+export type GetAssistantRequestParams = {
+  conversationId: string;
+};
+
+export type GetAssistantRequest200Status = typeof GetAssistantRequest200Status[keyof typeof GetAssistantRequest200Status];
+
+
+export const GetAssistantRequest200Status = {
+  unknown: 'unknown',
+  pending: 'pending',
+  received: 'received',
+  completed: 'completed',
+} as const;
+
+export type GetAssistantRequest200 = {
+  status: GetAssistantRequest200Status;
+  answer?: string;
+};
+
+export type ResumeAssistantRequestBody = {
+  conversationId: string;
+  requestId: string;
+};
+
+export type ResumeAssistantRequest200 = {
   message: string;
 };
 
@@ -2293,6 +2327,180 @@ export const askAssistant = async (householdId: string,
 
   const data: askAssistantResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as askAssistantResponse
+}
+
+
+
+export type deleteAssistantConversationGenerationResponse204 = {
+  data: void
+  status: 204
+}
+
+export type deleteAssistantConversationGenerationResponseSuccess = (deleteAssistantConversationGenerationResponse204) & {
+  headers: Headers;
+};
+;
+
+export type deleteAssistantConversationGenerationResponse = (deleteAssistantConversationGenerationResponseSuccess)
+
+export const getDeleteAssistantConversationGenerationUrl = (householdId: string,
+    conversationId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/assistant/conversations/${conversationId}`
+}
+
+export const deleteAssistantConversationGeneration = async (householdId: string,
+    conversationId: string, options?: RequestInit): Promise<deleteAssistantConversationGenerationResponse> => {
+
+  const res = await fetch(getDeleteAssistantConversationGenerationUrl(householdId,conversationId),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: deleteAssistantConversationGenerationResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as deleteAssistantConversationGenerationResponse
+}
+
+
+
+export type initializeAssistantConversationResponse200 = {
+  data: InitializeAssistantConversation200
+  status: 200
+}
+
+export type initializeAssistantConversationResponseSuccess = (initializeAssistantConversationResponse200) & {
+  headers: Headers;
+};
+;
+
+export type initializeAssistantConversationResponse = (initializeAssistantConversationResponseSuccess)
+
+export const getInitializeAssistantConversationUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/assistant/conversation`
+}
+
+export const initializeAssistantConversation = async (householdId: string, options?: RequestInit): Promise<initializeAssistantConversationResponse> => {
+
+  const res = await fetch(getInitializeAssistantConversationUrl(householdId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: initializeAssistantConversationResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as initializeAssistantConversationResponse
+}
+
+
+
+export type getAssistantRequestResponse200 = {
+  data: GetAssistantRequest200
+  status: 200
+}
+
+export type getAssistantRequestResponseSuccess = (getAssistantRequestResponse200) & {
+  headers: Headers;
+};
+;
+
+export type getAssistantRequestResponse = (getAssistantRequestResponseSuccess)
+
+export const getGetAssistantRequestUrl = (householdId: string,
+    requestId: string,
+    params: GetAssistantRequestParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/households/${householdId}/assistant/requests/${requestId}?${stringifiedParams}` : `/api/households/${householdId}/assistant/requests/${requestId}`
+}
+
+export const getAssistantRequest = async (householdId: string,
+    requestId: string,
+    params: GetAssistantRequestParams, options?: RequestInit): Promise<getAssistantRequestResponse> => {
+
+  const res = await fetch(getGetAssistantRequestUrl(householdId,requestId,params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getAssistantRequestResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getAssistantRequestResponse
+}
+
+
+
+export type resumeAssistantRequestResponse200 = {
+  data: ResumeAssistantRequest200
+  status: 200
+}
+
+export type resumeAssistantRequestResponseSuccess = (resumeAssistantRequestResponse200) & {
+  headers: Headers;
+};
+;
+
+export type resumeAssistantRequestResponse = (resumeAssistantRequestResponseSuccess)
+
+export const getResumeAssistantRequestUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/assistant/requests/resume`
+}
+
+export const resumeAssistantRequest = async (householdId: string,
+    resumeAssistantRequestBody: ResumeAssistantRequestBody, options?: RequestInit): Promise<resumeAssistantRequestResponse> => {
+
+  const res = await fetch(getResumeAssistantRequestUrl(householdId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(resumeAssistantRequestBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: resumeAssistantRequestResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as resumeAssistantRequestResponse
 }
 
 

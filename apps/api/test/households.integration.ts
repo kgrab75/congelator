@@ -25,6 +25,7 @@ const { createApp } = await import(new URL('../dist/app.js', import.meta.url).hr
 const { createInventoryAssistant } = await import(new URL('../dist/assistant/infrastructure/openai-assistant.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/openai-assistant.js');
 const { PostgresAssistantInventory } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-inventory.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-inventory.js');
 const { PostgresAssistantConversations } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-conversations.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-conversations.js');
+const { PostgresAssistantRecovery } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-recovery.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-recovery.js');
 
 const origin = 'https://households.example.test';
 const password = 'Synthetic-password-1!';
@@ -235,7 +236,7 @@ it('rolls back the assistant conversation migration and can reapply it', async (
       to_regclass('app.stock_undo_snapshot') AS previous_migration
     `)).rows).toEqual([{ conversation: null, turn: null, claim: null, previous_migration: 'app.stock_undo_snapshot' }]);
   } finally {
-    expect(await migrateHouseholds(migrationConnection)).toHaveLength(2);
+    expect(await migrateHouseholds(migrationConnection)).toHaveLength(3);
   }
   expect(await migrateHouseholds(migrationConnection)).toEqual([]);
 });
@@ -1125,6 +1126,23 @@ it('serves and deletes the authenticated assistant transcript without requiring 
   expect(await deleted.text()).toBe('');
   expect((await request(path, ownerCookie)).status).toBe(200);
   expect(await (await request(path, ownerCookie)).json()).toEqual([]);
+});
+
+it('deletes only the requested assistant conversation generation', async () => {
+  const home = await create('Assistant generation deletion');
+  const base = `/${home.id}/assistant`;
+  const first = await request(`${base}/conversation`, ownerCookie, {}, origin);
+  expect(first.status).toBe(200);
+  const { conversationId: previous } = await first.json() as { conversationId: string };
+  expect((await request(`${base}/conversations/${previous}`, ownerCookie, undefined, origin, undefined, 'DELETE')).status).toBe(204);
+  const second = await request(`${base}/conversation`, ownerCookie, {}, origin);
+  expect(second.status).toBe(200);
+  const { conversationId: current } = await second.json() as { conversationId: string };
+  expect(current).not.toBe(previous);
+  expect((await request(`${base}/conversations/${previous}`, ownerCookie, undefined, origin, undefined, 'DELETE')).status).toBe(404);
+  expect((await bootstrap.query('SELECT id FROM app.assistant_conversation WHERE id = $1', [current])).rows).toHaveLength(1);
+  expect((await request(`${base}/conversations/${current}`, outsiderCookie, undefined, origin, undefined, 'DELETE')).status).toBe(404);
+  expect((await request(`${base}/conversations/${current}`, ownerCookie, undefined, origin, undefined, 'DELETE')).status).toBe(204);
 });
 
 it('cascades assistant conversation deletion on removal, departure, and household deletion', async () => {
@@ -2625,8 +2643,10 @@ it('isolates assistant HTTP results and rejects a model-supplied foreign referen
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address() as { port: number };
   const endpoint = `http://127.0.0.1:${address.port}/api/households/${first.id}/assistant/messages`;
+  const conversationId = await new PostgresAssistantRecovery(runtime).generation(users[0].id, first.id, sessionId);
+  assert(conversationId);
   const ask = () => fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
-    body: JSON.stringify({ message: 'Structure' }) });
+    body: JSON.stringify({ message: 'Structure', conversationId, requestId: crypto.randomUUID() }) });
   try {
     const response = await ask();
     expect(response.status).toBe(200);
@@ -2691,16 +2711,18 @@ it('rejects an assistant HTTP response and rolls back its turn when its session 
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address() as { port: number };
   const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
+  const conversationId = await new PostgresAssistantRecovery(runtime).generation(users[0].id, home.id, revokedId);
+  assert(conversationId);
   try {
     const pending = fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
-      body: JSON.stringify({ message: 'Mon stock' }) });
+      body: JSON.stringify({ message: 'Mon stock', conversationId, requestId: crypto.randomUUID() }) });
     await readDone;
     await bootstrap.query('BEGIN');
     try {
       await bootstrap.query('SELECT app.lock_household_lifecycle($1)', [home.id]);
       continueAgent();
       await expect.poll(async () => (await concurrentRuntime.query<{ count: string }>(
-        `SELECT count(*)::text AS count FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%complete_assistant_run%'`,
+        `SELECT count(*)::text AS count FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%lock_assistant_action_scope%'`,
       )).rows[0]?.count, { timeout: 5000 }).not.toBe('0');
       await concurrentRuntime.query('DELETE FROM auth.session WHERE id = $1', [revokedId]);
       await bootstrap.query('COMMIT');
@@ -2731,8 +2753,10 @@ it('applies an explicit stock request and requires a separate confirmation for d
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address() as { port: number };
   const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
+  const conversationId = await new PostgresAssistantRecovery(runtime).generation(users[0].id, home.id, sessionId);
+  assert(conversationId);
   const ask = (message: string) => fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
-    body: JSON.stringify({ message }) });
+    body: JSON.stringify({ message, conversationId, requestId: crypto.randomUUID() }) });
   try {
     const consumed = await ask('Consomme 1 portion de soup');
     expect(consumed.status).toBe(200);
@@ -2785,13 +2809,20 @@ it('replays only the unresolved part of an assistant clarification through HTTP'
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address() as { port: number };
   const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
-  const ask = (message: string) => fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
-    body: JSON.stringify({ message }) });
+  const conversationId = await new PostgresAssistantRecovery(runtime).generation(users[0].id, home.id, sessionId);
+  assert(conversationId);
+  const ask = (message: string, requestId = crypto.randomUUID()) => fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ message, conversationId, requestId }) });
   try {
-    const response = await ask('Ajoute 1 portion de fraises dans source puis consomme 1 portion de soup');
+    const initialRequestId = crypto.randomUUID();
+    const requestText = 'Ajoute 1 portion de fraises dans source puis consomme 1 portion de soup';
+    const response = await ask(requestText, initialRequestId);
     expect(response.status).toBe(200);
     const initial = (await response.json() as { message: string }).message;
     expect(initial).toContain('Enregistré');
+    const repeated = await ask(requestText, initialRequestId);
+    expect(repeated.status).toBe(200);
+    expect((await repeated.json() as { message: string }).message).toBe(initial);
     const clarificationId = /précise ([0-9a-f-]{36}) 2/u.exec(initial)?.[1];
     expect(clarificationId).toBeTruthy();
     const clarified = `précise ${clarificationId} 2 : consomme 1 portion de soup dans ${locationId}`;
@@ -2821,8 +2852,10 @@ it('requires confirmation before applying a model-proposed reformulation', async
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address() as { port: number };
   const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
+  const conversationId = await new PostgresAssistantRecovery(runtime).generation(users[0].id, home.id, sessionId);
+  assert(conversationId);
   const ask = (message: string) => fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
-    body: JSON.stringify({ message }) });
+    body: JSON.stringify({ message, conversationId, requestId: crypto.randomUUID() }) });
   try {
     const proposal = await ask('Peux-tu ajouter 1 portion de soup dans source ?');
     expect(proposal.status).toBe(200);
@@ -2861,9 +2894,11 @@ it('does not mutate stock when its conversation is deleted while the action wait
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address() as { port: number };
   const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
+  const conversationId = await new PostgresAssistantRecovery(runtime).generation(users[0].id, home.id, sessionId);
+  assert(conversationId);
   try {
     const pending = fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
-      body: JSON.stringify({ message: 'Consomme 1 portion de soup' }) });
+      body: JSON.stringify({ message: 'Consomme 1 portion de soup', conversationId, requestId: crypto.randomUUID() }) });
     await reached;
     await asActor(users[0].id, async (client) => {
       const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
@@ -2902,9 +2937,11 @@ it('does not mutate stock when the signed-in session is revoked while the action
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address() as { port: number };
   const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
+  const conversationId = await new PostgresAssistantRecovery(runtime).generation(users[0].id, home.id, sessionId);
+  assert(conversationId);
   try {
     const pending = fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
-      body: JSON.stringify({ message: 'Consomme 1 portion de soup' }) });
+      body: JSON.stringify({ message: 'Consomme 1 portion de soup', conversationId, requestId: crypto.randomUUID() }) });
     await reached;
     await asActor(users[0].id, async (client) => {
       const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
@@ -2918,4 +2955,80 @@ it('does not mutate stock when the signed-in session is revoked while the action
     expect((await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>)[0]?.quantity.value).toBe('4');
     expect((await bootstrap.query("SELECT 1 FROM app.stock_movement WHERE household_id = $1 AND source = 'ASSISTANT'", [home.id])).rowCount).toBe(0);
   } finally { release(); await app.close(); }
+});
+
+it('replays a lost assistant HTTP response using the original request identity without duplicating stock', async () => {
+  await migrateHouseholds(migrationConnection);
+  const { home, path } = await stockForChanges({ kind: 'EXACT', value: '4', unit: 'portion' });
+  const sessionId = `assistant-recovery-http-${crypto.randomUUID()}`;
+  await runtime.query(`INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt")
+    VALUES ($1, $2, $3, now() + interval '1 hour', now())`, [sessionId, crypto.randomUUID(), users[0].id]);
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: runtime, origin, resolveActor: async () => users[0].id },
+    resolveAssistantSession: async () => ({ actor: users[0].id, sessionId }),
+    assistant: { async consult() {} },
+  });
+  await app.listen(0, '127.0.0.1');
+  const address = app.getHttpServer().address() as { port: number };
+  const root = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant`;
+  const headers = { origin, 'content-type': 'application/json' };
+  try {
+    const generation = await fetch(`${root}/conversation`, { method: 'POST', headers });
+    expect(generation.status).toBe(200);
+    const { conversationId } = await generation.json() as { conversationId: string };
+    const identity = { conversationId, requestId: crypto.randomUUID() };
+    const message = 'Consomme 1 portion de soup';
+    const ask = (text: string) => fetch(`${root}/messages`, { method: 'POST', headers,
+      body: JSON.stringify({ ...identity, message: text }) });
+    const first = await ask(message);
+    expect(first.status).toBe(200);
+    const expected = await first.json();
+    const retry = await ask(message);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual(expected);
+    expect((await ask('Consomme 2 portions de soup')).status).toBe(409);
+    const status = await fetch(`${root}/requests/${identity.requestId}?conversationId=${conversationId}`);
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({ status: 'completed', answer: (expected as { message: string }).message });
+    const resumed = await fetch(`${root}/requests/resume`, { method: 'POST', headers, body: JSON.stringify(identity) });
+    expect(resumed.status).toBe(200);
+    expect(await resumed.json()).toEqual(expected);
+    expect((await (await request(path, ownerCookie)).json() as Array<{ quantity: { value: string } }>)[0]?.quantity.value).toBe('3');
+    expect((await bootstrap.query("SELECT 1 FROM app.stock_movement WHERE household_id = $1 AND source = 'ASSISTANT'", [home.id])).rowCount).toBe(1);
+    expect((await bootstrap.query('SELECT 1 FROM app.assistant_conversation_turn WHERE conversation_id = $1', [conversationId])).rowCount).toBe(1);
+  } finally { await app.close(); }
+});
+
+it('retries a provider timeout using the same request without duplicating a turn', async () => {
+  await migrateHouseholds(migrationConnection);
+  const home = await create('Assistant provider timeout recovery');
+  const sessionId = `assistant-timeout-${crypto.randomUUID()}`;
+  await runtime.query(`INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt")
+    VALUES ($1, $2, $3, now() + interval '1 hour', now())`, [sessionId, crypto.randomUUID(), users[0].id]);
+  let calls = 0;
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: runtime, origin, resolveActor: async () => users[0].id },
+    resolveAssistantSession: async () => ({ actor: users[0].id, sessionId }),
+    assistant: { async consult(_message, read) { calls += 1; if (calls === 1) throw new Error('simulated timeout'); await read(); } },
+  });
+  await app.listen(0, '127.0.0.1');
+  const address = app.getHttpServer().address() as { port: number };
+  const root = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant`;
+  const headers = { origin, 'content-type': 'application/json' };
+  try {
+    const generation = await fetch(`${root}/conversation`, { method: 'POST', headers });
+    expect(generation.status).toBe(200);
+    const { conversationId } = await generation.json() as { conversationId: string };
+    const identity = { conversationId, requestId: crypto.randomUUID() };
+    const body = JSON.stringify({ ...identity, message: 'Mon stock' });
+    expect((await fetch(`${root}/messages`, { method: 'POST', headers, body })).status).toBe(503);
+    const status = await fetch(`${root}/requests/${identity.requestId}?conversationId=${conversationId}`);
+    expect(await status.json()).toMatchObject({ status: 'pending' });
+    const retry = await fetch(`${root}/messages`, { method: 'POST', headers, body });
+    expect(retry.status).toBe(200);
+    expect(calls).toBe(2);
+    expect((await bootstrap.query('SELECT 1 FROM app.assistant_conversation_turn WHERE conversation_id = $1', [conversationId])).rowCount).toBe(1);
+  } finally { await app.close(); }
 });

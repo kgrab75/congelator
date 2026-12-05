@@ -9,6 +9,7 @@ import { AuthScreen, ResetPasswordScreen, beginGoogle, useGoogleAvailability } f
 import { HouseholdScreen } from './features/household';
 import { HouseholdHome } from './features/household-home';
 import { PrivateWorkspace, newQueryClient, usePrivateScope } from './features/private-scope';
+import { retainPendingRequestsForActor } from './features/assistant-recovery';
 import { Loading, Notice } from './ui/components';
 
 const sessionKey = ['session'];
@@ -58,6 +59,10 @@ function AppRoot() {
     queryFn: ({ signal }) => result(api.getSession(requestOptions(signal))),
     refetchInterval: 10_000,
   });
+
+  useEffect(() => {
+    if (session.isSuccess) retainPendingRequestsForActor(sessionStorage, session.data?.user?.id);
+  }, [session.isSuccess, session.data?.user?.id]);
 
   const refresh = useCallback(async () => {
     setEpoch((value) => value + 1);
