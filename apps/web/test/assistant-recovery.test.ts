@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from 'vitest';
 import { clearPendingRequest, loadPendingRequest, retainPendingRequestsForActor, savePendingRequest } from '../src/features/assistant-recovery';
 
