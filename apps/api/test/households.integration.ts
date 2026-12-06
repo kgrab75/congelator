@@ -16,6 +16,7 @@ import { Client, Pool } from 'pg';
 import type { PoolClient, QueryResult } from 'pg';
 import { afterAll, assert, beforeAll, expect, it } from 'vitest';
 import { Migration20261201001300 } from '../database/household-migrations/Migration20261201001300.ts';
+import { Migration20261201001700 } from '../database/household-migrations/Migration20261201001700.ts';
 import { migrateAuth } from '../database/migrate-auth.ts';
 import { migrateHouseholds } from '../database/migrate-households.ts';
 import type { AssistantPort } from '../src/assistant/application/assistant.js';
@@ -240,7 +241,7 @@ it('rolls back the assistant conversation migration and can reapply it', async (
       to_regclass('app.stock_undo_snapshot') AS previous_migration
     `)).rows).toEqual([{ conversation: null, turn: null, claim: null, previous_migration: 'app.stock_undo_snapshot' }]);
   } finally {
-    expect(await migrateHouseholds(migrationConnection)).toHaveLength(4);
+    expect(await migrateHouseholds(migrationConnection)).toHaveLength(5);
   }
   expect(await migrateHouseholds(migrationConnection)).toEqual([]);
 });
@@ -3342,4 +3343,151 @@ it('persists authoritative interactions, authenticates the action endpoints and 
     expect(result).not.toContain('private provider details');
     expect(parseAssistantFrames(result)).toEqual([{ version: 1, sequence: 1, type: 'error', payload: { code: 'unavailable' } }]);
   } finally { await api.app.close(); }
+});
+
+it('confirms, rejects, edits and isolates household preferences with real PostgreSQL', async () => {
+  const home = await create('Preferences isolation');
+  const other = await create('Preferences other home');
+  await bootstrap.query("INSERT INTO app.membership (household_id, user_id, role) VALUES ($1, $2, 'MEMBER')", [home.id, users[1].id]);
+  const conversation = async (cookie: string) => {
+    const response = await request(`/${home.id}/assistant/conversation`, cookie, {});
+    expect(response.status).toBe(200);
+    return (await response.json() as { conversationId: string }).conversationId;
+  };
+  const ownerConversation = await conversation(ownerCookie);
+  const memberConversation = await conversation(memberCookie);
+  const base = `/${home.id}/preferences`;
+  const stage = async (cookie: string, conversationId: string, scope: string, value: string) => {
+    const response = await request(`${base}/proposals`, cookie, { scope, value, conversationId });
+    expect(response.status).toBe(201);
+    return (await response.json() as { id: string }).id;
+  };
+  const decide = (cookie: string, conversationId: string, id: string, accepted: boolean) =>
+    request(`${base}/proposals/${id}/decision`, cookie, { accepted, conversationId });
+  const personal = await stage(ownerCookie, ownerConversation, 'PERSONAL', 'Tiroir supérieur');
+  expect((await decide(ownerCookie, ownerConversation, personal, true)).status).toBe(200);
+  const rejected = await stage(memberCookie, memberConversation, 'PERSONAL', 'Tiroir inférieur');
+  expect((await decide(memberCookie, memberConversation, rejected, false)).status).toBe(200);
+  expect((await decide(memberCookie, memberConversation, rejected, true)).status).toBe(404);
+  const shared = await stage(ownerCookie, ownerConversation, 'HOUSEHOLD', 'Sac réutilisable');
+  expect((await decide(ownerCookie, ownerConversation, shared, true)).status).toBe(200);
+  expect((await request(`${base}/proposals`, memberCookie, { scope: 'HOUSEHOLD', value: 'Interdit', conversationId: memberConversation })).status).toBe(404);
+  const ownerList = await request(base, ownerCookie);
+  expect(await ownerList.json()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: personal, provenance: 'DECLARED' }), expect.objectContaining({ id: shared, scope: 'HOUSEHOLD' }),
+  ]));
+  expect(await (await request(base, memberCookie)).json()).toEqual([expect.objectContaining({ id: shared })]);
+  expect(await (await request(`/${other.id}/preferences`, ownerCookie)).json()).toEqual([]);
+  expect((await request(base, outsiderCookie)).status).toBe(404);
+  expect((await request(`${base}/${shared}`, memberCookie, { value: 'Interdit' }, origin, undefined, 'PATCH')).status).toBe(404);
+  expect((await request(`${base}/${personal}`, ownerCookie, { value: 'Tiroir central' }, origin, undefined, 'PATCH')).status).toBe(200);
+  expect((await request(`${base}/${shared}`, ownerCookie, undefined, origin, undefined, 'DELETE')).status).toBe(204);
+  const memberPersonal = await stage(memberCookie, memberConversation, 'PERSONAL', 'Personnel');
+  expect((await decide(memberCookie, memberConversation, memberPersonal, true)).status).toBe(200);
+  expect(await (await request(base, ownerCookie)).json()).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: memberPersonal })]));
+  await expect(runtime.query('SELECT * FROM app.preference')).rejects.toMatchObject({ code: '42501' });
+  await expect(runtime.query("INSERT INTO app.preference (household_id, id, scope, kind, value, provenance) VALUES ($1, $2, 'HOUSEHOLD', 'HABIT', 'Forbidden', 'DECLARED')", [home.id, memberPersonal])).rejects.toMatchObject({ code: '42501' });
+  await bootstrap.query('DELETE FROM app.membership WHERE household_id = $1 AND user_id = $2', [home.id, users[1].id]);
+  expect((await request(base, memberCookie)).status).toBe(404);
+  expect((await bootstrap.query('SELECT id FROM app.preference WHERE household_id = $1 AND id = $2', [home.id, memberPersonal])).rowCount).toBe(0);
+});
+
+
+it('rolls back and reapplies the preference migration', async () => {
+  await using orm = await MikroORM.init({
+    ...migrationConnection, user: 'congelator_migrator', dbName: 'congelator',
+    entities: [], discovery: { warnWhenNoEntities: false }, extensions: [Migrator],
+    migrations: { tableName: 'poc_migrations.household_migrations', migrationsList: [Migration20261201001700],
+      disableForeignKeys: false, transactional: true, snapshot: false },
+  });
+  try {
+    expect(await orm.migrator.down('Migration20261201001700')).toHaveLength(1);
+    expect((await bootstrap.query("SELECT to_regclass('app.preference') AS preference")).rows[0].preference).toBeNull();
+  } finally {
+    expect(await migrateHouseholds(migrationConnection)).toHaveLength(1);
+  }
+  expect(await migrateHouseholds(migrationConnection)).toEqual([]);
+});
+
+it('proposes an inferred storage habit through the assistant and requires confirmation', async () => {
+  const home = await create('Assistant preference inference');
+  const other = await create('Assistant preference isolation');
+  const sessionId = `assistant-preference-${crypto.randomUUID()}`;
+  await runtime.query('INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt") VALUES ($1, $2, $3, now() + interval \'1 hour\', now())', [sessionId, crypto.randomUUID(), users[0].id]);
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: runtime, origin, resolveActor: async () => users[0].id },
+    resolveAssistantSession: async () => ({ actor: users[0].id, sessionId }),
+    assistant: { async consult(message, read, session, signal) {
+      const model = new ScriptedModel([[functionCall('proposer_habitude', { citation: message }, { callId: 'habit' })]]);
+      await createInventoryAssistant(model).consult(message, read, session, signal);
+    } },
+  });
+  await app.listen(0, '127.0.0.1');
+  const address = app.getHttpServer().address() as { port: number };
+  const recovery = new PostgresAssistantRecovery(runtime);
+  const conversationId = await recovery.generation(users[0].id, home.id, sessionId);
+  assert(conversationId);
+  const endpoint = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`;
+  const ask = (message: string) => fetch(endpoint, { method: 'POST', headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ message, conversationId, requestId: crypto.randomUUID() }) });
+  try {
+    const proposed = await ask('Je range toujours les légumes dans le tiroir haut.');
+    expect(proposed.status).toBe(200);
+    const answer = await proposed.json() as { message: string };
+    const id = /confirme ([0-9a-f-]{36})/iu.exec(answer.message)?.[1];
+    assert(id);
+    expect((await bootstrap.query('SELECT id FROM app.preference WHERE household_id = $1', [home.id])).rows).toEqual([]);
+    const confirmed = await ask(`confirme ${id}`);
+    expect(confirmed.status).toBe(200);
+    expect((await confirmed.json() as { message: string }).message).toContain('enregistrée');
+    expect((await bootstrap.query('SELECT scope, provenance, value FROM app.preference WHERE household_id = $1', [home.id])).rows)
+      .toEqual([{ scope: 'PERSONAL', provenance: 'INFERRED', value: 'Je range toujours les légumes dans le tiroir haut.' }]);
+    expect((await bootstrap.query('SELECT id FROM app.preference WHERE household_id = $1', [other.id])).rows).toEqual([]);
+  } finally { await app.close(); }
+});
+
+it('reads a short manually confirmed storage habit as current assistant context', async () => {
+  const home = await create('Manual storage habit context');
+  const base = `/${home.id}`;
+  const initialized = await request(`${base}/assistant/conversation`, ownerCookie, {});
+  expect(initialized.status).toBe(200);
+  const { conversationId } = await initialized.json() as { conversationId: string };
+  const staged = await request(`${base}/preferences/proposals`, ownerCookie, { conversationId, scope: 'PERSONAL', value: 'Tiroir supérieur' });
+  expect(staged.status).toBe(201);
+  const { id } = await staged.json() as { id: string };
+  expect((await request(`${base}/preferences/proposals/${id}/decision`, ownerCookie, { conversationId, accepted: true })).status).toBe(200);
+  const excluded = await request(`${base}/preferences/proposals`, ownerCookie, { conversationId, scope: 'PERSONAL', value: 'Tiroir allergie' });
+  expect(excluded.status).toBe(201);
+  const excludedId = (await excluded.json() as { id: string }).id;
+  expect((await request(`${base}/preferences/proposals/${excludedId}/decision`, ownerCookie, { conversationId, accepted: true })).status).toBe(200);
+  const sensitive = await request(`${base}/preferences/proposals`, ownerCookie, { conversationId, scope: 'PERSONAL', value: 'Tiroir haut : les noix me causent un choc anaphylactique.' });
+  expect(sensitive.status).toBe(201);
+  const sensitiveId = (await sensitive.json() as { id: string }).id;
+  expect((await request(`${base}/preferences/proposals/${sensitiveId}/decision`, ownerCookie, { conversationId, accepted: true })).status).toBe(200);
+  const sentence = await request(`${base}/preferences/proposals`, ownerCookie, { conversationId, scope: 'PERSONAL', value: 'Je range les noix dans le tiroir haut après un choc anaphylactique.' });
+  expect(sentence.status).toBe(201);
+  const sentenceId = (await sentence.json() as { id: string }).id;
+  expect((await request(`${base}/preferences/proposals/${sentenceId}/decision`, ownerCookie, { conversationId, accepted: true })).status).toBe(200);
+  const sessionId = `assistant-manual-habit-${crypto.randomUUID()}`;
+  await runtime.query('INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt") VALUES ($1, $2, $3, now() + interval \'1 hour\', now())', [sessionId, crypto.randomUUID(), users[0].id]);
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: runtime, origin, resolveActor: async () => users[0].id },
+    resolveAssistantSession: async () => ({ actor: users[0].id, sessionId }),
+    assistant: { async consult(_message, read) { await read.storageHabits?.(); } },
+  });
+  await app.listen(0, '127.0.0.1');
+  const address = app.getHttpServer().address() as { port: number };
+  try {
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/households/${home.id}/assistant/messages`, {
+      method: 'POST', headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'Où est-ce que je range habituellement mes légumes ?', conversationId, requestId: crypto.randomUUID() }),
+    });
+    expect(response.status).toBe(200);
+    const answer = (await response.json() as { message: string }).message;
+    expect(answer).toContain('Tiroir supérieur');
+    expect(answer).not.toContain('allergie');
+    expect(answer).not.toContain('anaphylactique');
+  } finally { await app.close(); }
 });

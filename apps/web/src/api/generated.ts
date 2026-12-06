@@ -810,6 +810,108 @@ export type ResumeAssistantRequest200 = {
   message: string;
 };
 
+export type ListPreferences200ItemScope = typeof ListPreferences200ItemScope[keyof typeof ListPreferences200ItemScope];
+
+
+export const ListPreferences200ItemScope = {
+  PERSONAL: 'PERSONAL',
+  HOUSEHOLD: 'HOUSEHOLD',
+} as const;
+
+export type ListPreferences200ItemKind = typeof ListPreferences200ItemKind[keyof typeof ListPreferences200ItemKind];
+
+
+export const ListPreferences200ItemKind = {
+  HABIT: 'HABIT',
+} as const;
+
+export type ListPreferences200ItemProvenance = typeof ListPreferences200ItemProvenance[keyof typeof ListPreferences200ItemProvenance];
+
+
+export const ListPreferences200ItemProvenance = {
+  DECLARED: 'DECLARED',
+  INFERRED: 'INFERRED',
+} as const;
+
+export type ListPreferences200Item = {
+  id: string;
+  scope: ListPreferences200ItemScope;
+  kind: ListPreferences200ItemKind;
+  value: string;
+  provenance: ListPreferences200ItemProvenance;
+};
+
+export type ProposePreferenceBodyScope = typeof ProposePreferenceBodyScope[keyof typeof ProposePreferenceBodyScope];
+
+
+export const ProposePreferenceBodyScope = {
+  PERSONAL: 'PERSONAL',
+  HOUSEHOLD: 'HOUSEHOLD',
+} as const;
+
+export type ProposePreferenceBody = {
+  scope: ProposePreferenceBodyScope;
+  value: string;
+  conversationId: string;
+};
+
+export type ProposePreference201 = {
+  id: string;
+};
+
+export type DecidePreferenceBody = {
+  accepted: boolean;
+  conversationId: string;
+};
+
+export type DecidePreference200Status = typeof DecidePreference200Status[keyof typeof DecidePreference200Status];
+
+
+export const DecidePreference200Status = {
+  CONFIRMED: 'CONFIRMED',
+  REJECTED: 'REJECTED',
+  EXPIRED: 'EXPIRED',
+} as const;
+
+export type DecidePreference200 = {
+  status: DecidePreference200Status;
+};
+
+export type UpdatePreferenceBody = {
+  value: string;
+};
+
+export type UpdatePreference200Scope = typeof UpdatePreference200Scope[keyof typeof UpdatePreference200Scope];
+
+
+export const UpdatePreference200Scope = {
+  PERSONAL: 'PERSONAL',
+  HOUSEHOLD: 'HOUSEHOLD',
+} as const;
+
+export type UpdatePreference200Kind = typeof UpdatePreference200Kind[keyof typeof UpdatePreference200Kind];
+
+
+export const UpdatePreference200Kind = {
+  HABIT: 'HABIT',
+} as const;
+
+export type UpdatePreference200Provenance = typeof UpdatePreference200Provenance[keyof typeof UpdatePreference200Provenance];
+
+
+export const UpdatePreference200Provenance = {
+  DECLARED: 'DECLARED',
+  INFERRED: 'INFERRED',
+} as const;
+
+export type UpdatePreference200 = {
+  id: string;
+  scope: UpdatePreference200Scope;
+  kind: UpdatePreference200Kind;
+  value: string;
+  provenance: UpdatePreference200Provenance;
+};
+
 export type AuthCapabilities200 = {
   google: boolean;
 };
@@ -2983,6 +3085,215 @@ export const resumeAssistantRequest = async (householdId: string,
 
   const data: resumeAssistantRequestResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as resumeAssistantRequestResponse
+}
+
+
+
+export type listPreferencesResponse200 = {
+  data: ListPreferences200Item[]
+  status: 200
+}
+
+export type listPreferencesResponseSuccess = (listPreferencesResponse200) & {
+  headers: Headers;
+};
+;
+
+export type listPreferencesResponse = (listPreferencesResponseSuccess)
+
+export const getListPreferencesUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/preferences`
+}
+
+export const listPreferences = async (householdId: string, options?: RequestInit): Promise<listPreferencesResponse> => {
+
+  const res = await fetch(getListPreferencesUrl(householdId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: listPreferencesResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as listPreferencesResponse
+}
+
+
+
+export type proposePreferenceResponse201 = {
+  data: ProposePreference201
+  status: 201
+}
+
+export type proposePreferenceResponseSuccess = (proposePreferenceResponse201) & {
+  headers: Headers;
+};
+;
+
+export type proposePreferenceResponse = (proposePreferenceResponseSuccess)
+
+export const getProposePreferenceUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/preferences/proposals`
+}
+
+export const proposePreference = async (householdId: string,
+    proposePreferenceBody: ProposePreferenceBody, options?: RequestInit): Promise<proposePreferenceResponse> => {
+
+  const res = await fetch(getProposePreferenceUrl(householdId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(proposePreferenceBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: proposePreferenceResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as proposePreferenceResponse
+}
+
+
+
+export type decidePreferenceResponse200 = {
+  data: DecidePreference200
+  status: 200
+}
+
+export type decidePreferenceResponseSuccess = (decidePreferenceResponse200) & {
+  headers: Headers;
+};
+;
+
+export type decidePreferenceResponse = (decidePreferenceResponseSuccess)
+
+export const getDecidePreferenceUrl = (householdId: string,
+    proposalId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/preferences/proposals/${proposalId}/decision`
+}
+
+export const decidePreference = async (householdId: string,
+    proposalId: string,
+    decidePreferenceBody: DecidePreferenceBody, options?: RequestInit): Promise<decidePreferenceResponse> => {
+
+  const res = await fetch(getDecidePreferenceUrl(householdId,proposalId),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(decidePreferenceBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: decidePreferenceResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as decidePreferenceResponse
+}
+
+
+
+export type updatePreferenceResponse200 = {
+  data: UpdatePreference200
+  status: 200
+}
+
+export type updatePreferenceResponseSuccess = (updatePreferenceResponse200) & {
+  headers: Headers;
+};
+;
+
+export type updatePreferenceResponse = (updatePreferenceResponseSuccess)
+
+export const getUpdatePreferenceUrl = (householdId: string,
+    preferenceId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/preferences/${preferenceId}`
+}
+
+export const updatePreference = async (householdId: string,
+    preferenceId: string,
+    updatePreferenceBody: UpdatePreferenceBody, options?: RequestInit): Promise<updatePreferenceResponse> => {
+
+  const res = await fetch(getUpdatePreferenceUrl(householdId,preferenceId),
+  {
+    ...options,
+    method: 'PATCH',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(updatePreferenceBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: updatePreferenceResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as updatePreferenceResponse
+}
+
+
+
+export type deletePreferenceResponse204 = {
+  data: void
+  status: 204
+}
+
+export type deletePreferenceResponseSuccess = (deletePreferenceResponse204) & {
+  headers: Headers;
+};
+;
+
+export type deletePreferenceResponse = (deletePreferenceResponseSuccess)
+
+export const getDeletePreferenceUrl = (householdId: string,
+    preferenceId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/preferences/${preferenceId}`
+}
+
+export const deletePreference = async (householdId: string,
+    preferenceId: string, options?: RequestInit): Promise<deletePreferenceResponse> => {
+
+  const res = await fetch(getDeletePreferenceUrl(householdId,preferenceId),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: deletePreferenceResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as deletePreferenceResponse
 }
 
 

@@ -60,3 +60,7 @@ Datasets synthétiques versionnés : compréhension, ambiguïtés, références,
 
 - **V0.3** — Verify recovery after a crash or network interruption, after a household switch, and after permission revocation. Select model profiles and initial limits after evaluation.
 - **V0.3 and before V1.0** — Use the [product dictation support matrix](PRODUCT.md#product-and-operational-questions) to verify device and browser support and text fallback. Before processing real user conversations, verify provider retention and tracing behavior. Finalize release retention and privacy rules with [Security](SECURITY.md).
+
+## AST-007 storage habits
+
+Personal and household storage habits can be declared manually or proposed in conversation; inferred proposals are personal and require a matching current-message quotation. The server validates supported storage wording and assigns the scope and provenance. The user must confirm or refuse each proposal; neither a model tool call nor a future intention saves it. For questions about storage habits, the assistant reads a bounded projection of confirmed preferences for the current actor and household. The projection is ephemeral, treated as untrusted data, and excluded from persisted SDK items. It does not replace explicit references or current inventory. Preferences are not used for dietary prescriptions, allergies or meal suggestions in V0.3. The manual preferences screen remains available when the model is unavailable.

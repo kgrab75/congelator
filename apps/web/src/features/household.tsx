@@ -11,11 +11,12 @@ import { Equipment } from './equipment';
 import { Catalog } from './catalog';
 import { Inventory } from './inventory';
 import { AssistantConversation } from './assistant';
+import { Preferences } from './preferences';
 import { useHouseholdList } from './household-home';
 import { privateOptions, useHouseholdActions } from './private-scope';
 
 type Actions = ReturnType<typeof useHouseholdActions>;
-const sections = { equipment: Snowflake, inventory: Package, assistant: MessageCircle, catalog: BookOpen, members: Users, settings: Settings };
+const sections = { equipment: Snowflake, inventory: Package, assistant: MessageCircle, preferences: Settings, catalog: BookOpen, members: Users, settings: Settings };
 type Section = keyof typeof sections;
 
 export function HouseholdScreen({ id, onExit, onSwitch }: {
@@ -95,6 +96,7 @@ export function HouseholdScreen({ id, onExit, onSwitch }: {
     </nav>
     {section === 'inventory' ? <Inventory householdId={id} actions={actions} />
       : section === 'assistant' ? <AssistantConversation householdId={id} actions={actions} />
+      : section === 'preferences' ? <Preferences householdId={id} owner={owner} actions={actions} />
       : section === 'catalog' ? <Catalog householdId={id} actions={actions} />
       : section === 'settings' ? <HouseholdSettings household={home} actions={actions} onExit={() => exit(false)} />
       : section === 'members' && owner ? <HouseholdMembers id={id} actions={actions} />
