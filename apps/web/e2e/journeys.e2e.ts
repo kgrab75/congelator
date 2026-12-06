@@ -300,6 +300,7 @@ test('finds catalog products, retries stock commands and changes selected stock'
   await page.goto('/');
   await signIn(page, owner);
   await newHome(page, 'Catalogue maison');
+  await verifyDictation(page);
   await verifyCatalogInitialLoad(page);
   await page.getByLabel('Nom du produit').fill('Soupe maison');
   await page.getByRole('button', { name: 'Ajouter un produit' }).click();
@@ -949,8 +950,8 @@ async function verifyInventoryIsolation(page: Page) {
   await expect(page.getByText('Ratatouille')).toHaveCount(0);
 }
 
-test('dictation offers editable text and keyboard controls with a simulated browser recognizer', async ({ page }) => {
-  await page.addInitScript(() => {
+async function verifyDictation(page: Page) {
+  await page.evaluate(() => {
     class Recognition {
       lang = ''; continuous = false;
       onresult: ((event: unknown) => void) | null = null;
@@ -961,9 +962,6 @@ test('dictation offers editable text and keyboard controls with a simulated brow
     }
     Object.defineProperty(window, 'SpeechRecognition', { value: Recognition, configurable: true });
   });
-  await page.goto('/');
-  await signIn(page, owner);
-  await newHome(page, 'Dictée');
   await page.getByRole('button', { name: 'Assistant', exact: true }).click();
   const input = page.getByLabel('Votre question');
   await expect(input).toBeEnabled();
@@ -983,16 +981,11 @@ test('dictation offers editable text and keyboard controls with a simulated brow
   await input.fill('soupe corrigée');
   await expect(page.getByRole('button', { name: 'Envoyer' })).toBeEnabled();
   await assertNoAccessibilityViolations(page);
-});
-
-test('dictation falls back to text when speech recognition is unavailable', async ({ page }) => {
-  await page.addInitScript(() => {
+  await page.getByRole('button', { name: 'Équipements', exact: true }).click();
+  await page.evaluate(() => {
     Object.defineProperty(window, 'SpeechRecognition', { value: undefined, configurable: true });
     Object.defineProperty(window, 'webkitSpeechRecognition', { value: undefined, configurable: true });
   });
-  await page.goto('/');
-  await signIn(page, owner);
-  await newHome(page, 'Saisie texte');
   await page.getByRole('button', { name: 'Assistant', exact: true }).click();
   await expect(page.getByText(/dictée est indisponible/)).toBeVisible();
   await page.getByLabel('Votre question').focus();
@@ -1001,4 +994,4 @@ test('dictation falls back to text when speech recognition is unavailable', asyn
   await expect(page.getByRole('button', { name: 'Envoyer' })).toBeFocused();
   await expect(page.getByRole('button', { name: 'Envoyer' })).toBeEnabled();
   await assertNoAccessibilityViolations(page);
-});
+}
