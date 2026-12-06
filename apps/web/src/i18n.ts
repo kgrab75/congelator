@@ -41,6 +41,8 @@ export const fr = {
   dictationListening: 'Dictée en cours.', dictationEnded: 'Dictée terminée. Vous pouvez corriger le texte avant envoi.',
   dictationCancelled: 'Dictée annulée.', dictationDenied: 'Accès au microphone refusé. Vous pouvez saisir votre message.',
   dictationError: 'La dictée a échoué. Vous pouvez saisir votre message.',
+  assistantQuotaStatus: 'Assistant : {{interactions}} / {{dailyLimit}} interactions aujourd’hui ; coût estimé ce mois-ci : {{cost}} / {{limit}}.',
+  assistantQuotaAlert: 'Votre utilisation de l’assistant a atteint {{threshold}} % d’une limite. Les fonctions manuelles restent disponibles.',
   assistantPrompt: 'Votre question', assistantSend: 'Envoyer', assistantThinking: 'Recherche en cours…', you: 'Vous',
   assistantInventoryCount_one: '{{count}} élément trouvé dans l’inventaire', assistantInventoryCount_other: '{{count}} éléments trouvés dans l’inventaire',
   assistantDelete: 'Supprimer la conversation', assistantDeleteConfirm: 'Supprimer définitivement cette conversation et son historique ?',

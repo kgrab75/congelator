@@ -8,6 +8,8 @@ import { AppModule } from './app.module.js';
 import { authClientIpHeader } from './auth/infrastructure/better-auth.js';
 import { InventoryModule } from './inventory/feature/inventory.module.js';
 import { AssistantModule } from './assistant/feature/assistant.module.js';
+import type { PostgresAssistantQuota } from './assistant/infrastructure/postgres-assistant-quota.js';
+import type { MeteredModelSettings } from './assistant/infrastructure/metered-model.js';
 import type { AssistantPort } from './assistant/application/assistant.js';
 import { CatalogModule } from './catalog/feature/catalog.module.js';
 import { PreferencesModule } from './preferences/feature/preferences.module.js';
@@ -27,6 +29,8 @@ interface AuthRuntime {
   checkReadiness?: () => Promise<void>;
   households?: HouseholdFeatureOptions;
   assistant?: AssistantPort;
+  assistantQuota?: PostgresAssistantQuota;
+  assistantQuotaSettings?: MeteredModelSettings;
   resolveAssistantSession?: (headers: Request['headers']) => Promise<{ actor: string; sessionId: string } | null>;
 }
 
@@ -68,7 +72,7 @@ export async function createApp(options?: NestApplicationOptions, auth?: AuthRun
     module: AppModule,
     imports: access ? [
       HouseholdsModule.register(access), FreezersModule.register(access), CatalogModule.register(access), InventoryModule.register(access),
-      AssistantModule.register({ ...access, agent: auth?.assistant, resolveSession: auth?.resolveAssistantSession }),
+      AssistantModule.register({ ...access, agent: auth?.assistant, quota: auth?.assistantQuota, quotaSettings: auth?.assistantQuotaSettings, resolveSession: auth?.resolveAssistantSession }),
       PreferencesModule.register({ ...access, resolveSession: auth?.resolveAssistantSession }),
     ] : [],
     providers: [{

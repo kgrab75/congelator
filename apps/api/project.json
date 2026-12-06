@@ -67,6 +67,12 @@
       "cache": false,
       "options": { "cwd": "apps/api", "command": "vitest run --config vitest.auth.config.ts" }
     },
+    "test-assistant-quota": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": ["build"],
+      "options": { "cwd": "apps/api", "command": "vitest run --config vitest.assistant-quota.config.ts" }
+    },
     "test-assistant-pending": {
       "executor": "nx:run-commands",
       "cache": false,

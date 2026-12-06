@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { AssistantQuotaExceeded } from './metering.js';
 import { isDeepStrictEqual } from 'node:util';
 import { parseExplicitInventoryIntent, parseExplicitInventoryRequest } from './explicit-intent.js';
 import type { ExplicitInventoryIntent, ExplicitInventoryRequest } from './explicit-intent.js';
@@ -25,9 +26,9 @@ export interface ReadTools {
 export interface AssistantPort {
   consult(
     message: string, readInventory: ReadTools, session?: unknown, signal?: AbortSignal,
-    reportUsage?: (usage: AssistantUsage) => Promise<void>,
+    reportUsage?: (usage: AssistantUsage) => Promise<void>, scope?: AssistantRecoveryScope, deadline?: number,
   ): Promise<void>;
-  propose?(message: string, signal?: AbortSignal, reportUsage?: (usage: AssistantUsage) => Promise<void>): Promise<string | undefined>;
+  propose?(message: string, signal?: AbortSignal, reportUsage?: (usage: AssistantUsage) => Promise<void>, scope?: AssistantRecoveryScope, deadline?: number): Promise<string | undefined>;
 }
 
 export interface AssistantInventory {
@@ -156,6 +157,7 @@ export class Assistant {
     private readonly mutations?: AssistantMutations,
     private readonly recovery?: AssistantRecoveryStore,
     private readonly runs?: AssistantRunStore,
+    private readonly timeoutMs = 60_000,
   ) {}
 
   async startRun(actor: string, householdId: string, sessionId: string, identity: RequestIdentity, input: unknown,
@@ -219,7 +221,7 @@ export class Assistant {
     identity?: { conversationId: string; requestId: string },
     resumed?: { scope: AssistantRecoveryScope; claim: AssistantRecoveryClaim }, publish?: Publish) {
     const message = parseMessage(input);
-    const requestTimeout = 60_000;
+    const requestTimeout = this.timeoutMs;
     const deadline = performance.now() + requestTimeout;
     const runSignal = AbortSignal.timeout(requestTimeout);
     if ((!resumed || !publish) && !await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
@@ -358,7 +360,7 @@ export class Assistant {
         } else if (requestProposal && incompleteProposal) {
           answer = await this.mutations.perform(actor, householdId, sessionId, [requestProposal], run);
         } else if (requestProposal && this.agent.propose && this.mutations.propose) {
-          const output = await this.agent.propose(message, runSignal, reportUsage);
+          const output = await this.agent.propose(message, runSignal, reportUsage, scope, deadline);
           runSignal.throwIfAborted();
           await ensureAccess();
           const verified = verifiedProposal(output, requestProposal);
@@ -404,7 +406,7 @@ export class Assistant {
             return habits;
           };
         }
-        await this.agent.consult(message, readInventory, session, runSignal, reportUsage);
+        await this.agent.consult(message, readInventory, session, runSignal, reportUsage, scope, deadline);
         await ensureAccess();
         const help = this.mutations
           ? 'Je peux consulter ou mettre à jour le stock de ce foyer. Que souhaites-tu faire ?'
@@ -434,6 +436,21 @@ export class Assistant {
       }
       completed = true;
       return answer;
+    } catch (error) {
+      if (error instanceof AssistantQuotaExceeded) {
+        const answer = error.reason === 'daily-limit' ? 'La limite quotidienne de l’assistant est atteinte.'
+          : error.reason === 'user-budget' ? 'Le budget mensuel de ton assistant est atteint.'
+            : error.reason === 'global-budget' ? 'Le budget mensuel global de l’assistant est atteint.'
+              : 'Le quota de l’assistant est indisponible pour le moment.';
+        const guidance = `${answer} Tu peux toujours utiliser les fonctions manuelles.`;
+        await publish?.([{ type: 'text.delta', payload: { delta: guidance } }]);
+        if (scope && this.recovery && !await this.recovery.complete({ ...scope, message, assistantMessage: guidance, items: [] })) {
+          throw new AssistantUnavailable();
+        }
+        completed = true;
+        return guidance;
+      }
+      throw error;
     } finally {
       if (!completed && conversationId && this.conversations) {
         try {

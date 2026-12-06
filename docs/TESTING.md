@@ -141,3 +141,5 @@ For AST-006, the household HTTP suite exercises run creation and duplicate reque
 For AST-007, the household PostgreSQL integration suite exercises preference confirmation and rejection, edit and deletion, owner-only shared management, personal visibility, household isolation and deletion after membership removal. It uses synthetic users and a disposable database.
 
 For AST-008, the assistant dictation component tests simulate recognition events, permission denial, cancellation and cleanup. The browser journeys exercise an injected recognizer and an unavailable API, editable text, keyboard operation and accessibility. These simulations do not establish microphone, network service or physical-device compatibility; verify actual browser support separately before release.
+
+For AST-009, run `pnpm exec nx run @congelator/api:test-assistant-quota` with disposable PostgreSQL. The quota suite exercises concurrent global and user admission, session and household fences, replay, uncertain dispatches, reconciliation, and aggregate alerts. Unit tests use fake models; they make no paid requests. Model selection requires a separate measured evaluation on synthetic cases.
