@@ -7,6 +7,7 @@ import { Notice, Panel } from '../ui/components';
 import { clearLatestAssistantRun, clearPendingRequest, loadLatestAssistantRun, loadPendingRequest, saveLatestAssistantRun, savePendingRequest } from './assistant-recovery';
 import type { PendingAssistantRequest } from './assistant-recovery';
 import { AssistantInteraction, AssistantInventory } from './assistant-components';
+import { AssistantDictation } from './assistant-dictation';
 import type { AssistantInteractionData } from './assistant-components';
 import { attachAssistantStream, eventSequence } from './assistant-stream';
 import { privateOptions } from './private-scope';
@@ -39,6 +40,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
       { conversationId: recoveryIdentity!.conversationId }, privateOptions(actions, signal ?? options.signal)), false, true),
   });
   const [input, setInput] = useState('');
+  const [dictating, setDictating] = useState(false);
   const [interaction, setInteraction] = useState<AssistantInteractionData | null>(null);
   const [streamText, setStreamText] = useState('');
   const [inventoryCount, setInventoryCount] = useState<number | null>(null);
@@ -46,6 +48,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
   const [clarificationTarget, setClarificationTarget] = useState<{ id: string; slot: number } | null>(null);
   useEffect(() => {
     setInput('');
+    setDictating(false);
     setInteraction(null);
     setStreamText('');
     setInventoryCount(null);
@@ -263,6 +266,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
 
   function send(event: FormEvent) {
     event.preventDefault();
+    if (dictating) return;
     void sendMessage(clarificationTarget ? `précise ${clarificationTarget.id} ${clarificationTarget.slot} : ${input}` : input);
   }
 
@@ -404,7 +408,9 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
         <textarea id="assistant-message" value={input} maxLength={1000} rows={3} disabled={pending || deleting || conversation.isLoading || Boolean(recoveryIdentity && recoveryStatus.data?.status !== 'unknown')}
           onChange={(event) => setInput(event.target.value)} />
       </label>
-      <button className="button" type="submit" disabled={pending || deleting || conversation.isLoading || !input.trim() || Boolean(recoveryIdentity && recoveryStatus.data?.status !== 'unknown')}>
+      <AssistantDictation key={`${actions.user.id}:${householdId}`} disabled={pending || deleting || conversation.isLoading || Boolean(recoveryIdentity && recoveryStatus.data?.status !== 'unknown')}
+        onActive={setDictating} onText={(text) => setInput((value) => `${value}${value && !/\s$/.test(value) ? ' ' : ''}${text}`.slice(0, 1000))} />
+      <button className="button" type="submit" disabled={dictating || pending || deleting || conversation.isLoading || !input.trim() || Boolean(recoveryIdentity && recoveryStatus.data?.status !== 'unknown')}>
         {t(pending || deleting || conversation.isLoading ? 'assistantThinking' : 'assistantSend')}
       </button>
     </form>
