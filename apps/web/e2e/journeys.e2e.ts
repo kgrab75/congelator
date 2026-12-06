@@ -300,6 +300,7 @@ test('finds catalog products, retries stock commands and changes selected stock'
   await page.goto('/');
   await signIn(page, owner);
   await newHome(page, 'Catalogue maison');
+  await verifyDictation(page);
   await verifyCatalogInitialLoad(page);
   await page.getByLabel('Nom du produit').fill('Soupe maison');
   await page.getByRole('button', { name: 'Ajouter un produit' }).click();
@@ -947,4 +948,50 @@ async function verifyInventoryIsolation(page: Page) {
   await page.goto(stockedHome);
   await expect(page.getByRole('alert')).toContainText('Ce foyer n’est plus accessible');
   await expect(page.getByText('Ratatouille')).toHaveCount(0);
+}
+
+async function verifyDictation(page: Page) {
+  await page.evaluate(() => {
+    class Recognition {
+      lang = ''; continuous = false;
+      onresult: ((event: unknown) => void) | null = null;
+      onend: (() => void) | null = null;
+      start() { this.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'soupe' } }] }); }
+      stop() { this.onend?.(); }
+      abort() { this.onend?.(); }
+    }
+    Object.defineProperty(window, 'SpeechRecognition', { value: Recognition, configurable: true });
+  });
+  await page.getByRole('button', { name: 'Assistant', exact: true }).click();
+  const input = page.getByLabel('Votre question');
+  await expect(input).toBeEnabled();
+  await page.getByRole('button', { name: 'Démarrer la dictée' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(input).toHaveValue('soupe');
+  await expect(page.getByRole('button', { name: 'Envoyer' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Arrêter la dictée' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('button', { name: 'Démarrer la dictée' })).toBeFocused();
+  await expect(page.getByRole('status')).toContainText('Dictée terminée');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Annuler la dictée' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('button', { name: 'Démarrer la dictée' })).toBeFocused();
+  await input.fill('soupe corrigée');
+  await expect(page.getByRole('button', { name: 'Envoyer' })).toBeEnabled();
+  await assertNoAccessibilityViolations(page);
+  await page.getByRole('button', { name: 'Équipements', exact: true }).click();
+  await page.evaluate(() => {
+    Object.defineProperty(window, 'SpeechRecognition', { value: undefined, configurable: true });
+    Object.defineProperty(window, 'webkitSpeechRecognition', { value: undefined, configurable: true });
+  });
+  await page.getByRole('button', { name: 'Assistant', exact: true }).click();
+  await expect(page.getByText(/dictée est indisponible/)).toBeVisible();
+  await page.getByLabel('Votre question').focus();
+  await page.keyboard.type('Texte manuel');
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Envoyer' })).toBeFocused();
+  await expect(page.getByRole('button', { name: 'Envoyer' })).toBeEnabled();
+  await assertNoAccessibilityViolations(page);
 }
