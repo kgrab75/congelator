@@ -21,6 +21,7 @@ import { Migration20261201001400 } from './household-migrations/Migration2026120
 import { Migration20261201001500 } from './household-migrations/Migration20261201001500.ts';
 import { Migration20261201001600 } from './household-migrations/Migration20261201001600.ts';
 import { Migration20261201001700 } from './household-migrations/Migration20261201001700.ts';
+import { Migration20261201001800 } from './household-migrations/Migration20261201001800.ts';
 
 export async function migrateHouseholds(
   { host, port, password }: { host: string; port: number; password: string },
@@ -45,6 +46,7 @@ export async function migrateHouseholds(
         Migration20261201001500,
         Migration20261201001600,
         Migration20261201001700,
+        Migration20261201001800,
       ],
       disableForeignKeys: false,
       transactional: true,

@@ -696,6 +696,17 @@ export type AddStockBody = {
   quantity: StockQuantity;
 };
 
+export type GetAssistantQuota200 = {
+  /** @minimum 0 */
+  dailyInteractions: number;
+  /** @minimum 1 */
+  dailyLimit: number;
+  /** @minimum 0 */
+  monthlyCostMicros: number;
+  /** @minimum 1 */
+  monthlyLimitMicros: number;
+};
+
 export type GetAssistantConversation200ItemRole = typeof GetAssistantConversation200ItemRole[keyof typeof GetAssistantConversation200ItemRole];
 
 
@@ -2495,6 +2506,46 @@ export const reconcileMissingStock = async (householdId: string,
 
   const data: reconcileMissingStockResponse['data'] = body ? JSON.parse(body) : undefined
   return { data, status: res.status, headers: res.headers } as reconcileMissingStockResponse
+}
+
+
+
+export type getAssistantQuotaResponse200 = {
+  data: GetAssistantQuota200
+  status: 200
+}
+
+export type getAssistantQuotaResponseSuccess = (getAssistantQuotaResponse200) & {
+  headers: Headers;
+};
+;
+
+export type getAssistantQuotaResponse = (getAssistantQuotaResponseSuccess)
+
+export const getGetAssistantQuotaUrl = (householdId: string,) => {
+
+
+
+
+  return `/api/households/${householdId}/assistant/quota`
+}
+
+export const getAssistantQuota = async (householdId: string, options?: RequestInit): Promise<getAssistantQuotaResponse> => {
+
+  const res = await fetch(getGetAssistantQuotaUrl(householdId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getAssistantQuotaResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getAssistantQuotaResponse
 }
 
 

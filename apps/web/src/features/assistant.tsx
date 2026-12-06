@@ -30,6 +30,17 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
       (options) => api.getAssistantConversation(householdId, privateOptions(actions, signal ?? options.signal)), false,
     ),
   });
+  const quotaKey = [...actions.queryKey, 'assistant-quota'];
+  const quota = useQuery({
+    queryKey: quotaKey,
+    queryFn: ({ signal }) => actions.run(
+      (options) => api.getAssistantQuota(householdId, privateOptions(actions, signal ?? options.signal)), false,
+    ),
+    retry: false,
+  });
+  const quotaRatio = quota.data ? Math.max(quota.data.dailyInteractions / quota.data.dailyLimit,
+    quota.data.monthlyCostMicros / quota.data.monthlyLimitMicros) : 0;
+  const quotaAlert = quotaRatio >= 1 ? 100 : quotaRatio >= 0.8 ? 80 : quotaRatio >= 0.5 ? 50 : 0;
   const messages = conversation.data ?? [];
   const recoveryScope = { actor: actions.user.id, household: householdId };
   const [recoveryIdentity, setRecoveryIdentity] = useState<PendingAssistantRequest | null>(() => loadPendingRequest(sessionStorage, recoveryScope));
@@ -139,6 +150,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
   const [error, setError] = useState('');
 
   async function markRequestCompleted(identity: PendingAssistantRequest) {
+    void queryClient.invalidateQueries({ queryKey: quotaKey, exact: true });
     const requestKey = [...conversationKey, 'request', identity.requestId];
     // Do not let an earlier status read overwrite this confirmed completion.
     await queryClient.cancelQueries({ queryKey: requestKey, exact: true });
@@ -166,6 +178,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
   }
 
   async function refreshRecoveryStatus(identity: PendingAssistantRequest) {
+    void queryClient.invalidateQueries({ queryKey: quotaKey, exact: true });
     const requestKey = [...conversationKey, 'request', identity.requestId];
     await queryClient.cancelQueries({ queryKey: requestKey, exact: true });
     await queryClient.fetchQuery({
@@ -369,6 +382,10 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
 
   return <Panel title={t('assistant')}>
     <p className="muted">{t('assistantIntro')}</p>
+    {quota.data && <p className="muted">{t('assistantQuotaStatus', { interactions: quota.data.dailyInteractions,
+      dailyLimit: quota.data.dailyLimit, cost: new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' }).format(quota.data.monthlyCostMicros / 1_000_000),
+      limit: new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' }).format(quota.data.monthlyLimitMicros / 1_000_000) })}</p>}
+    {quotaAlert > 0 && <Notice>{t('assistantQuotaAlert', { threshold: quotaAlert })}</Notice>}
     {messages.length > 0 && <ol className="assistant-messages" aria-live="polite">
       {messages.map((item, index) => {
         return <li key={`${index}-${item.role}`} className={`assistant-message assistant-message-${item.role}`}>

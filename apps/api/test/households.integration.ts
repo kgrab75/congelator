@@ -241,7 +241,10 @@ it('rolls back the assistant conversation migration and can reapply it', async (
       to_regclass('app.stock_undo_snapshot') AS previous_migration
     `)).rows).toEqual([{ conversation: null, turn: null, claim: null, previous_migration: 'app.stock_undo_snapshot' }]);
   } finally {
-    expect(await migrateHouseholds(migrationConnection)).toHaveLength(5);
+    expect((await migrateHouseholds(migrationConnection)).map(({ name }) => name)).toEqual([
+      'Migration20261201001300', 'Migration20261201001400', 'Migration20261201001500',
+      'Migration20261201001600', 'Migration20261201001700', 'Migration20261201001800',
+    ]);
   }
   expect(await migrateHouseholds(migrationConnection)).toEqual([]);
 });

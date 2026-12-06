@@ -13,6 +13,8 @@ import type { AssistantPort } from '../application/assistant.js';
 import { PostgresAssistantConversations } from '../infrastructure/postgres-assistant-conversations.js';
 import { PostgresAssistantMutations } from '../infrastructure/postgres-assistant-mutations.js';
 import { PostgresAssistantRecovery } from '../infrastructure/postgres-assistant-recovery.js';
+import type { PostgresAssistantQuota } from '../infrastructure/postgres-assistant-quota.js';
+import type { MeteredModelSettings } from '../infrastructure/metered-model.js';
 import { PostgresAssistantInventory } from '../infrastructure/postgres-assistant-inventory.js';
 import { runIdentitySchema, runInputSchema, runStartedSchema, runStatusSchema, uuidField } from './assistant-run-contract.js';
 
@@ -21,6 +23,8 @@ export interface AssistantFeatureOptions {
   origin: string;
   resolveActor(headers: Request['headers']): Promise<string | null>;
   agent?: AssistantPort;
+  quota?: PostgresAssistantQuota;
+  quotaSettings?: MeteredModelSettings;
   resolveSession?: (headers: Request['headers']) => Promise<{ actor: string; sessionId: string } | null>;
 }
 
@@ -40,6 +44,24 @@ class AssistantController {
     @Inject(conversationsToken) private readonly conversations: PostgresAssistantConversations,
     @Inject(recoveryToken) private readonly recovery: PostgresAssistantRecovery,
   ) {}
+
+  @Get('quota')
+  @Header('Cache-Control', 'no-store')
+  @jsonOperation('getAssistantQuota', 200, objectSchema({
+    dailyInteractions: { type: 'integer', minimum: 0 }, dailyLimit: { type: 'integer', minimum: 1 },
+    monthlyCostMicros: { type: 'integer', minimum: 0 }, monthlyLimitMicros: { type: 'integer', minimum: 1 },
+  }))
+  async quota(@Req() request: Request, @Param('householdId') id: string) {
+    const actor = await this.requireActor(request);
+    const householdId = await this.parseHouseholdId(id);
+    const sessionId = await this.requireSession(request, actor);
+    if (!await new PostgresAssistantInventory(this.access.pool).authorize(actor, householdId)) throw new NotFoundException();
+    if (!this.access.quota || !this.access.quotaSettings) throw new ServiceUnavailableException();
+    const usage = await this.access.quota.readUserUsage(actor, sessionId);
+    if (!usage) throw new NotFoundException();
+    return { ...usage, dailyLimit: this.access.quotaSettings.limits.dailyInteractions,
+      monthlyLimitMicros: this.access.quotaSettings.limits.userMonthlyBudgetMicros };
+  }
 
   @Get('messages')
   @Header('Cache-Control', 'no-store')
@@ -374,6 +396,7 @@ export class AssistantModule {
         options.agent ?? { async consult() { throw new Error('Assistant is unavailable'); } },
         new PostgresAssistantInventory(options.pool), conversations, undefined,
         new PostgresAssistantMutations(options.pool), recovery, recovery,
+        Math.min(options.quotaSettings?.timeoutMs ?? 60_000, 60_000),
       ) },
       { provide: accessToken, useValue: options },
       { provide: conversationsToken, useValue: conversations },

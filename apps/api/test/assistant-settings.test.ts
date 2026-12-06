@@ -9,7 +9,7 @@ describe('assistant runtime settings', () => {
 
   it('uses the economical default model and trims the configured secret', () => {
     expect(readAssistantSettings({ CONGELATOR_AI_API_KEY: ' test-key ' })).toEqual({
-      apiKey: 'test-key', model: 'gpt-5.6-luna',
+      apiKey: 'test-key', model: 'gpt-6-luna',
     });
   });
 

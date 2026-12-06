@@ -8,6 +8,7 @@ import type * as StreamModule from '../src/features/assistant-stream';
 
 vi.mock('../src/api/generated', () => ({
   getAssistantConversation: vi.fn(),
+  getAssistantQuota: vi.fn(),
   deleteAssistantConversation: vi.fn(),
   deleteAssistantConversationGeneration: vi.fn(),
   askAssistant: vi.fn(),
@@ -37,6 +38,7 @@ import { PrivateWorkspace, useHouseholdActions } from '../src/features/private-s
 
 beforeEach(() => {
   sessionStorage.clear();
+  vi.mocked(api.getAssistantQuota).mockRejectedValue(new Error('Quota unavailable'));
   vi.mocked(api.initializeAssistantConversation).mockResolvedValue({ data: { conversationId: '00000000-0000-4000-8000-000000000001' }, status: 200 } as never);
   vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'pending' }, status: 200 } as never);
   vi.mocked(api.startAssistantRun).mockImplementation(async (household, body, options) => {
@@ -737,4 +739,21 @@ it('discards the older session recovery on the server before unlocking the same 
   expect(api.resumeAssistantRequest).not.toHaveBeenCalled();
   expect(api.startAssistantRun).not.toHaveBeenCalled();
   expect(api.deleteAssistantConversation).not.toHaveBeenCalled();
+});
+
+
+it('shows the signed-in user’s quota and a threshold warning', async () => {
+  const householdId = 'household-1';
+  const signal = new AbortController().signal;
+  const actions = { user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.getAssistantQuota).mockResolvedValue({ status: 200, data: { dailyInteractions: 24, dailyLimit: 30,
+    monthlyCostMicros: 500_000, monthlyLimitMicros: 2_000_000 } } as never);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+  expect(await screen.findByText(/atteint 80 %/)).toBeTruthy();
+  expect(screen.getByText(/24 \/ 30 interactions/)).toBeTruthy();
+  expect(api.getAssistantQuota).toHaveBeenCalledWith(householdId, expect.objectContaining({ signal: expect.any(AbortSignal) }));
 });
