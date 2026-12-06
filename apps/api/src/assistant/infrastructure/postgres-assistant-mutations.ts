@@ -8,6 +8,8 @@ import type { AssistantInteraction } from '../application/run-events.js';
 import type { ExplicitInventoryIntent, InventoryReference } from '../application/explicit-intent.js';
 import { acceptsClarification, matchesStockReferences, planRemainingStockActions, planStockActions, positionLabel } from '../application/plan-stock-action.js';
 import type { ClarificationField, PlannedStockResult, ResolvedIntent, StockSnapshot } from '../application/plan-stock-action.js';
+import { isStorageHabit, storageContextHint } from '../application/storage-habits.js';
+import type { StorageHabitProposal } from '../application/storage-habits.js';
 import { actionSignature, clarificationProgressSchema, readClarification, saveClarification } from './postgres-assistant-clarifications.js';
 import type { Clarification, ClarificationProgress } from './postgres-assistant-clarifications.js';
 import { PostgresAssistantInventory } from './postgres-assistant-inventory.js';
@@ -132,9 +134,25 @@ function answerText(result: EffectResult) {
   return typeof result === 'string' ? result : result.answer;
 }
 
-type Scope = { client: PoolClient; actor: string; householdId: string; assertRun: () => Promise<void> };
+type Scope = { client: PoolClient; actor: string; householdId: string; conversationId: string; sessionId: string; assertRun: () => Promise<void> };
 
 const uuid = z.uuid();
+const preferenceActionId = uuid.refine((id) => id[14] === '8');
+const storedHabit = z.object({ scope: z.enum(['PERSONAL', 'HOUSEHOLD']), value: z.string() });
+const habitDecisions = {
+  CONFIRMED: 'L’habitude a été enregistrée.',
+  REJECTED: 'Proposition refusée.',
+  EXPIRED: 'Cette proposition d’habitude a expiré.',
+  UNAVAILABLE: 'Cette proposition d’habitude est indisponible.',
+};
+
+function newPreferenceActionId() {
+  // Use RFC 9562 custom UUIDs to route existing confirmation buttons without
+  // ever trying a preference decision against the stock action store.
+  const id = randomUUID();
+  return `${id.slice(0, 14)}8${id.slice(15)}`;
+}
+
 const clarificationBindingSchema = z.strictObject({ id: uuid, revision: z.number().int().positive() });
 const clarificationDraftSchema = clarificationBindingSchema.extend({
   revision: z.number().int().nonnegative(),
@@ -152,6 +170,10 @@ const effectSchema = z.discriminatedUnion('type', [
   }),
   z.strictObject({ type: z.literal('CONFIRM'), current, actionId: uuid }),
   z.strictObject({ type: z.literal('CANCEL'), current, actionId: uuid }),
+  z.strictObject({ type: z.literal('PREFERENCE_PROPOSAL'), actionId: preferenceActionId, habit: storedHabit.extend({
+    kind: z.literal('HABIT'), value: z.string().refine(isStorageHabit), provenance: z.enum(['DECLARED', 'INFERRED']),
+  }).strict().refine(({ scope, provenance }) => scope === 'PERSONAL' || provenance === 'DECLARED') }),
+  z.strictObject({ type: z.literal('PREFERENCE_DECISION'), actionId: preferenceActionId, accepted: z.boolean() }),
 ]);
 const recoveryPlanSchema = z.strictObject({ version: z.literal(1), effect: effectSchema });
 type Effect = z.output<typeof effectSchema>;
@@ -179,7 +201,8 @@ export class PostgresAssistantMutations implements AssistantMutations {
   private async inScope<T>(
     actor: string, householdId: string, sessionId: string, run: AssistantMutationRun, work: (scope: Scope) => Promise<T>,
   ) {
-    if (!run?.conversationId) throw new AssistantUnavailable();
+    const conversationId = run?.conversationId;
+    if (!conversationId) throw new AssistantUnavailable();
     return this.pending.withActionScope(actor, householdId, sessionId, run.deadline, async (client) => {
       const assertRun = async () => {
         assertDeadline(run);
@@ -193,7 +216,7 @@ export class PostgresAssistantMutations implements AssistantMutations {
         assertDeadline(run);
       };
       await assertRun();
-      const answer = await work({ client, actor, householdId, assertRun });
+      const answer = await work({ client, actor, householdId, conversationId, sessionId, assertRun });
       await assertRun();
       if (!await lockActiveSession(client, actor, sessionId)) throw new RollbackPending('unavailable');
       assertDeadline(run);
@@ -292,6 +315,30 @@ export class PostgresAssistantMutations implements AssistantMutations {
       }
       return this.draftEffect(scope, { ...plan, requiresConfirmation: true }, snapshot, null);
     });
+  }
+
+  async proposeHabit(actor: string, householdId: string, sessionId: string, preference: StorageHabitProposal, run: AssistantMutationRun) {
+    const { scope, kind, value, provenance } = preference;
+    if (!isStorageHabit(value) || (provenance === 'INFERRED' && scope !== 'PERSONAL')) {
+      throw new AssistantUnavailable();
+    }
+    return this.execute(actor, householdId, sessionId, run, async () => ({
+      type: 'PREFERENCE_PROPOSAL', actionId: newPreferenceActionId(), habit: { scope, kind, value, provenance },
+    }));
+  }
+
+  async readHabits(actor: string, householdId: string, sessionId: string, run: AssistantMutationRun) {
+    const result = await this.inScope(actor, householdId, sessionId, run, async ({ client }) => {
+      const { rows } = await client.query<{ result: unknown }>('SELECT app.list_preferences($1) AS result', [householdId]);
+      const habits = z.array(storedHabit).nullable().parse(rows[0]?.result);
+      if (!habits) throw new RollbackPending('unavailable');
+      return habits.flatMap(({ scope, value }) => {
+        const hint = storageContextHint(value);
+        return hint === null ? [] : [{ scope, value: hint }];
+      }).slice(0, 4);
+    });
+    if (!Array.isArray(result)) throw new AssistantUnavailable();
+    return result;
   }
 
   async clarify(
@@ -394,6 +441,7 @@ export class PostgresAssistantMutations implements AssistantMutations {
 
   private async applyEffect(scope: Scope, effect: Effect): Promise<EffectResult> {
     if (effect.type === 'REPLY') return effect.answer;
+    if (effect.type === 'PREFERENCE_PROPOSAL' || effect.type === 'PREFERENCE_DECISION') return this.applyPreference(scope, effect);
     const { client, householdId, assertRun } = scope;
     const current = await readClarification(client, householdId);
     if (current?.id !== effect.current?.id || current?.revision !== effect.current?.revision) {
@@ -423,6 +471,29 @@ export class PostgresAssistantMutations implements AssistantMutations {
       case 'CONFIRM':
         return this.confirmAction(scope, effect.actionId, current);
     }
+  }
+
+  private async applyPreference({ client, householdId, conversationId, sessionId }: Scope,
+    effect: Extract<Effect, { type: 'PREFERENCE_PROPOSAL' | 'PREFERENCE_DECISION' }>): Promise<EffectResult> {
+    const { actionId } = effect;
+    if (effect.type === 'PREFERENCE_DECISION') {
+      const { rows } = await client.query<{ result: keyof typeof habitDecisions }>(
+        'SELECT app.decide_preference($1, $2, $3, $4, $5) AS result', [householdId, conversationId, sessionId, actionId, effect.accepted],
+      );
+      return habitDecisions[rows[0]?.result] ?? habitDecisions.UNAVAILABLE;
+    }
+    const { scope, kind, value, provenance } = effect.habit;
+    const { rows } = await client.query<{ result: boolean }>(
+      'SELECT app.stage_preference($1, $2, $3, $4, $5, $6, $7, $8) AS result',
+      [householdId, conversationId, sessionId, actionId, scope, kind, value, provenance],
+    );
+    if (rows[0]?.result !== true) return habitDecisions.UNAVAILABLE;
+    const label = scope === 'PERSONAL' ? 'Habitude personnelle' : 'Habitude partagée avec le foyer';
+    const message = `${label} proposée : « ${value} »\nConfirme l’enregistrement dans les cinq minutes.`;
+    return {
+      answer: `${message}\nÉcris « confirme ${actionId} » pour enregistrer, ou « annule action ${actionId} » pour refuser.`,
+      interaction: { type: 'confirmation', payload: { actionId, message } },
+    };
   }
 
   private async applyStock(
@@ -469,14 +540,22 @@ export class PostgresAssistantMutations implements AssistantMutations {
   }
 
   async cancel(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun) {
+    if (preferenceActionId.safeParse(actionId).success) return this.decideHabit(actor, householdId, sessionId, actionId, false, run);
     return this.execute(actor, householdId, sessionId, run, async ({ client }) => ({
       type: 'CANCEL', actionId: actionId.toLowerCase(), current: bind(await readClarification(client, householdId)),
     }));
   }
 
   async confirm(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun) {
+    if (preferenceActionId.safeParse(actionId).success) return this.decideHabit(actor, householdId, sessionId, actionId, true, run);
     return this.execute(actor, householdId, sessionId, run, async ({ client }) => ({
       type: 'CONFIRM', actionId: actionId.toLowerCase(), current: bind(await readClarification(client, householdId)),
+    }));
+  }
+
+  private decideHabit(actor: string, householdId: string, sessionId: string, actionId: string, accepted: boolean, run: AssistantMutationRun) {
+    return this.execute(actor, householdId, sessionId, run, async () => ({
+      type: 'PREFERENCE_DECISION', actionId: actionId.toLowerCase(), accepted,
     }));
   }
 

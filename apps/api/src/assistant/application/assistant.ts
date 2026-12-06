@@ -6,6 +6,8 @@ import { BufferedAssistantSession } from './conversations.js';
 import type { AssistantConversationStore } from './conversations.js';
 import type { AssistantRecoveryClaim, AssistantRecoveryScope, AssistantRecoveryStore } from './recovery.js';
 import type { AssistantRunEventBody, AssistantRunStore, AssistantToolName, AssistantUsage } from './run-events.js';
+import { asksAboutStorageHabits, declaredStorageHabit, inferredStorageHabit } from './storage-habits.js';
+import type { StorageHabitProposal } from './storage-habits.js';
 
 export interface InventoryFact {
   product: string;
@@ -17,6 +19,8 @@ export interface ReadTools {
   searchProducts?: (search: string) => Promise<unknown[] | null>;
   freezerStructure?: () => Promise<unknown[] | null>;
   stockHistory?: () => Promise<unknown[] | null>;
+  suggestStorageHabit?: (evidence: unknown) => boolean;
+  storageHabits?: () => Promise<readonly { scope: StorageHabitProposal['scope']; value: string }[]>;
 }
 export interface AssistantPort {
   consult(
@@ -47,6 +51,8 @@ export interface AssistantMutations {
   resume?(actor: string, householdId: string, sessionId: string, run: AssistantMutationRun): Promise<string>;
   perform(actor: string, householdId: string, sessionId: string, intents: readonly ExplicitInventoryIntent[], run: AssistantMutationRun): Promise<string>;
   propose?(actor: string, householdId: string, sessionId: string, intent: ExplicitInventoryIntent, run: AssistantMutationRun): Promise<string>;
+  proposeHabit?(actor: string, householdId: string, sessionId: string, preference: StorageHabitProposal, run: AssistantMutationRun): Promise<string>;
+  readHabits?(actor: string, householdId: string, sessionId: string, run: AssistantMutationRun): ReturnType<NonNullable<ReadTools['storageHabits']>>;
   confirm(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun): Promise<string>;
   cancel(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun): Promise<string>;
   clarify(actor: string, householdId: string, sessionId: string, clarificationId: string, slot: number,
@@ -236,6 +242,7 @@ export class Assistant {
     let read = false;
     let otherAnswer: string | null = null;
     let completed = false;
+    let preferenceProposal = false;
     try {
       const sessionItems = conversationId && this.conversations
         ? await this.conversations.getSessionItems(actor, householdId, conversationId, runId)
@@ -316,6 +323,8 @@ export class Assistant {
         || (parsedProposal.operation === 'ADD' && !parsedProposal.destination)
         || (parsedProposal.operation === 'UNDO' && !parsedProposal.movementId));
       const requestProposal = incompleteProposal || (this.agent.propose && this.mutations?.propose) ? parsedProposal : null;
+      const mutationRun = { conversationId, runId, deadline, signal: runSignal, ...(scope && { recovery: scope }), streaming: !!publish };
+      const declaredHabit = this.mutations?.proposeHabit && declaredStorageHabit(message);
       let answer: string;
       if (recoveryClaim?.status === 'acquired' && recoveryClaim.journal.receipt !== null) {
         answer = recoveryClaim.journal.receipt;
@@ -333,9 +342,15 @@ export class Assistant {
           { type: 'message', role: 'user', status: 'completed', content: [{ type: 'input_text', text: message }] },
           { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: answer }] },
         ]);
+      } else if (declaredHabit !== undefined && this.mutations?.proposeHabit) {
+        if (!sessionId || !conversationId) throw new AssistantUnavailable();
+        await ensureAccess();
+        preferenceProposal = true;
+        answer = declaredHabit ? await this.mutations.proposeHabit(actor, householdId, sessionId, declaredHabit, mutationRun)
+          : 'Indique une habitude de rangement liée à un emplacement du congélateur, en 200 caractères maximum.';
       } else if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference)) {
         if (!sessionId) throw new AssistantUnavailable();
-        const run = { conversationId, runId, deadline, signal: runSignal, ...(scope && { recovery: scope }), streaming: !!publish };
+        const run = mutationRun;
         await ensureAccess();
         if (ambiguousReference) {
           answer = clarifyReference(ambiguousReference);
@@ -367,25 +382,53 @@ export class Assistant {
           { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: answer }] },
         ]);
       } else {
+        let suggestedHabit: StorageHabitProposal | null = null;
+        let habitAnswer: string | null = null;
+        const mutations = this.mutations;
+        const candidate = sessionId && conversationId && mutations?.proposeHabit && inferredStorageHabit(message, message);
+        if (candidate) {
+          readInventory.suggestStorageHabit = (evidence) => {
+            if (evidence !== message) return false;
+            suggestedHabit = candidate;
+            return true;
+          };
+        }
+        if (sessionId && conversationId && mutations?.readHabits && asksAboutStorageHabits(message)) {
+          const readHabits = mutations.readHabits.bind(mutations);
+          readInventory.storageHabits = async () => {
+            await ensureAccess();
+            const habits = await readHabits(actor, householdId, sessionId, mutationRun);
+            habitAnswer = habits.length ? ['Voici les habitudes de rangement enregistrées :', ...habits.map(({ scope, value }) =>
+              `- ${scope === 'PERSONAL' ? 'Personnelle' : 'Foyer'} — ${value}`)].join('\n')
+              : 'Aucune habitude de rangement enregistrée pour ce foyer.';
+            return habits;
+          };
+        }
         await this.agent.consult(message, readInventory, session, runSignal, reportUsage);
         await ensureAccess();
         const help = this.mutations
           ? 'Je peux consulter ou mettre à jour le stock de ce foyer. Que souhaites-tu faire ?'
           : 'Je peux consulter le stock de ce foyer. Que souhaites-tu savoir ?';
-        answer = otherAnswer ?? (!read
-          ? help
-          : facts === null ? (() => { throw new AssistantUnavailable(); })() : describeInventory(facts));
+        if (suggestedHabit && sessionId && mutations?.proposeHabit && !read && !otherAnswer) {
+          preferenceProposal = true;
+          answer = await mutations.proposeHabit(actor, householdId, sessionId, suggestedHabit, mutationRun);
+        } else {
+          answer = otherAnswer ?? (!read
+            ? habitAnswer ?? help
+            : facts === null ? (() => { throw new AssistantUnavailable(); })() : describeInventory(facts));
+        }
       }
       if (publish) {
         runSignal.throwIfAborted();
         await publishText(answer);
       }
       if (conversationId && this.conversations) {
+        const items = preferenceProposal ? [] : session.appendedItems();
         const persisted = this.recovery && scope
-          ? await this.recovery.complete({ ...scope, message, assistantMessage: answer, items: session.appendedItems() })
+          ? await this.recovery.complete({ ...scope, message, assistantMessage: answer, items })
           : await this.conversations.complete({
             actor, householdId, conversationId, runId, userMessage: message, assistantMessage: answer,
-            items: session.appendedItems(), sessionId,
+            items, sessionId,
           });
         if (!persisted) throw new AssistantUnavailable();
       }

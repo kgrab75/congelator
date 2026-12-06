@@ -10,6 +10,7 @@ import { InventoryModule } from './inventory/feature/inventory.module.js';
 import { AssistantModule } from './assistant/feature/assistant.module.js';
 import type { AssistantPort } from './assistant/application/assistant.js';
 import { CatalogModule } from './catalog/feature/catalog.module.js';
+import { PreferencesModule } from './preferences/feature/preferences.module.js';
 import { FreezersModule } from './freezers/feature/freezers.module.js';
 import { HouseholdsModule } from './households/feature/households.module.js';
 import type { HouseholdFeatureOptions } from './households/feature/households.module.js';
@@ -68,6 +69,7 @@ export async function createApp(options?: NestApplicationOptions, auth?: AuthRun
     imports: access ? [
       HouseholdsModule.register(access), FreezersModule.register(access), CatalogModule.register(access), InventoryModule.register(access),
       AssistantModule.register({ ...access, agent: auth?.assistant, resolveSession: auth?.resolveAssistantSession }),
+      PreferencesModule.register({ ...access, resolveSession: auth?.resolveAssistantSession }),
     ] : [],
     providers: [{
       provide: 'API_SHUTDOWN',
