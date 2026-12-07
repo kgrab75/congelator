@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { devices, expect, test } from '@playwright/test';
-import type { Page } from '@playwright/test';
+import type { Page, Request } from '@playwright/test';
 
 const password = 'Synthetic-password-1!';
 const owner = 'owner@example.test';
@@ -328,6 +328,7 @@ test('finds catalog products, retries stock commands and changes selected stock'
     await verifyIntegratedInventory(mobilePage, 'mobile', { width: 390, height: 844 });
   } finally { await mobile.close(); }
   await verifyInventoryIsolation(page);
+  await verifyAssistantJourney(page);
 });
 
 async function verifyCatalogInitialLoad(page: Page) {
@@ -994,4 +995,170 @@ async function verifyDictation(page: Page) {
   await expect(page.getByRole('button', { name: 'Envoyer' })).toBeFocused();
   await expect(page.getByRole('button', { name: 'Envoyer' })).toBeEnabled();
   await assertNoAccessibilityViolations(page);
+}
+
+async function verifyInterruptedClarification(page: Page) {
+  type RecoveryIdentity = { requestId: string; conversationId: string };
+  const identity = Promise.withResolvers<RecoveryIdentity>();
+  const fixture = ({ requestId, conversationId }: RecoveryIdentity) =>
+    `/__test/assistant-clarification-crash?requestId=${requestId}&conversationId=${conversationId}`;
+  const requests: string[] = [];
+  const resumptions: RecoveryIdentity[] = [];
+  const recordRequest = (request: Request) => {
+    if (request.method() !== 'POST') return;
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith('/assistant/runs')) requests.push((request.postDataJSON() as RecoveryIdentity).requestId);
+    if (path.endsWith('/assistant/requests/resume')) resumptions.push(request.postDataJSON() as RecoveryIdentity);
+  };
+  page.on('request', recordRequest);
+  await page.route('**/assistant/runs', async (route) => {
+    const { requestId, conversationId } = route.request().postDataJSON() as RecoveryIdentity;
+    const original = { requestId, conversationId };
+    expect((await page.request.post(fixture(original))).status()).toBe(204);
+    identity.resolve(original);
+    await route.continue();
+  }, { times: 1 });
+  await page.route('**/assistant/runs/*/events?*', async (route) => {
+    const original = await identity.promise;
+    const stream = new URL(route.request().url());
+    expect(stream.pathname.endsWith(`/assistant/runs/${original.requestId}/events`)).toBe(true);
+    expect(stream.searchParams.get('conversationId')).toBe(original.conversationId);
+    await expect.poll(async () => (await page.request.put(fixture(original))).status()).toBe(204);
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' });
+  }, { times: 1 });
+
+  await page.getByLabel('Votre question').fill('Consomme 1 pièce de « Ratatouille »');
+  await page.getByRole('button', { name: 'Envoyer', exact: true }).click();
+  const resume = page.getByRole('button', { name: 'Reprendre la demande' });
+  await expect(resume).toBeEnabled();
+  const original = await identity.promise;
+  const interrupted = await page.request.get(fixture(original));
+  expect(interrupted.status()).toBe(200);
+  const before = await interrupted.json() as { receipt: string; attemptId: string };
+  expect(before).toMatchObject({ ...original, receipt: expect.stringMatching(/Enregistré : consommer/iu), finalAnswer: null,
+    conversationLeaseExpired: true, streamLeaseExpired: true, finalizedTurns: 0, assistantMovements: 1 });
+  await expect(page.getByText(before.receipt, { exact: true })).toHaveCount(0);
+
+  const snapshotResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return response.request().method() === 'GET' && url.pathname.endsWith(`/assistant/runs/${original.requestId}`)
+      && url.searchParams.get('conversationId') === original.conversationId;
+  });
+  await resume.click();
+  const snapshot = await snapshotResponse;
+  expect(snapshot.status()).toBe(200);
+  expect(await snapshot.json()).toMatchObject({ status: 'completed', events: expect.arrayContaining([
+    expect.objectContaining({ type: 'completed', payload: { message: before.receipt } }),
+  ]) });
+  await expect(page.getByText(before.receipt, { exact: true }).first()).toBeVisible();
+
+  await expect.poll(async () => {
+    const completed = await page.request.get(fixture(original));
+    expect(completed.status()).toBe(200);
+    return completed.json();
+  }).toMatchObject({ ...original, receipt: before.receipt, finalAnswer: before.receipt, finalizedTurns: 1, assistantMovements: 1,
+    attemptId: expect.not.stringMatching(before.attemptId) });
+  await expect(page.getByRole('listitem').getByText(before.receipt, { exact: true })).toBeVisible();
+  page.off('request', recordRequest);
+  expect(requests).toEqual([original.requestId]);
+  expect(resumptions).toEqual([original]);
+}
+
+async function verifyAssistantJourney(page: Page) {
+  await page.goto('/');
+  await newHome(page, 'Assistant synthétique');
+  await page.getByRole('button', { name: 'Assistant', exact: true }).click();
+  let attachments = 0;
+  await page.route('**/assistant/runs/*/events?*', async (route) => {
+    attachments += 1;
+    if (attachments === 1) await route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' });
+    else await route.continue();
+  });
+  await page.evaluate(() => {
+    class Recognition {
+      lang = ''; continuous = false;
+      onresult: ((event: unknown) => void) | null = null;
+      onend: (() => void) | null = null;
+      start() { this.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'Quel est mon stock ?' } }] }); }
+      stop() { this.onend?.(); }
+      abort() { this.onend?.(); }
+    }
+    Object.defineProperty(window, 'SpeechRecognition', { value: Recognition, configurable: true });
+  });
+  await page.getByRole('button', { name: 'Démarrer la dictée' }).click();
+  await page.getByRole('button', { name: 'Arrêter la dictée' }).click();
+  await expect(page.getByLabel('Votre question')).toHaveValue('Quel est mon stock ?');
+  await page.getByRole('button', { name: 'Envoyer', exact: true }).click();
+  await page.getByRole('button', { name: 'Reprendre la demande' }).click();
+  await expect(page.getByText('Le stock de ce foyer est vide.')).toBeVisible();
+  expect(attachments).toBe(2);
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Inventaire' })).toContainText('Aucun stock enregistré');
+  await page.getByRole('button', { name: 'Assistant', exact: true }).click();
+  await expect(page.getByText('Quel est mon stock ?')).toBeVisible();
+  page.once('dialog', (dialog) => void dialog.accept());
+  await page.getByRole('button', { name: 'Supprimer la conversation' }).click();
+  await expect(page.getByText('Quel est mon stock ?')).toHaveCount(0);
+  await expect(page.getByText('Le stock de ce foyer est vide.')).toHaveCount(0);
+  await page.route('**/assistant/runs/*/events?*', async (route) => {
+    const stream = new URL(route.request().url());
+    const requestId = stream.pathname.split('/').at(-2);
+    const conversationId = stream.searchParams.get('conversationId');
+    const expired = await page.request.post(`/__test/expire-assistant-run?requestId=${requestId}&conversationId=${conversationId}`);
+    expect(expired.status()).toBe(204);
+    await route.continue();
+  }, { times: 1 });
+  await page.getByLabel('Votre question').fill('Quel est le stock après interruption ?');
+  await page.getByRole('button', { name: 'Envoyer', exact: true }).click();
+  await page.getByRole('button', { name: 'Reprendre la demande' }).click();
+  await expect(page.getByText(/Le quota de l’assistant est indisponible pour le moment/).first()).toBeVisible();
+  await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
+  await page.getByLabel('Nom du produit').fill('Ratatouille');
+  await page.getByRole('button', { name: 'Ajouter un produit' }).click();
+  await expect(page.getByText('Ratatouille', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Équipements', exact: true }).click();
+  await page.getByLabel('Nom du congélateur').fill('Cuisine');
+  await page.getByLabel('Modèle').selectOption('upright');
+  await page.getByRole('button', { name: 'Ajouter un congélateur' }).click();
+  await expect(page.getByRole('region', { name: 'Cuisine' })).toBeVisible();
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  const inventory = page.getByRole('region', { name: 'Inventaire' });
+  await inventory.getByLabel('Emplacement', { exact: true }).selectOption({ label: 'Cuisine › Tiroir 1' });
+  await inventory.getByLabel('Précision de la quantité').selectOption('EXACT');
+  await inventory.getByLabel('Quantité', { exact: true }).fill('4');
+  await inventory.getByRole('button', { name: 'Ajouter au stock' }).click();
+  await expect(page.getByRole('region', { name: 'Totaux par produit' })).toContainText('4 pièce');
+  await page.getByRole('button', { name: 'Assistant', exact: true }).click();
+  await page.getByLabel('Votre question').fill('Consomme 1 de « Ratatouille »');
+  await page.getByRole('button', { name: 'Envoyer', exact: true }).click();
+  await page.getByRole('button', { name: 'Préciser l’action 1' }).click();
+  await verifyInterruptedClarification(page);
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Totaux par produit' })).toContainText('3 pièce');
+  await expect(page.getByRole('region', { name: 'Historique des mouvements' }).getByRole('listitem').filter({ hasText: 'Consommation' })).toHaveCount(1);
+  await page.getByRole('button', { name: 'Assistant', exact: true }).click();
+  await page.getByLabel('Votre question').fill('Jette 1 pièce de « Ratatouille »');
+  await page.getByRole('button', { name: 'Envoyer', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Refuser l’action' })).toBeVisible();
+  await page.getByRole('button', { name: 'Refuser l’action' }).click();
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Totaux par produit' })).toContainText('3 pièce');
+  await page.getByRole('button', { name: 'Assistant', exact: true }).click();
+  await page.getByLabel('Votre question').fill('Jette 1 pièce de « Ratatouille »');
+  await page.getByRole('button', { name: 'Envoyer', exact: true }).click();
+  await page.getByRole('button', { name: 'Confirmer l’action' }).click();
+  await expect(page.getByText(/Enregistré : jeter/i).first()).toBeVisible();
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Totaux par produit' })).toContainText('2 pièce');
+  await page.getByRole('button', { name: 'Préférences', exact: true }).click();
+  await page.getByLabel('Habitude').fill('Je range les soupes dans le tiroir haut');
+  await page.getByRole('button', { name: 'Proposer', exact: true }).click();
+  await page.getByRole('button', { name: 'Confirmer l’action' }).click();
+  await expect(page.getByRole('region', { name: 'Préférences' })).toContainText('Je range les soupes dans le tiroir haut');
+  await page.getByRole('button', { name: 'Assistant', exact: true }).click();
+  await page.getByLabel('Votre question').fill('Quel est mon stock maintenant ?');
+  await page.getByRole('button', { name: 'Envoyer', exact: true }).click();
+  await expect(page.getByText(/La limite quotidienne de l’assistant est atteinte/).first()).toBeVisible();
+  await page.getByRole('button', { name: 'Inventaire', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Totaux par produit' })).toContainText('2 pièce');
 }
