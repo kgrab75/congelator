@@ -34,6 +34,8 @@ jobs:
         run: node --test tools/check-build-output.test.mjs
       - name: Check both applications
         run: pnpm exec nx run-many -t lint typecheck test build --skip-nx-cache
+      - name: Verify the synthetic evaluation budget with a fake provider
+        run: node --test tools/evaluate-assistant-profiles.test.mjs
       - name: Verify PostgreSQL migrations and tenant isolation
         run: pnpm exec nx run @congelator/api:test-integration
       - name: Verify authenticated PostgreSQL context and client generation
@@ -44,6 +46,8 @@ jobs:
         run: pnpm exec nx run @congelator/api:test-households
       - name: Verify assistant mutation isolation and confirmation
         run: pnpm exec nx run @congelator/api:test-assistant-pending
+      - name: Verify assistant quota isolation and recovery
+        run: pnpm exec nx run @congelator/api:test-assistant-quota
       - name: Verify generated web API contract and component stories
         run: |
           pnpm exec nx run @congelator/api:api-contract-check

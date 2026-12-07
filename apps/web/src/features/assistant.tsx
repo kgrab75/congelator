@@ -181,11 +181,12 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
     void queryClient.invalidateQueries({ queryKey: quotaKey, exact: true });
     const requestKey = [...conversationKey, 'request', identity.requestId];
     await queryClient.cancelQueries({ queryKey: requestKey, exact: true });
-    await queryClient.fetchQuery({
+    return queryClient.fetchQuery({
       queryKey: requestKey,
       queryFn: ({ signal }) => actions.run((options) => api.getAssistantRequest(householdId, identity.requestId,
         { conversationId: identity.conversationId }, privateOptions(actions, signal ?? options.signal)), false, true),
       retry: false,
+      staleTime: 0,
     });
   }
 
@@ -203,7 +204,9 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
       }
     });
     if (!completed) throw new Error('Run did not complete');
-    await markRequestCompleted(identity);
+    // A terminal stream can show the committed receipt before the transcript is saved.
+    const status = await refreshRecoveryStatus(identity);
+    if (status.status === 'completed') await markRequestCompleted(identity);
     setStreamText('');
   }
 
@@ -258,12 +261,13 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
       } catch (reason) {
         if (!(reason instanceof RequestError && reason.status === 404)) throw reason;
       }
-      if (snapshot && snapshot.status !== 'error') {
+      if (snapshot?.status === 'running') {
         saveLatestAssistantRun(sessionStorage, recoveryScope, recoveryIdentity);
         setStreamText('');
         await followRun(recoveryIdentity);
         return;
       }
+      // The durable resume API also finalizes a receipt exposed by an expired stream.
       await result(api.resumeAssistantRequest(householdId, recoveryIdentity, privateOptions(actions)));
       actions.signal.throwIfAborted();
       await markRequestCompleted(recoveryIdentity);

@@ -4,9 +4,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import type { IncomingHttpHeaders } from 'node:http';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { assistantMessage, functionCall, ScriptedModel } from '@openai/agents/testing';
+import { assistantMessage, functionCall, modelError, ScriptedModel } from '@openai/agents/testing';
 import { Migrator } from '@mikro-orm/migrations';
 import { MikroORM } from '@mikro-orm/postgresql';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
@@ -26,6 +28,8 @@ import type { HouseholdMembership } from '../src/households/application/househol
 import { reportedApiAddress } from './api-listener.ts';
 
 const { createApp } = await import(new URL('../dist/app.js', import.meta.url).href) as typeof import('../src/app.js');
+const { operationalLogger } = await import(new URL('../dist/observability/http.js', import.meta.url).href) as typeof import('../src/observability/http.js');
+const { requestTracing } = await import(new URL('../dist/observability/tracing.js', import.meta.url).href) as typeof import('../src/observability/tracing.js');
 const { createInventoryAssistant } = await import(new URL('../dist/assistant/infrastructure/openai-assistant.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/openai-assistant.js');
 const { PostgresAssistantInventory } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-inventory.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-inventory.js');
 const { PostgresAssistantConversations } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-conversations.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-conversations.js');
@@ -3010,17 +3014,37 @@ it('replays a lost assistant HTTP response using the original request identity w
 
 it('retries a provider timeout using the same request without duplicating a turn', async () => {
   await migrateHouseholds(migrationConnection);
-  const home = await create('Assistant provider timeout recovery');
+  const { home, path, selection } = await stockForChanges({ kind: 'EXACT', value: '4', unit: 'portion' });
+  const stockBefore = await (await request(path, ownerCookie)).json();
+  const historyBefore = await (await request(`${path}/history`, ownerCookie)).json();
   const sessionId = `assistant-timeout-${crypto.randomUUID()}`;
   await runtime.query(`INSERT INTO auth.session (id, token, "userId", "expiresAt", "updatedAt")
     VALUES ($1, $2, $3, now() + interval '1 hour', now())`, [sessionId, crypto.randomUUID(), users[0].id]);
-  let calls = 0;
+  const timeoutMessage = 'Synthetic provider timeout detail';
+  const model = new ScriptedModel([
+    modelError(new DOMException(timeoutMessage, 'TimeoutError')),
+    [functionCall('consulter_stock', {}, { callId: 'retry-stock' })],
+  ]);
+  const logs: string[] = [];
+  const traces: string[] = [];
+  const collector = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    traces.push(Buffer.concat(chunks).toString('utf8'));
+    res.setHeader('content-type', 'application/json');
+    res.end('{}');
+  });
+  await new Promise<void>((resolve) => collector.listen(0, '127.0.0.1', resolve));
+  const tracePort = (collector.address() as AddressInfo).port;
+  const tracing = requestTracing(`http://127.0.0.1:${tracePort}/v1/traces`);
+  assert(tracing);
+  const logger = operationalLogger({ write(line) { logs.push(line); } });
   const app = await createApp({ logger: false }, {
     handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
     households: { pool: runtime, origin, resolveActor: async () => users[0].id },
     resolveAssistantSession: async () => ({ actor: users[0].id, sessionId }),
-    assistant: { async consult(_message, read) { calls += 1; if (calls === 1) throw new Error('simulated timeout'); await read(); } },
-  });
+    assistant: createInventoryAssistant(model),
+  }, { logger, ...tracing });
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address() as { port: number };
   const root = `http://127.0.0.1:${address.port}/api/households/${home.id}/assistant`;
@@ -3030,15 +3054,46 @@ it('retries a provider timeout using the same request without duplicating a turn
     expect(generation.status).toBe(200);
     const { conversationId } = await generation.json() as { conversationId: string };
     const identity = { conversationId, requestId: crypto.randomUUID() };
-    const body = JSON.stringify({ ...identity, message: 'Mon stock' });
-    expect((await fetch(`${root}/messages`, { method: 'POST', headers, body })).status).toBe(503);
+    const privateMessage = 'Synthetic-private-assistant-message';
+    const body = JSON.stringify({ ...identity, message: privateMessage });
+    const ask = () => fetch(`${root}/messages`, { method: 'POST', headers, body });
+    const failed = await ask();
+    expect(failed.status).toBe(503);
+    expect(await failed.text()).not.toContain(timeoutMessage);
     const status = await fetch(`${root}/requests/${identity.requestId}?conversationId=${conversationId}`);
     expect(await status.json()).toMatchObject({ status: 'pending' });
-    const retry = await fetch(`${root}/messages`, { method: 'POST', headers, body });
+    expect(await (await request(path, ownerCookie)).json()).toEqual(stockBefore);
+    expect(await (await request(`${path}/history`, ownerCookie)).json()).toEqual(historyBefore);
+
+    expect((await request(`${path}/changes`, ownerCookie, {
+      ...selection, commandId: crypto.randomUUID(), operation: 'CONSUME', amount: { kind: 'MEASURED', value: '1', unit: 'portion' },
+    })).status).toBe(204);
+    const retry = await ask();
     expect(retry.status).toBe(200);
-    expect(calls).toBe(2);
+    const answer = await retry.json();
+    expect(answer).toEqual({ message: 'Voici le stock de ce foyer :\n- Soup — 3 portion — Source freezer › Source' });
+    const replay = await ask();
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(answer);
+    expect(model.calls).toHaveLength(2);
+    model.assertComplete();
+    expect((await bootstrap.query(`SELECT operation, source FROM app.stock_movement
+      WHERE household_id = $1 ORDER BY id`, [home.id])).rows).toEqual([
+      { operation: 'ADD', source: 'MANUAL' }, { operation: 'CONSUME', source: 'MANUAL' },
+    ]);
     expect((await bootstrap.query('SELECT 1 FROM app.assistant_conversation_turn WHERE conversation_id = $1', [conversationId])).rowCount).toBe(1);
-  } finally { await app.close(); }
+    expect(logs.some((line) => JSON.parse(line).event === 'http.request')).toBe(true);
+    expect(logs.join('')).not.toContain(privateMessage);
+    expect(logs.join('')).not.toContain(timeoutMessage);
+    expect(logs.join('')).not.toContain('Soup — 3 portion');
+  } finally {
+    await app.close();
+    await new Promise<void>((resolve, reject) => collector.close((error) => error ? reject(error) : resolve()));
+  }
+  expect(traces.length).toBeGreaterThan(0);
+  for (const secret of ['Synthetic-private-assistant-message', timeoutMessage, 'Soup — 3 portion']) {
+    expect(traces.join('')).not.toContain(secret);
+  }
 });
 
 async function openAssistantStreams(householdId: string, agent: AssistantPort) {

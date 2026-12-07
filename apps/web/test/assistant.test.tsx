@@ -192,6 +192,7 @@ it.each(['deleted', 'already loaded', 'stale read'] as const)(
     }
 
     await act(async () => {
+      vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'completed' }, status: 200 } as never);
       resolveSend({ data: { message: 'Réponse retardée' }, status: 200 });
     });
     if (finishStaleRead) {
@@ -218,6 +219,7 @@ it('invalidates only the current household inventory after an assistant message'
   } as unknown as ReturnType<typeof useHouseholdActions>;
   vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
   vi.mocked(api.askAssistant).mockResolvedValue({ data: { message: 'Enregistré' }, status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'completed' }, status: 200 } as never);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   const own = ['inventory', 'actor-1', householdId, 'stock'];
   const other = ['inventory', 'actor-1', 'household-2', 'stock'];
@@ -350,6 +352,37 @@ it('recovers a lost reply using the same opaque request after a reload', async (
     conversationId: submitted.conversationId, requestId: submitted.requestId,
   }, expect.anything()));
   expect(api.askAssistant).toHaveBeenCalledOnce();
+});
+
+it.each(['pending', 'received'] as const)('finalizes a %s request when its stream already reports completion', async (status) => {
+  const user = userEvent.setup();
+  const householdId = 'household-recovery';
+  const scope = { actor: 'actor-1', household: householdId };
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  const answer = 'La consommation a été enregistrée.';
+  const signal = new AbortController().signal;
+  const actions = { user: { id: scope.actor }, signal, queryKey: ['household', scope.actor, householdId], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  savePendingRequest(sessionStorage, scope, identity);
+  vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status }, status: 200 } as never);
+  vi.mocked(api.getAssistantRun).mockResolvedValue({ data: { status: 'completed', events: [
+    { version: 1, sequence: 1, type: 'completed', payload: { message: answer } },
+  ] }, status: 200 } as never);
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.resumeAssistantRequest).mockImplementation(async () => {
+    vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [{ role: 'assistant', text: answer, requestId: identity.requestId }],
+      status: 200 } as never);
+    return { data: { message: answer }, status: 200 } as never;
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AssistantConversation householdId={householdId} actions={actions} /></QueryClientProvider>);
+
+  await user.click(await screen.findByRole('button', { name: 'Reprendre la demande' }));
+  await waitFor(() => expect(api.resumeAssistantRequest).toHaveBeenCalledExactlyOnceWith(householdId, identity, expect.anything()));
+  expect((await screen.findByText(answer)).closest('li')).toBeTruthy();
+  await waitFor(() => expect(loadPendingRequest(sessionStorage, scope)).toBeNull());
+  expect(api.startAssistantRun).not.toHaveBeenCalled();
 });
 
 

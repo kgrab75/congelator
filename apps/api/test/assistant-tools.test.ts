@@ -37,14 +37,17 @@ describe('authorized assistant reads', () => {
     expect(list).not.toHaveBeenCalled();
   });
 
-  it('rejects model-supplied identity and household arguments', async () => {
+  it.each([
+    ['actor', 'someone'], ['householdId', 'foreign'], ['sessionId', 'other-session'], ['role', 'OWNER'],
+  ])('rejects a model-supplied %s before reading products', async (field, value) => {
     const model = new ScriptedModel([[functionCall('rechercher_produits', {
-      search: 'pois', householdId: 'foreign', actor: 'someone',
+      search: 'pois', [field]: value,
     }, { callId: 'p' })]]);
     const searchProducts = vi.fn(async () => []);
     const assistant = new Assistant(createInventoryAssistant(model), { authorize: async () => true, list: async () => [], searchProducts });
-    await expect(assistant.ask('actor', 'household', 'Cherche')).rejects.toThrow();
+    await expect(assistant.ask('actor', 'household', 'Cherche')).rejects.toThrow('Assistant provider unavailable');
     expect(searchProducts).not.toHaveBeenCalled();
+    model.assertComplete();
   });
 
   it('does not return or persist facts if the session is revoked during a read', async () => {

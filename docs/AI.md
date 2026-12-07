@@ -44,6 +44,8 @@ AST-006 uses the request UUID as the idempotency key and logical run ID. `POST /
 
 Events are bounded per run and remain scoped to the original session, actor, household and conversation. The stream periodically rechecks access, limits concurrent connections, and closes on revocation. Confirmation and cancellation use authenticated action endpoints and retain the existing server-side validation. The browser validates event envelopes before rendering the closed set of local components; session storage keeps only opaque run identifiers scoped to actor and household. The manual inventory remains available if the assistant is unavailable.
 
+A terminal stream event can expose a committed business receipt before the conversation turn is durable. The browser checks the request status before clearing recovery state. If the receipt has not been finalized, it retains the request identity and uses the authenticated recovery endpoint when the user resumes, even when the stream snapshot already reports completion.
+
 If the same actor returns with a replacement session while a request is unresolved, an authenticated discard operation settles that request under the household lock before the browser clears its recovery identity. A committed receipt is added to the existing transcript without re-executing the action; otherwise the prior attempt is fenced and the request cannot be retried. Transcript turns carry their request ID when available, so an identical earlier answer cannot hide a recovered result.
 
 When rolling back the SSE migration, discarded requests without a committed receipt are retained as terminal cancellations so the older recovery code cannot execute them. Existing committed receipts and conversation history remain intact.
