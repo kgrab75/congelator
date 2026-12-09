@@ -2,9 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Pool, PoolClient } from 'pg';
 import { lockActiveSession } from '../../auth/infrastructure/active-session.js';
+import { Catalog } from '../../catalog/application/catalog.js';
+import { PostgresCatalogStore } from '../../catalog/infrastructure/postgres-catalog-store.js';
 import { Inventory } from '../../inventory/application/inventory.js';
 import { PostgresInventoryStore } from '../../inventory/infrastructure/postgres-inventory-store.js';
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
+import { matchingProducts, plausibleProducts } from '../application/plan-stock-action.js';
 import type { ExecutableStockPlan, ResolvedIntent } from '../application/plan-stock-action.js';
 
 const uuid = z.string().uuid();
@@ -15,8 +18,10 @@ const amount = z.union([
   z.object({ kind: z.literal('FRACTION'), basis: z.enum(['INITIAL', 'REMAINING']), numerator: z.number(), denominator: z.number() }).strict(),
 ]);
 const selection = { positionId: uuid, sourceFreezerId: uuid, sourceLocationId: uuid };
+const addition = { freezerId: uuid, locationId: uuid, quantity: z.unknown() };
 const actionSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('ADD'), input: z.object({ productId: uuid, freezerId: uuid, locationId: uuid, quantity: z.unknown() }).strict() }).strict(),
+  z.strictObject({ type: z.literal('ADD'), input: z.strictObject({ productId: uuid, ...addition }) }),
+  z.strictObject({ type: z.literal('ADD_PRIVATE_PRODUCT'), input: z.strictObject({ productName: z.string().min(1).max(200), ...addition }) }),
   z.object({ type: z.literal('CHANGE'), input: z.union([
     z.object({ ...selection, operation: z.literal('MOVE'), freezerId: uuid, locationId: uuid }).strict(),
     z.object({ ...selection, operation: z.enum(['CONSUME', 'DISCARD', 'THAW']), amount }).strict(),
@@ -44,7 +49,7 @@ export const pendingActionDraftSchema = z.strictObject({
   && commands.length === payload.descriptions.length && new Set(commands).size === commands.length
   && payload.actions.every((action, index) => {
     const lotId = payload.lotIds[index];
-    return action.type === 'ADD' ? lotId === null : lotId !== null && Object.hasOwn(expectedVersions, lotId);
+    return createsLot(action) ? lotId === null : lotId !== null && Object.hasOwn(expectedVersions, lotId);
   })
 ));
 const outcomeSchema = z.union([
@@ -63,6 +68,10 @@ export type PendingActionPlan = ExecutableStockPlan & { ready: readonly Pick<Res
 type PendingActionDraft = z.output<typeof pendingActionDraftSchema>;
 type Action = z.output<typeof actionSchema>;
 type BoundCommand = { index: number; commandId: string; lotId: string | null; action: Action };
+
+function createsLot(action: { type: Action['type'] }) {
+  return action.type === 'ADD' || action.type === 'ADD_PRIVATE_PRODUCT';
+}
 
 export class RollbackPending extends Error {
   constructor(readonly status: 'unavailable' | 'conflict') { super(status); }
@@ -160,7 +169,7 @@ export class PostgresPendingActions {
     });
     if (!draft.success || plan.actions.some((action, index) => {
         const revision = plan.ready[index].revision;
-        return action.type === 'ADD' ? revision !== undefined : !revision || expected[revision.lotId]?.version !== revision.version;
+        return createsLot(action) ? revision !== undefined : !revision || expected[revision.lotId]?.version !== revision.version;
       })) {
       throw new RollbackPending('conflict');
     }
@@ -217,18 +226,19 @@ export class PostgresPendingActions {
       || new Set(claim.commandIds).size !== claim.commandIds.length) throw new RollbackPending('conflict');
     const commands = parsed.data.actions.map((action, index): BoundCommand => {
       const lotId = parsed.data.lotIds[index];
-      if (action.type === 'ADD' ? lotId !== null : !lotId || !Object.hasOwn(claim.expectedVersions, lotId)) {
+      if (createsLot(action) ? lotId !== null : !lotId || !Object.hasOwn(claim.expectedVersions, lotId)) {
         throw new RollbackPending('conflict');
       }
       return { index, commandId: claim.commandIds[index], action, lotId };
     });
     await client.query("SELECT pg_catalog.set_config('app.stock_source', 'ASSISTANT', true)");
     const inventory = new Inventory(new PostgresInventoryStore(this.pool).forClient(client, actor));
+    const newProductIds = new Set<string>();
     const results: PendingActionOutcome[] = [];
     for (const group of commandGroups(commands)) {
       await client.query('SAVEPOINT assistant_stock_group');
       for (const command of group) {
-        const outcome = await this.executeCommand(client, inventory, actor, householdId, command, claim.expectedVersions);
+        const outcome = await this.executeCommand(client, inventory, actor, householdId, command, claim.expectedVersions, newProductIds);
         results[command.index] = outcome;
         if (outcome.status !== 'rejected') continue;
         await client.query('ROLLBACK TO SAVEPOINT assistant_stock_group');
@@ -251,13 +261,43 @@ export class PostgresPendingActions {
 
   private async executeCommand(
     client: PoolClient, inventory: Inventory, actor: string, householdId: string,
-    { action, commandId, lotId }: BoundCommand, expectedVersions: Record<string, LotRevision>,
+    { action, commandId, lotId }: BoundCommand, expectedVersions: Record<string, LotRevision>, newProductIds: Set<string>,
   ): Promise<PendingActionOutcome> {
     let result;
     switch (action.type) {
       case 'ADD':
         result = await inventory.add(actor, householdId, commandId, action.input);
         break;
+      case 'ADD_PRIVATE_PRODUCT': {
+        // The household lifecycle lock spans the lookup, catalog write, stock
+        // write and receipt. The group's savepoint rolls the reference back
+        // if its addition fails. Only another addition in this same plan can
+        // supply an exact reference that was absent when the plan was frozen.
+        const catalog = new Catalog(new PostgresCatalogStore(this.pool).forClient(client, actor));
+        const { productName, ...input } = action.input;
+        const products = await catalog.list(actor, householdId, '');
+        if (!products) return { status: 'rejected', reason: 'unavailable' };
+        const reference = { kind: 'NAME' as const, value: productName };
+        const matches = matchingProducts(products, reference);
+        if (matches.length > 1 || (matches[0] && !newProductIds.has(matches[0].id))) {
+          return { status: 'rejected', reason: 'conflict' };
+        }
+        if (!matches.length) {
+          // A shorter or longer name already created by this plan was also
+          // explicitly requested. It must not invalidate another distinct
+          // name. Full-name variants and matches outside this plan still conflict.
+          const priorProducts = products.filter(({ id }) => !newProductIds.has(id));
+          const planProducts = products.filter(({ id }) => newProductIds.has(id));
+          if (plausibleProducts(priorProducts, reference).length || plausibleProducts(planProducts, reference, 'FULL_NAME').length) {
+            return { status: 'rejected', reason: 'conflict' };
+          }
+        }
+        const product = matches[0] ?? await catalog.create(actor, householdId, productName);
+        if (!product) return { status: 'rejected', reason: 'unavailable' };
+        result = await inventory.add(actor, householdId, commandId, { ...input, productId: product.id });
+        if (result.status === 'created') newProductIds.add(product.id);
+        break;
+      }
       case 'CHANGE':
         result = await inventory.change(actor, householdId, commandId, action.input);
         break;

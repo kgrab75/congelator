@@ -1,5 +1,7 @@
 # Synthetic assistant model evaluation
 
+[`assistant-evaluation-regressions.json`](assistant-evaluation-regressions.json) records acceptance cases for completed inventory additions. Deterministic API and PostgreSQL tests load selected utterances by case ID; it is not included in the model-profile scores below. The test assertions, rather than the descriptive fixture text in the JSON file, define the executable checks.
+
 The evaluator runs the versioned French cases in `assistant-evaluation-cases.mjs` through the compiled assistant, Agents SDK, stock planner and domain. The cases check grounded inventory, an addition through a product synonym, and both confirmation and refusal of the same kind of discard. The future-intent probe scores `IMPOSSIBLE` from the production proposal prompt. The application’s future-intent routing is covered separately by deterministic tests. Each case starts with a fresh in-memory household. The ordinary Quality workflow provides the database and browser evidence.
 
 Run only with the maintainer’s approval for the exact evaluation configuration. Load `CONGELATOR_AI_EVAL_API_KEY` from the dedicated evaluation project through the operator’s secret manager. Verify that the key can call the listed model snapshots through the OpenAI Responses API and that Standard pricing and the applicable synthetic-data retention terms have been checked for the project. Build the API with `pnpm exec nx build @congelator/api`.

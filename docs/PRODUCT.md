@@ -122,6 +122,8 @@ Le catalogue global est alimenté progressivement par les mainteneurs selon la p
 
 L'assistant recherche les produits connus avant de proposer une nouvelle référence. Il peut exploiter des synonymes et habitudes modifiables du foyer. En cas de correspondances plausibles multiples, il présente les candidats ou pose une question ciblée. Une référence commerciale, un code-barres ou une composition non connus ne doivent pas être présentés comme vérifiés.
 
+For a completed storage statement, a current household member can add a clearly named product that is absent from the household catalog. The assistant creates a private reference using the supplied name when it records the corresponding stock. The same confirmation rules apply to purchases that span three or more lots. A product or location with multiple plausible matches requires clarification.
+
 Critères d'acceptation : deux foyers peuvent utiliser une même référence globale avec des stocks et alias indépendants ; une préparation maison reste privée ; un produit épuisé peut être ajouté à nouveau sans doublon local inutile.
 
 ## 7. Inventaire et mouvements
