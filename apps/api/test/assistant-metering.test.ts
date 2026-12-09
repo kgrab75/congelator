@@ -28,4 +28,23 @@ describe('assistant call metering', () => {
     await expect(executeMeteredCall(store, async () => { throw new Error('network'); })).rejects.toThrow('network');
     expect(store.reconcile).not.toHaveBeenCalled();
   });
+
+  it.each(['already-dispatched', 'already-reconciled', 'unavailable'] as const)(
+    'distinguishes existing calls and technical admission failures from quota limits (%s)', async (reason) => {
+      const provider = vi.fn(async () => ({ value: 'ok', usage: 3 }));
+      const store = { reserve: vi.fn(async () => reason), dispatch: vi.fn(async () => true), reconcile: vi.fn(async () => true) };
+      await expect(executeMeteredCall(store, provider)).rejects.toMatchObject({ name: 'AssistantCallFailure', reason });
+      expect(store.dispatch).not.toHaveBeenCalled();
+      expect(provider).not.toHaveBeenCalled();
+    });
+
+  it('distinguishes dispatch and reconciliation failures', async () => {
+    const provider = vi.fn(async () => ({ value: 'ok', usage: 3 }));
+    const store = { reserve: vi.fn(async () => 'reserved' as const), dispatch: vi.fn(async () => false), reconcile: vi.fn(async () => false) };
+    await expect(executeMeteredCall(store, provider)).rejects.toMatchObject({ name: 'AssistantCallFailure', reason: 'dispatch' });
+    expect(provider).not.toHaveBeenCalled();
+    store.dispatch.mockResolvedValue(true);
+    await expect(executeMeteredCall(store, provider)).rejects.toMatchObject({ name: 'AssistantCallFailure', reason: 'reconciliation' });
+    expect(provider).toHaveBeenCalledOnce();
+  });
 });

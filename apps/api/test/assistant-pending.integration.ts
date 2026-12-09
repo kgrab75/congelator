@@ -294,17 +294,20 @@ it('rolls back and reapplies the pending-action, recovery and stream migrations 
   const { Migration20261201001400 } = await import('../database/household-migrations/Migration20261201001400.ts');
   const { Migration20261201001500 } = await import('../database/household-migrations/Migration20261201001500.ts');
   const { Migration20261201001600 } = await import('../database/household-migrations/Migration20261201001600.ts');
+  const { Migration20261201001900 } = await import('../database/household-migrations/Migration20261201001900.ts');
   await using orm = await MikroORM.init({
     ...migrationConnection, user: 'congelator_migrator', dbName: 'congelator',
     entities: [], discovery: { warnWhenNoEntities: false }, extensions: [Migrator],
     migrations: {
       tableName: 'poc_migrations.household_migrations',
-      migrationsList: [Migration20261201001400, Migration20261201001500, Migration20261201001600],
+      migrationsList: [Migration20261201001400, Migration20261201001500, Migration20261201001600, Migration20261201001900],
       disableForeignKeys: false, transactional: true, snapshot: false,
     },
   });
   let reapplied: string[];
   try {
+    expect(await orm.migrator.down({ migrations: [Migration20261201001900.name] }))
+      .toMatchObject([{ name: Migration20261201001900.name }]);
     expect(await orm.migrator.down({ migrations: [Migration20261201001600.name] }))
       .toMatchObject([{ name: Migration20261201001600.name }]);
     expect((await bootstrap.query(`SELECT
@@ -329,7 +332,8 @@ it('rolls back and reapplies the pending-action, recovery and stream migrations 
   } finally {
     reapplied = (await migrateHouseholds(migrationConnection)).map(({ name }) => name);
   }
-  expect(reapplied).toEqual([Migration20261201001400.name, Migration20261201001500.name, Migration20261201001600.name]);
+  expect(reapplied).toEqual([Migration20261201001400.name, Migration20261201001500.name,
+    Migration20261201001600.name, Migration20261201001900.name]);
 });
 
 registerAssistantRecoveryJournalTests(async () => ({
@@ -954,12 +958,13 @@ it('cannot execute a discarded stock plan with a valid legacy lease for its form
   expect(await assistantMovements(household)).toMatchObject([{ operation: 'ADD' }]);
 });
 
-it('cannot replay an abandoned mutation after rolling back to AST-005', async () => {
+it('cannot replay abandoned or session-fenced mutations after rollback and preserves committed receipts', async () => {
   const { household, sessionId, add, service, run } = await stockClarificationFixture();
   const { PostgresAssistantRecovery } = await import(
     new URL('../dist/assistant/infrastructure/postgres-assistant-recovery.js', import.meta.url).href
   ) as typeof import('../src/assistant/infrastructure/postgres-assistant-recovery.js');
   const { Migration20261201001600 } = await import('../database/household-migrations/Migration20261201001600.ts');
+  const { Migration20261201001900 } = await import('../database/household-migrations/Migration20261201001900.ts');
   const repository = new PostgresAssistantRecovery(runtime);
   const { conversationId } = run;
   assert(conversationId);
@@ -998,22 +1003,27 @@ it('cannot replay an abandoned mutation after rolling back to AST-005', async ()
   expect(retainedReceipt).toContain('enregistrée');
   expect(await discard(committed)).toBe(true);
 
-  const legitimate = identity();
-  expect(await repository.claim(legitimate)).toMatchObject({ status: 'acquired' });
-  await freeze(legitimate);
-  await release(legitimate.runId);
+  const fenced = identity();
+  expect(await repository.claim(fenced)).toMatchObject({ status: 'acquired' });
+  await freeze(fenced);
+  await release(fenced.runId);
   const abandoned = identity();
   expect(await repository.start(abandoned)).toMatchObject({ status: 'acquired' });
   await freeze(abandoned);
   expect(await discard(abandoned)).toBe(true);
+  const synchronousReceipt = identity();
+  expect(await repository.claim(synchronousReceipt)).toMatchObject({ status: 'acquired' });
+  const synchronousAnswer = await service().perform(alice, household, sessionId, [add], attempt(synchronousReceipt));
+  expect(synchronousAnswer).toContain('enregistrée');
+  expect(await repository.status(synchronousReceipt)).toEqual({ status: 'received' });
   const movements = await assistantMovements(household);
-  expect(movements).toMatchObject([{ operation: 'ADD' }]);
+  expect(movements).toMatchObject([{ operation: 'ADD' }, { operation: 'ADD' }]);
 
   await using orm = await MikroORM.init({
     ...migrationConnection, user: 'congelator_migrator', dbName: 'congelator',
     entities: [], discovery: { warnWhenNoEntities: false }, extensions: [Migrator],
     migrations: {
-      tableName: 'poc_migrations.household_migrations', migrationsList: [Migration20261201001600],
+      tableName: 'poc_migrations.household_migrations', migrationsList: [Migration20261201001600, Migration20261201001900],
       disableForeignKeys: false, transactional: true, snapshot: false,
     },
   });
@@ -1026,6 +1036,14 @@ it('cannot replay an abandoned mutation after rolling back to AST-005', async ()
       return result;
     });
   try {
+    expect(await orm.migrator.down({ migrations: [Migration20261201001900.name] }))
+      .toMatchObject([{ name: Migration20261201001900.name }]);
+    const foreignSession = { ...fenced, runId: randomUUID(), sessionId: replacementSession };
+    const cancellation = { status: 'completed', answer: expect.stringContaining('a été abandonnée') };
+    expect(await repository.resume(foreignSession)).toEqual(cancellation);
+    expect(await repository.claim({ ...foreignSession, message: 'Un autre message' })).toEqual({ status: 'conflict' });
+    expect(await repository.resume({ ...synchronousReceipt, runId: randomUUID(), sessionId: replacementSession }))
+      .toEqual({ status: 'completed', answer: synchronousAnswer });
     expect(await orm.migrator.down({ migrations: [Migration20261201001600.name] }))
       .toMatchObject([{ name: Migration20261201001600.name }]);
     const replay = { ...abandoned, runId: randomUUID() };
@@ -1037,16 +1055,14 @@ it('cannot replay an abandoned mutation after rolling back to AST-005', async ()
     expect(await legacyClaim({ ...abandoned, runId: randomUUID() }, 'Un autre message')).toEqual({ status: 'conflict' });
     expect(await legacyClaim({ ...committed, runId: randomUUID() })).toEqual({ status: 'completed', answer: retainedReceipt });
     expect((await bootstrap.query(`SELECT assistant_message FROM app.assistant_conversation_turn
-      WHERE conversation_id = $1 ORDER BY sequence`, [conversationId])).rows).toEqual([{ assistant_message: retainedReceipt }]);
-
-    const ordinary = { ...legitimate, runId: randomUUID() };
-    expect(await legacyClaim(ordinary)).toMatchObject({ status: 'acquired', journal: { plan: expect.any(Object), receipt: null } });
-    const receipt = await service().resume(alice, household, sessionId, attempt(ordinary));
-    expect(receipt).toContain('enregistrée');
-    expect(await repository.complete({ ...ordinary, assistantMessage: receipt, items: [] })).toBe(true);
-    expect(await assistantMovements(household)).toMatchObject([{ operation: 'ADD' }, { operation: 'ADD' }]);
+      WHERE conversation_id = $1 ORDER BY sequence`, [conversationId])).rows)
+      .toEqual([{ assistant_message: retainedReceipt }, { assistant_message: synchronousAnswer }]);
+    expect(await legacyClaim({ ...fenced, runId: randomUUID() })).toEqual(cancellation);
+    expect(await assistantMovements(household)).toEqual(movements);
   } finally {
-    expect(await migrateHouseholds(migrationConnection)).toMatchObject([{ name: Migration20261201001600.name }]);
+    expect(await migrateHouseholds(migrationConnection)).toMatchObject([
+      { name: Migration20261201001600.name }, { name: Migration20261201001900.name },
+    ]);
   }
 });
 

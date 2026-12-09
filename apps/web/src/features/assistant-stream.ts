@@ -1,6 +1,12 @@
 import type { AssistantRunEvent } from '../api/generated';
 import { RequestError } from '../api/request';
 
+export class AssistantStreamFailure extends Error {
+  constructor(readonly code: Extract<AssistantRunEvent, { type: 'error' }>['payload']['code']) {
+    super('Assistant run failed');
+  }
+}
+
 /** Read a bounded SSE transport without letting a truncated event appear complete. */
 export async function readEventStream(
   stream: ReadableStream<Uint8Array>,
@@ -67,7 +73,7 @@ export function eventSequence(onEvent: (event: AssistantRunEvent) => void) {
       : event.type === 'confirmation' ? typeof payload.actionId === 'string' && uuid.test(payload.actionId) && typeof payload.message === 'string'
       : event.type === 'usage' ? Number.isSafeInteger(payload.inputTokens) && Number(payload.inputTokens) >= 0 && Number.isSafeInteger(payload.outputTokens) && Number(payload.outputTokens) >= 0
       : event.type === 'completed' ? typeof payload.message === 'string'
-      : event.type === 'error' ? ['unavailable', 'busy', 'interrupted'].includes(String(payload.code)) : false;
+      : event.type === 'error' ? ['unavailable', 'busy', 'interrupted', 'provider_outcome_unknown', 'provider_result_unavailable'].includes(String(payload.code)) : false;
     if (!valid) throw new Error('Invalid event payload');
     if (event.sequence <= sequence) return;
     if (terminal || event.sequence !== sequence + 1) throw new Error('Out of order event');
@@ -89,10 +95,13 @@ export async function attachAssistantStream(url: string, options: RequestInit, o
     throw new Error('Invalid event stream');
   }
   let terminal: 'completed' | 'error' | null = null;
+  let failure: AssistantStreamFailure | undefined;
   const accept = eventSequence((event) => {
     terminal = event.type === 'completed' || event.type === 'error' ? event.type : null;
+    if (event.type === 'error') failure = new AssistantStreamFailure(event.payload.code);
     onEvent(event);
   });
   await readEventStream(response.body, accept);
-  if (terminal !== 'completed') throw new Error(terminal === 'error' ? 'Assistant run failed' : 'Interrupted event stream');
+  if (terminal === 'error' && failure) throw failure;
+  if (terminal !== 'completed') throw new Error('Interrupted event stream');
 }

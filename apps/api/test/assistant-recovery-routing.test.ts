@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 
 const { Assistant } = await import(new URL('../dist/assistant/application/assistant.js', import.meta.url).href) as typeof import('../src/assistant/application/assistant.js');
+const { createInventoryAssistant } = await import(
+  new URL('../dist/assistant/infrastructure/openai-assistant.js', import.meta.url).href
+) as typeof import('../src/assistant/infrastructure/openai-assistant.js');
 
 const conversationId = '00000000-0000-4000-8000-000000000001';
 const requestId = '00000000-0000-4000-8000-000000000002';
@@ -67,6 +70,66 @@ describe('durable assistant request routing', () => {
     expect(resume).toHaveBeenCalledOnce();
     expect(agent.propose).not.toHaveBeenCalled();
     expect(agent.consult).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('recovers after an incomplete provider response without another provider call (usage: %s)', async (hasUsage) => {
+    const privateMessage = 'PRIVATE_SYNTHETIC_QUESTION';
+    const observation = vi.fn();
+    const observedError = Promise.withResolvers<string>();
+    const transport = vi.fn<typeof fetch>(async () => Response.json({
+      id: 'resp_private_fixture', status: 'incomplete', output: [], incomplete_details: { reason: 'max_output_tokens' },
+      usage: hasUsage ? { input_tokens: 101, output_tokens: 96, total_tokens: 197,
+        input_tokens_details: { cached_tokens: 90 }, output_tokens_details: { reasoning_tokens: 96 } } : null,
+      metadata: { private: 'PRIVATE_SYNTHETIC_RESPONSE' },
+    }, { headers: { 'x-request-id': 'req_private_fixture' } }));
+    vi.stubGlobal('fetch', transport);
+    let quotaState: 'reserved' | 'already-dispatched' | 'already-reconciled' | undefined;
+    const settings = { model: 'test-model', promptVersion: 'p1', tariffVersion: 't1', maxToolCalls: 15, maxTurns: 8, timeoutMs: 60_000,
+      prices: { input: 1_000_000, cachedInput: 100_000, cacheWrite: 1_250_000, output: 2_000_000 },
+      limits: { dailyInteractions: 30, userMonthlyBudgetMicros: 2_000_000, globalMonthlyBudgetMicros: 10_000_000 } };
+    const quota = {
+      reserve: vi.fn(async () => quotaState ?? (quotaState = 'reserved')),
+      dispatch: vi.fn(async () => { quotaState = 'already-dispatched'; return true; }),
+      reconcile: vi.fn(async () => { quotaState = 'already-reconciled'; return true; }),
+      recordProviderReceipt: vi.fn(async () => true),
+    };
+    const agent = createInventoryAssistant('test-model', 'synthetic-key', { quota, settings });
+    const journal = { receipt: null, plan: null };
+    const recovery = { resume: vi.fn(async () => ({ status: 'acquired', journal, message: privateMessage, streaming: true })),
+      complete: vi.fn(async () => true) };
+    const runs = { start: vi.fn(async () => ({ status: 'acquired', journal })), append: vi.fn(async () => true),
+      fail: vi.fn(async (_scope: unknown, code: string) => { observedError.resolve(code); }) };
+    const conversations = { getSessionItems: vi.fn(async () => []), release: vi.fn(async () => true) };
+    const inventory = { authorize: vi.fn(async () => true), list: vi.fn(async () => []) };
+    const perform = vi.fn();
+    const firstAttempt = '00000000-0000-4000-8000-000000000003';
+    const secondAttempt = '00000000-0000-4000-8000-000000000004';
+    const attempt = vi.fn().mockReturnValueOnce(firstAttempt).mockReturnValueOnce(secondAttempt);
+    const assistant = new Assistant(agent, inventory, conversations as never, attempt,
+      { perform, confirm: vi.fn(), cancel: vi.fn(), clarify: vi.fn() }, recovery as never, runs as never, 60_000, observation);
+    try {
+      await expect(assistant.startRun('actor-fixture', 'household-fixture', 'session-fixture', request, privateMessage, async () => true))
+        .resolves.toBe(requestId);
+      await expect(observedError.promise).resolves.toBe(hasUsage ? 'provider_result_unavailable' : 'provider_outcome_unknown');
+      expect(recovery.complete).not.toHaveBeenCalled();
+      const answer = await assistant.resume('actor-fixture', 'household-fixture', 'session-fixture', request);
+      expect(answer).toContain('Consulte le stock et l’historique');
+      expect(answer).not.toContain('quota');
+      expect(recovery.complete).toHaveBeenCalledOnce();
+      expect(recovery.complete).toHaveBeenCalledWith(expect.objectContaining({ requestId, runId: secondAttempt, assistantMessage: answer }));
+      expect(transport).toHaveBeenCalledOnce();
+      expect(quota.dispatch).toHaveBeenCalledOnce();
+      expect(quota.reconcile).toHaveBeenCalledTimes(hasUsage ? 1 : 0);
+      expect(quota.recordProviderReceipt).toHaveBeenCalledTimes(hasUsage ? 0 : 1);
+      expect(inventory.list).not.toHaveBeenCalled();
+      expect(perform).not.toHaveBeenCalled();
+      expect(observation.mock.calls).toEqual([
+        [{ stage: 'execute', reason: hasUsage ? 'response' : 'usage', attemptId: firstAttempt }],
+        [{ stage: 'execute', reason: hasUsage ? 'already-reconciled' : 'already-dispatched', attemptId: secondAttempt }],
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
 });

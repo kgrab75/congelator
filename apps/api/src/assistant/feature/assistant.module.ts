@@ -9,7 +9,7 @@ import type { Request, Response } from 'express';
 import type { Pool } from 'pg';
 import { arraySchema, jsonOperation, objectSchema, textField } from '../../http/public-contract.js';
 import { Assistant, AssistantBusy, AssistantUnavailable } from '../application/assistant.js';
-import type { AssistantPort } from '../application/assistant.js';
+import type { AssistantFailureObservation, AssistantPort } from '../application/assistant.js';
 import { PostgresAssistantConversations } from '../infrastructure/postgres-assistant-conversations.js';
 import { PostgresAssistantMutations } from '../infrastructure/postgres-assistant-mutations.js';
 import { PostgresAssistantRecovery } from '../infrastructure/postgres-assistant-recovery.js';
@@ -25,6 +25,7 @@ export interface AssistantFeatureOptions {
   agent?: AssistantPort;
   quota?: PostgresAssistantQuota;
   quotaSettings?: MeteredModelSettings;
+  observeFailure?: (event: AssistantFailureObservation) => void;
   resolveSession?: (headers: Request['headers']) => Promise<{ actor: string; sessionId: string } | null>;
 }
 
@@ -397,6 +398,7 @@ export class AssistantModule {
         new PostgresAssistantInventory(options.pool), conversations, undefined,
         new PostgresAssistantMutations(options.pool), recovery, recovery,
         Math.min(options.quotaSettings?.timeoutMs ?? 60_000, 60_000),
+        options.observeFailure,
       ) },
       { provide: accessToken, useValue: options },
       { provide: conversationsToken, useValue: conversations },

@@ -31,6 +31,8 @@ export const fr = {
   preferenceConfirm: 'Enregistrer « {{value}} » dans la portée {{scope}} ?', preferenceExpired: 'Cette proposition a expiré.',
   inventory: 'Inventaire', assistant: 'Assistant', assistantActionPrompt: 'Confirmez ou refusez cette opération.', assistantClarificationPrompt: 'Précisez cette action pour continuer.', assistantConfirmAction: 'Confirmer l’action', assistantCancelAction: 'Refuser l’action', assistantClarifyAction: 'Préciser l’action {{number}}', assistantClarificationActive: 'Précision pour l’action {{number}}', assistantCancelClarificationPrompt: 'Vous pouvez abandonner les actions restantes.', assistantCancelRemaining: 'Abandonner les actions restantes', assistantConfirmationSent: 'Confirmation de l’action', assistantCancellationSent: 'Refus de l’action', assistantIntro: 'Posez une question sur le stock ou formulez une action, par exemple : « Consomme 1 portion de soupe ». Les références ambiguës demandent une précision.',
   assistantRetryOriginal: 'La demande n’a pas encore été retrouvée. Saisissez à nouveau exactement le même message pour la reprendre.',
+  assistantProviderOutcomeUnknown: 'Le résultat de l’appel de l’assistant reste incertain. Reprenez la demande ou consultez le stock et l’historique avant de répéter une action.',
+  assistantProviderResultUnavailable: 'La réponse de l’assistant n’a pas pu être utilisée. Reprenez la demande ou consultez le stock et l’historique avant de répéter une action.',
   assistantResumeRequest: 'Reprendre la demande',
   assistantCheckRequest: 'Vérifier la demande',
   assistantDiscardStaleRecovery: 'Abandonner cette reprise',

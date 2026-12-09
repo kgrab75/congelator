@@ -7,7 +7,7 @@ import type {
   AssistantRecoveryScope, AssistantRecoveryStatus, AssistantRecoveryStore,
 } from '../application/recovery.js';
 import { assistantRunEventSchema } from '../application/run-events.js';
-import type { AssistantRunEventBody, AssistantRunStore } from '../application/run-events.js';
+import type { AssistantRunEventBody, AssistantRunFailureCode, AssistantRunStore } from '../application/run-events.js';
 
 const journalSchema = z.strictObject({
   plan: z.strictObject({ value: z.record(z.string(), z.unknown()), expiresAt: z.iso.datetime({ offset: true }) }).nullable(),
@@ -109,7 +109,7 @@ export class PostgresAssistantRecovery implements AssistantRecoveryStore, Assist
       [...scopeParameters(input), input.sessionId, JSON.stringify(events)]) === true;
   }
 
-  async fail(input: AssistantRecoveryScope, code: 'unavailable' | 'busy'): Promise<void> {
+  async fail(input: AssistantRecoveryScope, code: AssistantRunFailureCode): Promise<void> {
     await this.withAuthorizedSession(input.actor, input.householdId, input.sessionId, undefined, async (client) => {
       await queryValue(client, 'SELECT app.fail_assistant_stream($1, $2, $3, $4, $5, $6) AS result',
         [...scopeParameters(input), input.sessionId, code]);

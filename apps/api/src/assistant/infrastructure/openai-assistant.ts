@@ -3,8 +3,8 @@ import type { Model, ModelRequest } from '@openai/agents';
 import type { AgentInputItem, Session } from '@openai/agents';
 import { z } from 'zod';
 import OpenAI from 'openai';
-import { AssistantQuotaExceeded } from '../application/metering.js';
-import { IncompleteProviderResponse, meteredModel } from './metered-model.js';
+import { AssistantCallFailure, AssistantQuotaExceeded } from '../application/metering.js';
+import { ProviderTransportFailure, UnsuccessfulProviderResponse, meteredModel } from './metered-model.js';
 import type { MeteredModelSettings, MeteredQuota } from './metered-model.js';
 import type { AssistantRecoveryScope } from '../application/recovery.js';
 import { AssistantUnavailable } from '../application/assistant.js';
@@ -16,12 +16,29 @@ const proposalInstructions = `Reformule la demande de stock immédiate de l'util
 const modelSettings = { store: false, maxTokens: 96, parallelToolCalls: false, preserveRawUsage: true, retry: { maxRetries: 0 } };
 
 class AssistantResponsesModel extends OpenAIResponsesModel {
-  protected override async _fetchResponse(request: ModelRequest, stream: false, endpoint?: { requestURL?: string }) {
-    const response = await super._fetchResponse(request, stream, endpoint);
-    if (!stream && response.status === 'incomplete') {
-      // The Agents adapter throws on this terminal status without returning raw usage.
-      throw new IncompleteProviderResponse(response.usage, '_request_id' in response ? response._request_id : undefined, response.id);
+  private readonly received = new WeakMap<ModelRequest, { usage: unknown; requestId: unknown; responseId: unknown }>();
+
+  override async getResponse(request: ModelRequest) {
+    const invocation = { ...request };
+    try {
+      return await super.getResponse(invocation);
+    } catch (error) {
+      // The SDK may fail while normalizing a received response. Usage and
+      // references still belong to this dispatch and must reach accounting.
+      const received = this.received.get(invocation);
+      if (received) throw new UnsuccessfulProviderResponse(received.usage, received.requestId, received.responseId);
+      throw error;
+    } finally {
+      this.received.delete(invocation);
     }
+  }
+
+  protected override async _fetchResponse(request: ModelRequest, stream: false, endpoint?: { requestURL?: string }) {
+    const response = await super._fetchResponse(request, stream, endpoint).catch((error: unknown) => {
+      throw new ProviderTransportFailure(error instanceof OpenAI.APIError ? error.requestID : undefined);
+    });
+    if (!stream) this.received.set(request, { usage: response.usage,
+      requestId: '_request_id' in response ? response._request_id : undefined, responseId: response.id });
     return response;
   }
 }
@@ -38,7 +55,7 @@ export function createInventoryAssistant(model: string | Model, apiKey?: string,
     : model;
   const resolveModel = (scope?: AssistantRecoveryScope, deadline?: number): Model => {
     if (!metering) return underlyingModel();
-    if (!scope || !metering.settings) throw new AssistantQuotaExceeded('unavailable');
+    if (!scope || !metering.settings) throw new AssistantCallFailure('configuration');
     return meteredModel(underlyingModel(), metering.quota, scope, metering.settings, deadline);
   };
   const configureAgent = (selected: Model, mode: 'read' | 'proposal', readTools: Agent['tools'] = []) => new Agent({
@@ -60,7 +77,7 @@ export function createInventoryAssistant(model: string | Model, apiKey?: string,
         await reportUsage?.({ inputTokens, outputTokens });
         return typeof finalOutput === 'string' ? finalOutput : undefined;
       } catch (error) {
-        if (error instanceof AssistantQuotaExceeded) throw error;
+        if (error instanceof AssistantQuotaExceeded || error instanceof AssistantCallFailure) throw error;
         // eslint-disable-next-line preserve-caught-error -- Provider error bodies can contain private content.
         throw new Error('Assistant provider unavailable');
       }
@@ -140,7 +157,7 @@ export function createInventoryAssistant(model: string | Model, apiKey?: string,
         const { inputTokens, outputTokens } = state.usage;
         await reportUsage?.({ inputTokens, outputTokens });
       } catch (error) {
-        if (error instanceof AssistantQuotaExceeded) throw error;
+        if (error instanceof AssistantQuotaExceeded || error instanceof AssistantCallFailure) throw error;
         if (inventoryError instanceof AssistantUnavailable) throw inventoryError;
         // eslint-disable-next-line preserve-caught-error -- Provider error bodies can contain private content.
         throw new Error('Assistant provider unavailable');

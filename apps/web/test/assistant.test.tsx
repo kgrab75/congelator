@@ -425,6 +425,7 @@ it('refreshes an early unknown status after a lost response and allows safe reco
   await user.type(input, 'Ajoute 1 portion de soupe dans tiroir haut');
   await user.click(screen.getByRole('button', { name: 'Envoyer' }));
   await waitFor(() => expect(api.getAssistantRequest).toHaveBeenCalledOnce());
+  expect(screen.queryByText('La demande n’a pas encore été retrouvée. Saisissez à nouveau exactement le même message pour la reprendre.')).toBeNull();
   rejectSend(new TypeError('network lost'));
   expect(await screen.findByRole('button', { name: 'Reprendre la demande' })).toBeTruthy();
   expect(api.getAssistantRequest).toHaveBeenCalledTimes(2);

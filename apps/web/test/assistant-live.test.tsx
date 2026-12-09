@@ -31,6 +31,40 @@ const frame = (sequence: number, type: string, payload: unknown) => new TextEnco
   `id: ${sequence}\nevent: ${type}\ndata: ${JSON.stringify({ version: 1, sequence, type, payload })}\n\n`,
 );
 
+it.each([
+  ['provider_outcome_unknown', 'Le résultat de l’appel de l’assistant reste incertain.'],
+  ['provider_result_unavailable', 'La réponse de l’assistant n’a pas pu être utilisée.'],
+] as const)('explains %s immediately and after reload', async (code, message) => {
+  const user = userEvent.setup();
+  const scope = { actor: 'actor-1', household: 'home' };
+  const signal = new AbortController().signal;
+  const actions = { user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', 'home'], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T; status: number }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'pending' }, status: 200 } as never);
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(frame(1, 'error', { code })); controller.close();
+  } }), { headers: { 'content-type': 'text/event-stream' } })));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const view = render(<QueryClientProvider client={client}><AssistantConversation householdId="home" actions={actions} /></QueryClientProvider>);
+  const input = await screen.findByLabelText('Votre question');
+  await waitFor(() => expect((input as HTMLTextAreaElement).disabled).toBe(false));
+  await user.type(input, 'Que reste-t-il ?');
+  await user.click(screen.getByRole('button', { name: 'Envoyer' }));
+  expect(await screen.findByText(new RegExp(message))).toBeTruthy();
+  expect(await screen.findByRole('button', { name: 'Reprendre la demande' })).toBeTruthy();
+  const identity = loadPendingRequest(sessionStorage, scope)!;
+  expect(identity).toBeTruthy();
+  view.unmount();
+  vi.mocked(api.getAssistantRun).mockResolvedValue({ data: { status: 'failed', events: [
+    { version: 1, sequence: 1, type: 'error', payload: { code } },
+  ] }, status: 200 } as never);
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <AssistantConversation householdId="home" actions={actions} /></QueryClientProvider>);
+  expect(await screen.findByText(new RegExp(message))).toBeTruthy();
+});
+
 it('shows progressive server text before completion and refreshes the transcript afterward', async () => {
   const user = userEvent.setup();
   let controller!: ReadableStreamDefaultController<Uint8Array>;

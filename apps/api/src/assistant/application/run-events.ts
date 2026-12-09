@@ -3,6 +3,8 @@ import type { AssistantRecoveryJournal, AssistantRecoveryRequest, AssistantRecov
 
 const tool = z.strictObject({ tool: z.enum(['inventory', 'products', 'freezers', 'history']) });
 const message = z.string().min(1);
+const runFailureCode = z.enum(['unavailable', 'busy', 'provider_outcome_unknown', 'provider_result_unavailable']);
+export type AssistantRunFailureCode = z.infer<typeof runFailureCode>;
 const eventEnvelope = z.strictObject({ version: z.literal(1), sequence: z.number().int().positive() });
 const eventPayloads = {
   'text.delta': z.strictObject({ delta: message }),
@@ -17,7 +19,7 @@ const eventPayloads = {
   confirmation: z.strictObject({ actionId: z.uuid(), message }),
   usage: z.strictObject({ inputTokens: z.number().int().nonnegative(), outputTokens: z.number().int().nonnegative() }),
   completed: z.strictObject({ message }),
-  error: z.strictObject({ code: z.enum(['unavailable', 'busy', 'interrupted']) }),
+  error: z.strictObject({ code: z.enum([...runFailureCode.options, 'interrupted']) }),
 };
 
 export type AssistantRunEventBody = {
@@ -43,5 +45,5 @@ export interface AssistantRunStore {
     { status: 'acquired'; journal: AssistantRecoveryJournal } | { status: 'existing' | 'busy' | 'conflict' | 'unavailable' }
   >;
   append(input: AssistantRecoveryScope, events: readonly AssistantRunEventBody[]): Promise<boolean>;
-  fail(input: AssistantRecoveryScope, code: 'unavailable' | 'busy'): Promise<void>;
+  fail(input: AssistantRecoveryScope, code: AssistantRunFailureCode): Promise<void>;
 }

@@ -72,7 +72,9 @@ export async function createApp(options?: NestApplicationOptions, auth?: AuthRun
     module: AppModule,
     imports: access ? [
       HouseholdsModule.register(access), FreezersModule.register(access), CatalogModule.register(access), InventoryModule.register(access),
-      AssistantModule.register({ ...access, agent: auth?.assistant, quota: auth?.assistantQuota, quotaSettings: auth?.assistantQuotaSettings, resolveSession: auth?.resolveAssistantSession }),
+      AssistantModule.register({ ...access, agent: auth?.assistant, quota: auth?.assistantQuota, quotaSettings: auth?.assistantQuotaSettings,
+        resolveSession: auth?.resolveAssistantSession,
+        observeFailure: (event) => observability.logger?.warn({ event: 'assistant.run_failure', ...event }) }),
       PreferencesModule.register({ ...access, resolveSession: auth?.resolveAssistantSession }),
     ] : [],
     providers: [{

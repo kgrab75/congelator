@@ -77,3 +77,11 @@ it('accepts a resumed attempt after a persisted error without changing its seque
   }
   expect(seen).toEqual(['error', 'confirmation', 'completed']);
 });
+
+it.each(['provider_outcome_unknown', 'provider_result_unavailable'])('accepts a persisted provider failure: %s', async (code) => {
+  const { eventSequence } = await import('../src/features/assistant-stream');
+  const seen: string[] = [];
+  const accept = eventSequence((event) => seen.push(event.type));
+  accept({ id: '1', type: 'error', data: JSON.stringify({ version: 1, sequence: 1, type: 'error', payload: { code } }) });
+  expect(seen).toEqual(['error']);
+});

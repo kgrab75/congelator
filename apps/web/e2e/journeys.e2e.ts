@@ -1111,7 +1111,7 @@ async function verifyAssistantJourney(page: Page) {
   await page.getByLabel('Votre question').fill('Quel est le stock après interruption ?');
   await page.getByRole('button', { name: 'Envoyer', exact: true }).click();
   await page.getByRole('button', { name: 'Reprendre la demande' }).click();
-  await expect(page.getByText(/Le quota de l’assistant est indisponible pour le moment/).first()).toBeVisible();
+  await expect(page.getByText(/Le résultat de l’appel de l’assistant reste incertain/).first()).toBeVisible();
   await page.getByRole('button', { name: 'Catalogue', exact: true }).click();
   await page.getByLabel('Nom du produit').fill('Ratatouille');
   await page.getByRole('button', { name: 'Ajouter un produit' }).click();
