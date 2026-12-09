@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { compareAssistantProfiles } from '../apps/api/dist/assistant/application/profile-comparison.js';
 import { createInventoryAssistant, promptVersion } from '../apps/api/dist/assistant/infrastructure/openai-assistant.js';
-import { IncompleteProviderResponse } from '../apps/api/dist/assistant/infrastructure/metered-model.js';
+import { UnsuccessfulProviderResponse } from '../apps/api/dist/assistant/infrastructure/metered-model.js';
 import { evaluationBudget, openEvaluationJournal } from './assistant-evaluation-budget.mjs';
 import { cases, datasetVersion, evaluateCase } from './assistant-evaluation-cases.mjs';
 
@@ -75,7 +75,7 @@ class StandardResponsesModel extends OpenAIResponsesModel {
     if (response.model !== this.approvedModel || response.service_tier !== 'default') {
       throw new Error('Evaluation response model or pricing tier could not be verified');
     }
-    if (response.status === 'incomplete') throw new IncompleteProviderResponse(response.usage, response._request_id, response.id);
+    if (response.status === 'incomplete') throw new UnsuccessfulProviderResponse(response.usage, response._request_id, response.id);
     return response;
   }
 }
