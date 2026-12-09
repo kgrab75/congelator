@@ -3,7 +3,8 @@ import { ModelBehaviorError } from '@openai/agents';
 import type { Model, ModelRequest, ModelResponse, StreamEvent } from '@openai/agents';
 import { estimateAssistantCost } from '../application/cost.js';
 import type { AssistantPrices } from '../application/cost.js';
-import { AssistantQuotaExceeded, executeMeteredCall } from '../application/metering.js';
+import { AssistantCallFailure, executeMeteredCall } from '../application/metering.js';
+import type { QuotaReservation } from '../application/metering.js';
 import type { AssistantRecoveryScope } from '../application/recovery.js';
 
 export interface MeteredQuota {
@@ -11,7 +12,7 @@ export interface MeteredQuota {
     ordinal: number; provider: string; model: string; promptVersion: string; tariffVersion: string;
     currency: 'EUR'; maximumCostMicros: number;
   }, limits: { dailyInteractions: number; userMonthlyBudgetMicros: number; globalMonthlyBudgetMicros: number }, deadline?: number):
-    Promise<'reserved' | 'duplicate' | 'daily-limit' | 'user-budget' | 'global-budget' | 'unavailable'>;
+    Promise<QuotaReservation>;
   dispatch(scope: AssistantRecoveryScope, ordinal: number, options: { deadline: number; providerCorrelationId: string }): Promise<boolean>;
   reconcile(scope: AssistantRecoveryScope, ordinal: number, usage: {
     inputTokens: number; cachedInputTokens: number; cacheWriteTokens?: number; outputTokens: number; estimatedCostMicros: number;
@@ -71,16 +72,25 @@ function providerReferences(requestId: unknown, responseId: unknown): ProviderRe
   };
 }
 
-export class IncompleteProviderResponse extends ModelBehaviorError {
+export class UnsuccessfulProviderResponse extends ModelBehaviorError {
   readonly usage: ReturnType<typeof readProviderUsage>;
   readonly references: ProviderReferences;
   readonly unsafeToReplay = true;
   readonly responseStarted = true;
 
   constructor(rawUsage: unknown, requestId: unknown, responseId: unknown) {
-    super('OpenAI Responses request ended with an incomplete response');
+    super('OpenAI Responses request ended without a usable response');
     this.usage = readProviderUsage(rawUsage);
     this.references = providerReferences(requestId, responseId);
+  }
+}
+
+export class ProviderTransportFailure extends Error {
+  readonly references: ProviderReferences;
+
+  constructor(requestId: unknown) {
+    super('OpenAI Responses transport failed');
+    this.references = providerReferences(requestId, undefined);
   }
 }
 
@@ -105,32 +115,43 @@ export function meteredModel(model: Model, quota: MeteredQuota, scope: Assistant
       const maxInputPrice = Math.max(settings.prices.input, settings.prices.cachedInput, settings.prices.cacheWrite);
       const maximumCostMicros = estimateAssistantCost({ inputTokens: maximumInputTokens, cachedInputTokens: 0,
         cacheWriteTokens: 0, outputTokens: maximumOutputTokens }, { ...settings.prices, input: maxInputPrice });
+      // Accounting gets a short independent window after a provider response.
+      // Domain processing still uses the original run deadline.
+      const accountingDeadline = () => performance.now() + 1_000;
+      const recordReceipt = async (references: ProviderReferences) => {
+        if (references.providerRequestId || references.providerResponseId) {
+          await quota.recordProviderReceipt?.(scope, ordinal, { providerCorrelationId, ...references }, accountingDeadline())
+            .catch(() => false);
+        }
+      };
       const call = await executeMeteredCall({
         reserve: () => quota.reserve(scope, { ordinal, provider: 'openai', model: settings.model,
           promptVersion: settings.promptVersion, tariffVersion: settings.tariffVersion, currency: 'EUR', maximumCostMicros }, settings.limits, deadline)
-          .catch(() => { throw new AssistantQuotaExceeded('unavailable'); }),
+          .catch(() => { throw new AssistantCallFailure('reservation'); }),
         dispatch: () => {
           request.signal?.throwIfAborted();
           return quota.dispatch(scope, ordinal, { deadline, providerCorrelationId })
-            .catch(() => { throw new AssistantQuotaExceeded('unavailable'); });
+            .catch(() => { throw new AssistantCallFailure('dispatch'); });
         },
-        reconcile: (result) => quota.reconcile(scope, ordinal, result.usage, result.receipt, deadline)
-          .catch(() => { throw new AssistantQuotaExceeded('unavailable'); }),
+        reconcile: async (result) => {
+          if (await quota.reconcile(scope, ordinal, result.usage, result.receipt, accountingDeadline()).catch(() => false)) return true;
+          await recordReceipt(result.receipt);
+          return false;
+        },
       }, async () => {
         const response = await model.getResponse({ ...boundedRequest, modelSettings: { ...boundedRequest.modelSettings,
           providerData: { ...boundedRequest.modelSettings.providerData, extraHeaders: { 'X-Client-Request-Id': providerCorrelationId } } } })
-          .catch((error: unknown) => {
-            if (error instanceof IncompleteProviderResponse) return error;
-            throw error;
+          .catch(async (error: unknown) => {
+            if (error instanceof UnsuccessfulProviderResponse) return error;
+            if (error instanceof ProviderTransportFailure) await recordReceipt(error.references);
+            throw new AssistantCallFailure('transport');
           });
-        const incomplete = response instanceof IncompleteProviderResponse;
+        const incomplete = response instanceof UnsuccessfulProviderResponse;
         const usage = incomplete ? response.usage : readProviderUsage(response.rawUsage);
         const receipt = { providerCorrelationId, ...(incomplete ? response.references : providerReferences(response.requestId, response.responseId)) };
         if (!usage) {
-          if (receipt.providerRequestId || receipt.providerResponseId) {
-            await quota.recordProviderReceipt?.(scope, ordinal, receipt, deadline);
-          }
-          throw incomplete ? response : new Error('Provider usage unavailable');
+          await recordReceipt(receipt);
+          throw new AssistantCallFailure('usage');
         }
         // If cache-write usage is omitted, cost every non-cached input at the higher
         // write price. Do not claim to know how many tokens were written.
@@ -138,7 +159,7 @@ export function meteredModel(model: Model, quota: MeteredQuota, scope: Assistant
           ? { ...settings.prices, input: Math.max(settings.prices.input, settings.prices.cacheWrite) } : settings.prices);
         return { value: response, usage: { usage: { ...usage, estimatedCostMicros }, receipt } };
       });
-      if (call instanceof IncompleteProviderResponse) throw call;
+      if (call instanceof UnsuccessfulProviderResponse) throw new AssistantCallFailure('response');
       toolCalls += call.output.filter((item) => item.type === 'function_call').length;
       if (toolCalls > settings.maxToolCalls) throw new Error('Assistant tool limit exceeded');
       return call;

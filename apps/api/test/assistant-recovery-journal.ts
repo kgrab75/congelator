@@ -57,6 +57,29 @@ export function registerAssistantRecoveryJournalTests(
     expect((await bootstrap().query('SELECT 1 FROM app.assistant_request_journal WHERE request_id = $1', [request.requestId])).rowCount).toBe(1);
   });
 
+  it.each([false, true])('discards a replaced synchronous request and preserves its committed receipt (%s)', async (committed) => {
+    const { repository, request, transaction } = await setup();
+    const replacement = { ...request, sessionId: (await createFixture()).sessionId, runId: randomUUID() };
+    const receipt = 'Action déjà enregistrée.';
+    expect(await repository.claim(request)).toMatchObject({ status: 'acquired' });
+    expect(await repository.discard(request)).toBe(false);
+    if (committed) {
+      expect(await transaction((client) => repository.receiptInTransaction(client, request, receipt))).toBe(true);
+    } else {
+      expect(await transaction((client) => repository.prepareInTransaction(client, request, { frozen: true })))
+        .toMatchObject({ plan: { value: { frozen: true } }, receipt: null });
+    }
+    expect(await repository.status(replacement)).toEqual({ status: 'session_replaced' });
+    expect(await repository.resume(replacement)).toEqual({ status: 'unavailable' });
+    expect(await Promise.all([repository.discard(replacement), repository.discard(replacement)])).toEqual([true, true]);
+    expect(await repository.resume(replacement)).toEqual({ status: 'unavailable' });
+    const after = await repository.resume({ ...request, runId: randomUUID() });
+    expect(after).toEqual({ status: 'completed', answer: committed ? receipt : expect.stringContaining('a été abandonnée') });
+    expect(await transaction((client) => repository.readInTransaction(client, request))).toBeNull();
+    expect((await bootstrap().query(`SELECT assistant_message FROM app.assistant_conversation_turn
+      WHERE conversation_id = $1`, [request.conversationId])).rows).toEqual(committed ? [{ assistant_message: receipt }] : []);
+  });
+
   it('finalizes a committed receipt before allowing another tab to start the next turn', async () => {
     const { repository, request, transaction } = await setup();
     const receipt = 'Précise le produit demandé.';

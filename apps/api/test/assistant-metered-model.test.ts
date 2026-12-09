@@ -28,9 +28,24 @@ describe('metered model', () => {
 
   it('keeps the reservation if the provider does not return trustworthy usage', async () => {
     const { model, quota } = fixture({ input_tokens: 5, output_tokens: 1 });
-    await expect(model.getResponse(request)).rejects.toThrow('Provider usage unavailable');
+    await expect(model.getResponse(request)).rejects.toMatchObject({ reason: 'usage' });
     expect(quota.dispatch).toHaveBeenCalledOnce();
     expect(quota.reconcile).not.toHaveBeenCalled();
+  });
+
+  it('keeps provider references when a response arrives but usage reconciliation fails', async () => {
+    const getResponse = vi.fn(async () => ({ requestId: 'req_fixture', responseId: 'resp_fixture', output: [],
+      rawUsage: { input_tokens: 3, output_tokens: 1, input_tokens_details: { cached_tokens: 0 } } }) as unknown as ModelResponse);
+    const quota = { reserve: vi.fn<MeteredQuota['reserve']>(async () => 'reserved'),
+      dispatch: vi.fn<MeteredQuota['dispatch']>(async () => true), reconcile: vi.fn<MeteredQuota['reconcile']>(async () => false),
+      recordProviderReceipt: vi.fn<NonNullable<MeteredQuota['recordProviderReceipt']>>(async () => true) };
+    const model = meteredModel({ getResponse } as unknown as Model, quota, scope, settings);
+    await expect(model.getResponse(request)).rejects.toMatchObject({ reason: 'reconciliation' });
+    expect(getResponse).toHaveBeenCalledOnce();
+    expect(quota.recordProviderReceipt).toHaveBeenCalledWith(scope, 1, {
+      providerCorrelationId: quota.dispatch.mock.calls[0][2].providerCorrelationId,
+      providerRequestId: 'req_fixture', providerResponseId: 'resp_fixture',
+    }, expect.any(Number));
   });
 
   it('rejects unbounded requests before reservation or provider dispatch', async () => {
@@ -107,6 +122,34 @@ it('forces SDK model and tool data logging off even if another setting enabled i
 });
 
 describe('OpenAI Responses HTTP transport', () => {
+  it('reconciles an observed response even when the SDK cannot convert its output', async () => {
+    const { createInventoryAssistant } = await import(new URL('../dist/assistant/infrastructure/openai-assistant.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/openai-assistant.js');
+    const transport = vi.fn<typeof fetch>(async () => Response.json({
+      id: 'resp_conversion_fixture', status: 'completed',
+      output: [{ type: 'message', role: 'assistant', id: 'msg_fixture', status: 'completed',
+        content: [{ type: 'unsupported_fixture', private: 'SYNTHETIC PRIVATE CONTENT' }] }],
+      usage: { input_tokens: 101, output_tokens: 2, total_tokens: 103,
+        input_tokens_details: { cached_tokens: 90 }, output_tokens_details: { reasoning_tokens: 0 } },
+    }, { headers: { 'x-request-id': 'req_conversion_fixture' } }));
+    vi.stubGlobal('fetch', transport);
+    const readStock = vi.fn(async () => []);
+    const quota = { reserve: vi.fn<MeteredQuota['reserve']>(async () => 'reserved'),
+      dispatch: vi.fn<MeteredQuota['dispatch']>(async () => true), reconcile: vi.fn<MeteredQuota['reconcile']>(async () => true) };
+    try {
+      const agent = createInventoryAssistant('test-model', 'synthetic-key', { quota, settings });
+      const failure = agent.consult('stock', readStock, undefined, undefined, undefined, scope);
+      await expect(failure).rejects.toMatchObject({ reason: 'response' });
+      await expect(failure).rejects.not.toHaveProperty('cause');
+      expect(quota.reconcile).toHaveBeenCalledWith(scope, 1, expect.objectContaining({ inputTokens: 101, outputTokens: 2 }),
+        { providerCorrelationId: quota.dispatch.mock.calls[0][2].providerCorrelationId,
+          providerRequestId: 'req_conversion_fixture', providerResponseId: 'resp_conversion_fixture' }, expect.any(Number));
+      expect(transport).toHaveBeenCalledOnce();
+      expect(readStock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([true, false])('handles an incomplete response with usage present: %s', async (hasUsage) => {
     const { createInventoryAssistant } = await import(new URL('../dist/assistant/infrastructure/openai-assistant.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/openai-assistant.js');
     const transport = vi.fn<typeof fetch>(async () => Response.json({
@@ -123,7 +166,8 @@ describe('OpenAI Responses HTTP transport', () => {
       recordProviderReceipt: vi.fn<NonNullable<MeteredQuota['recordProviderReceipt']>>(async () => true) };
     try {
       const agent = createInventoryAssistant('test-model', 'synthetic-key', { quota, settings });
-      await expect(agent.consult('stock', readStock, undefined, undefined, reportUsage, scope)).rejects.toThrow('Assistant provider unavailable');
+      await expect(agent.consult('stock', readStock, undefined, undefined, reportUsage, scope))
+        .rejects.toMatchObject({ reason: hasUsage ? 'response' : 'usage' });
       expect(transport).toHaveBeenCalledOnce();
       expect(readStock).not.toHaveBeenCalled();
       expect(reportUsage).not.toHaveBeenCalled();

@@ -9,7 +9,7 @@ import type { PendingAssistantRequest } from './assistant-recovery';
 import { AssistantInteraction, AssistantInventory } from './assistant-components';
 import { AssistantDictation } from './assistant-dictation';
 import type { AssistantInteractionData } from './assistant-components';
-import { attachAssistantStream, eventSequence } from './assistant-stream';
+import { AssistantStreamFailure, attachAssistantStream, eventSequence } from './assistant-stream';
 import { privateOptions } from './private-scope';
 import type { useHouseholdActions } from './private-scope';
 
@@ -18,6 +18,9 @@ type Message = api.GetAssistantConversation200Item;
 
 export function AssistantConversation({ householdId, actions }: { householdId: string; actions: Actions }) {
   const { t } = useTranslation();
+  const assistantError = (reason: unknown) => reason instanceof AssistantStreamFailure && reason.code === 'provider_outcome_unknown'
+    ? t('assistantProviderOutcomeUnknown') : reason instanceof AssistantStreamFailure && reason.code === 'provider_result_unavailable'
+      ? t('assistantProviderResultUnavailable') : requestError(reason);
   const queryClient = useQueryClient();
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -81,7 +84,8 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
           if (event.type === 'confirmation') setInteraction({ kind: 'confirmation', ...event.payload });
           if (event.type === 'clarification') setInteraction({ kind: 'clarification', ...event.payload });
           if (event.type === 'component' && event.payload.kind === 'inventory') setInventoryCount(event.payload.count);
-          if (event.type === 'completed') setRecoveredMessage({ requestId: identity.requestId, text: event.payload.message });
+          if (event.type === 'error') setError(assistantError(new AssistantStreamFailure(event.payload.code)));
+          if (event.type === 'completed') { setError(''); setRecoveredMessage({ requestId: identity.requestId, text: event.payload.message }); }
         });
         for (const event of snapshot.events) accept({ id: String(event.sequence), type: event.type, data: JSON.stringify(event) });
         if (active && snapshot.status === 'running') {
@@ -89,7 +93,8 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
           setStreamText('');
           try { await followRun(identity); } finally { if (active) setPending(false); }
         }
-      } catch {
+      } catch (reason) {
+        if (active && reason instanceof AssistantStreamFailure) setError(assistantError(reason));
         // A missing or inaccessible run must never restore a stale action.
       }
     })();
@@ -242,7 +247,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
     } catch (reason) {
       if (actions.signal.aborted) return;
       if (reason instanceof RequestError && reason.status === 401) await actions.refreshSession();
-      else setError(requestError(reason));
+      else setError(assistantError(reason));
       if (identity) await refreshRecoveryStatus(identity).catch(() => undefined);
     } finally {
       if (!actions.signal.aborted) setPending(false);
@@ -274,7 +279,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
     } catch (reason) {
       if (actions.signal.aborted) return;
       if (reason instanceof RequestError && reason.status === 401) await actions.refreshSession();
-      else setError(requestError(reason));
+      else setError(assistantError(reason));
       void recoveryStatus.refetch();
     } finally {
       if (!actions.signal.aborted) setPending(false);
@@ -407,7 +412,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
       onDecision={(actionId, kind) => void sendMessage(kind === 'confirm' ? 'Confirmation' : 'Annulation', { actionId, kind })} />}
     {conversation.isError && <Notice error>{requestError(conversation.error)}</Notice>}
     {error && <Notice error>{error}</Notice>}
-    {recoveryIdentity && recoveryStatus.data?.status === 'unknown' && <Notice>{t('assistantRetryOriginal')}</Notice>}
+    {recoveryIdentity && !pending && recoveryStatus.data?.status === 'unknown' && <Notice>{t('assistantRetryOriginal')}</Notice>}
     {recoveryIdentity && (recoveryStatus.isError || recoveryStatus.data?.status === 'unknown')
       && <button className="button button-secondary" type="button" disabled={pending || deleting || recoveryStatus.isFetching}
         onClick={() => void recoveryStatus.refetch()}>{t('assistantCheckRequest')}</button>}

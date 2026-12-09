@@ -33,7 +33,8 @@ const receiptSchema = z.strictObject({
   providerRequestId: providerIdentifier.optional(),
   providerResponseId: providerIdentifier.optional(),
 });
-const reserveOutcome = z.enum(['reserved', 'reserved-global-50', 'reserved-global-80', 'reserved-global-100', 'duplicate', 'daily-limit', 'user-budget', 'global-budget', 'unavailable']);
+const reserveOutcome = z.enum(['reserved', 'reserved-global-50', 'reserved-global-80', 'reserved-global-100', 'duplicate',
+  'already-dispatched', 'already-reconciled', 'daily-limit', 'user-budget', 'global-budget', 'unavailable']);
 const userUsage = z.strictObject({ dailyInteractions: natural, monthlyCostMicros: natural }).nullable();
 
 export type AssistantQuotaCall = z.infer<typeof callSchema>;

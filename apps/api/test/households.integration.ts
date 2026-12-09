@@ -247,7 +247,7 @@ it('rolls back the assistant conversation migration and can reapply it', async (
   } finally {
     expect((await migrateHouseholds(migrationConnection)).map(({ name }) => name)).toEqual([
       'Migration20261201001300', 'Migration20261201001400', 'Migration20261201001500',
-      'Migration20261201001600', 'Migration20261201001700', 'Migration20261201001800',
+      'Migration20261201001600', 'Migration20261201001700', 'Migration20261201001800', 'Migration20261201001900',
     ]);
   }
   expect(await migrateHouseholds(migrationConnection)).toEqual([]);

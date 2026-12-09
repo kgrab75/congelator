@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { AssistantQuotaExceeded } from './metering.js';
+import { AssistantCallFailure, AssistantQuotaExceeded } from './metering.js';
+import type { AssistantCallFailureReason } from './metering.js';
 import { isDeepStrictEqual } from 'node:util';
 import { parseClarificationDestination, parseCompletedAdditions } from './completed-additions.js';
 import { parseExplicitInventoryIntent, parseExplicitInventoryRequest } from './explicit-intent.js';
@@ -7,7 +8,7 @@ import type { ExplicitInventoryIntent, ExplicitInventoryRequest, InventoryRefere
 import { BufferedAssistantSession } from './conversations.js';
 import type { AssistantConversationStore } from './conversations.js';
 import type { AssistantRecoveryClaim, AssistantRecoveryScope, AssistantRecoveryStore } from './recovery.js';
-import type { AssistantRunEventBody, AssistantRunStore, AssistantToolName, AssistantUsage } from './run-events.js';
+import type { AssistantRunEventBody, AssistantRunFailureCode, AssistantRunStore, AssistantToolName, AssistantUsage } from './run-events.js';
 import { asksAboutStorageHabits, declaredStorageHabit, inferredStorageHabit } from './storage-habits.js';
 import type { StorageHabitProposal } from './storage-habits.js';
 
@@ -71,6 +72,34 @@ export class AssistantBusy extends Error {}
 
 type Publish = (events: readonly AssistantRunEventBody[]) => Promise<void>;
 type RequestIdentity = Pick<AssistantRecoveryScope, 'conversationId' | 'requestId'>;
+
+export interface AssistantFailureObservation {
+  stage: 'start' | 'resume' | 'load' | 'execute' | 'publish' | 'complete' | 'record-failure' | 'release';
+  reason: AssistantCallFailureReason | AssistantQuotaExceeded['reason'] | 'busy' | 'timeout' | 'unavailable' | 'unexpected';
+  attemptId: string;
+}
+
+function runFailureCode(error: unknown): AssistantRunFailureCode {
+  if (error instanceof AssistantBusy) return 'busy';
+  if (error instanceof AssistantCallFailure) {
+    if (error.reason === 'transport' || error.reason === 'usage' || error.reason === 'reconciliation' || error.reason === 'already-dispatched') {
+      return 'provider_outcome_unknown';
+    }
+    if (error.reason === 'response' || error.reason === 'already-reconciled') return 'provider_result_unavailable';
+  }
+  return 'unavailable';
+}
+
+function providerRecoveryGuidance(error: unknown) {
+  if (!(error instanceof AssistantCallFailure)) return undefined;
+  if (error.reason === 'already-dispatched') {
+    return 'Le résultat de l’appel de l’assistant reste incertain. Consulte le stock et l’historique avant de répéter une action. Tu peux toujours utiliser les fonctions manuelles.';
+  }
+  if (error.reason === 'already-reconciled') {
+    return 'Le résultat de la demande n’a pas pu être récupéré. Consulte le stock et l’historique avant de répéter une action. Tu peux toujours utiliser les fonctions manuelles.';
+  }
+  return undefined;
+}
 
 function parseMessage(input: unknown) {
   if (typeof input !== 'string' || !input.trim() || input.trim().length > 1000) {
@@ -163,6 +192,7 @@ export class Assistant {
     private readonly recovery?: AssistantRecoveryStore,
     private readonly runs?: AssistantRunStore,
     private readonly timeoutMs = 60_000,
+    private readonly observeFailure?: (event: AssistantFailureObservation) => void,
   ) {}
 
   async startRun(actor: string, householdId: string, sessionId: string, identity: RequestIdentity, input: unknown,
@@ -171,7 +201,10 @@ export class Assistant {
     if (!this.runs || !await revalidate() || !await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
     const scope = { actor, householdId, sessionId, ...identity, runId: this.createRunId() };
     const runs = this.runs;
-    const claim = await runs.start({ ...scope, message });
+    const claim = await runs.start({ ...scope, message }).catch((error: unknown) => {
+      this.reportFailure('start', scope.runId, error);
+      throw error;
+    });
     if (claim.status === 'existing') return identity.requestId;
     if (claim.status === 'busy' || claim.status === 'conflict') throw new AssistantBusy();
     if (claim.status !== 'acquired') throw new AssistantUnavailable();
@@ -188,7 +221,10 @@ export class Assistant {
     revalidate: () => Promise<boolean> = async () => true) {
     if (!this.recovery || !await revalidate() || !await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
     const scope = { actor, householdId, sessionId, ...identity, runId: this.createRunId() };
-    const claim = await this.recovery.resume(scope);
+    const claim = await this.recovery.resume(scope).catch((error: unknown) => {
+      this.reportFailure('resume', scope.runId, error);
+      throw error;
+    });
     if (claim.status === 'busy' || claim.status === 'conflict') throw new AssistantBusy();
     if (claim.status === 'unavailable') throw new AssistantUnavailable();
     if (claim.status === 'completed') {
@@ -216,10 +252,17 @@ export class Assistant {
 
   private async recordRunFailure(scope: AssistantRecoveryScope, error: unknown) {
     try {
-      await this.runs?.fail(scope, error instanceof AssistantBusy ? 'busy' : 'unavailable');
-    } catch {
+      await this.runs?.fail(scope, runFailureCode(error));
+    } catch (failure) {
+      this.reportFailure('record-failure', scope.runId, failure);
       // The persisted lease bounds recovery when the database is unavailable.
     }
+  }
+
+  private reportFailure(stage: AssistantFailureObservation['stage'], attemptId: string, error: unknown, timedOut = false) {
+    const reason = error instanceof AssistantCallFailure || error instanceof AssistantQuotaExceeded ? error.reason
+      : timedOut ? 'timeout' : error instanceof AssistantBusy ? 'busy' : error instanceof AssistantUnavailable ? 'unavailable' : 'unexpected';
+    this.observeFailure?.({ stage, reason, attemptId });
   }
 
   async ask(actor: string, householdId: string, input: unknown, revalidate: () => Promise<boolean> = async () => true, sessionId?: string,
@@ -250,11 +293,13 @@ export class Assistant {
     let otherAnswer: string | null = null;
     let completed = false;
     let preferenceProposal = false;
+    let stage: AssistantFailureObservation['stage'] = 'load';
     try {
       const sessionItems = conversationId && this.conversations
         ? await this.conversations.getSessionItems(actor, householdId, conversationId, runId)
         : [];
       if (sessionItems === null) throw new AssistantUnavailable();
+      stage = 'execute';
       const session = new BufferedAssistantSession(conversationId ?? `ephemeral-${runId}`, sessionItems);
       runSignal.throwIfAborted();
       const ensureAccess = async () => {
@@ -445,10 +490,12 @@ export class Assistant {
         }
       }
       if (publish) {
+        stage = 'publish';
         runSignal.throwIfAborted();
         await publishText(answer);
       }
       if (conversationId && this.conversations) {
+        stage = 'complete';
         const items = preferenceProposal ? [] : session.appendedItems();
         const persisted = this.recovery && scope
           ? await this.recovery.complete({ ...scope, message, assistantMessage: answer, items })
@@ -461,12 +508,16 @@ export class Assistant {
       completed = true;
       return answer;
     } catch (error) {
+      this.reportFailure(stage, runId, error, runSignal.aborted);
+      let guidance = providerRecoveryGuidance(error);
       if (error instanceof AssistantQuotaExceeded) {
         const answer = error.reason === 'daily-limit' ? 'La limite quotidienne de l’assistant est atteinte.'
           : error.reason === 'user-budget' ? 'Le budget mensuel de ton assistant est atteint.'
-            : error.reason === 'global-budget' ? 'Le budget mensuel global de l’assistant est atteint.'
-              : 'Le quota de l’assistant est indisponible pour le moment.';
-        const guidance = `${answer} Tu peux toujours utiliser les fonctions manuelles.`;
+            : 'Le budget mensuel global de l’assistant est atteint.';
+        guidance = `${answer} Tu peux toujours utiliser les fonctions manuelles.`;
+      }
+      if (guidance) {
+        if (!await revalidate() || !await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
         await publish?.([{ type: 'text.delta', payload: { delta: guidance } }]);
         if (scope && this.recovery && !await this.recovery.complete({ ...scope, message, assistantMessage: guidance, items: [] })) {
           throw new AssistantUnavailable();
@@ -479,7 +530,8 @@ export class Assistant {
       if (!completed && conversationId && this.conversations) {
         try {
           await this.conversations.release({ actor, householdId, conversationId, runId });
-        } catch {
+        } catch (error) {
+          this.reportFailure('release', runId, error);
           // The lease expires by database time if the request cannot release it.
         }
       }

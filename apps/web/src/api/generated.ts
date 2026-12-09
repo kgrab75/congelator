@@ -579,7 +579,7 @@ export type AssistantRunEvent = {
   sequence: number;
   type: 'error';
   payload: {
-  code: 'unavailable' | 'busy' | 'interrupted';
+  code: 'unavailable' | 'busy' | 'provider_outcome_unknown' | 'provider_result_unavailable' | 'interrupted';
 };
 };
 

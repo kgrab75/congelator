@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { Client, Pool } from 'pg';
-import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { migrateAuth } from '../database/migrate-auth.ts';
 import { migrateHouseholds } from '../database/migrate-households.ts';
 
@@ -17,6 +17,10 @@ const { PostgresAssistantRecovery } = await import(
 const { withDatabaseActor } = await import(
   new URL('../dist/persistence/actor-transaction.js', import.meta.url).href
 ) as typeof import('../src/persistence/actor-transaction.js');
+const { createApp } = await import(new URL('../dist/app.js', import.meta.url).href) as typeof import('../src/app.js');
+const { createInventoryAssistant } = await import(
+  new URL('../dist/assistant/infrastructure/openai-assistant.js', import.meta.url).href
+) as typeof import('../src/assistant/infrastructure/openai-assistant.js');
 
 const alice = 'quota-alice';
 const bob = 'quota-bob';
@@ -87,7 +91,7 @@ afterAll(async () => {
   await container?.stop();
 });
 
-async function createRun(actor: string, sessionId = randomUUID()) {
+async function createRequest(actor: string, sessionId = randomUUID()) {
   const householdId = await withDatabaseActor(runtime, actor, async (client) => {
     const { rows: [row] } = await client.query<{ id: string }>('SELECT app.create_household($1) AS id', ['Quota fixture']);
     return row.id;
@@ -97,10 +101,114 @@ async function createRun(actor: string, sessionId = randomUUID()) {
   [sessionId, actor, randomUUID()]);
   const conversationId = await recovery.generation(actor, householdId, sessionId);
   if (!conversationId) throw new Error('Expected a conversation');
-  const scope = { actor, householdId, sessionId, conversationId, requestId: randomUUID(), runId: randomUUID() };
+  return { actor, householdId, sessionId, conversationId, requestId: randomUUID(), runId: randomUUID() };
+}
+
+async function createRun(actor: string, sessionId = randomUUID()) {
+  const scope = await createRequest(actor, sessionId);
   expect(await recovery.start({ ...scope, message: 'Test inventory question' })).toMatchObject({ status: 'acquired' });
   return scope;
 }
+
+it.each([false, true])('recovers a failed provider call through HTTP and SSE with durable accounting (usage: %s)', async (hasUsage) => {
+  const scope = await createRequest(alice);
+  const origin = 'http://localhost:3000';
+  const settings = { model: call.model, promptVersion: call.promptVersion, tariffVersion: call.tariffVersion,
+    prices: { input: 1_000_000, cachedInput: 100_000, cacheWrite: 1_250_000, output: 2_000_000 },
+    maxToolCalls: 15, maxTurns: 8, timeoutMs: 60_000,
+    limits: { dailyInteractions: 30, userMonthlyBudgetMicros: 2_000_000, globalMonthlyBudgetMicros: 10_000_000 } };
+  const assistant = createInventoryAssistant(call.model, 'synthetic-key', { quota, settings });
+  const app = await createApp({ logger: false }, {
+    handler: (_req, _res, next) => next(), trustLoopbackProxy: false,
+    households: { pool: runtime, origin, resolveActor: async () => alice },
+    resolveAssistantSession: async () => ({ actor: alice, sessionId: scope.sessionId }),
+    assistant, assistantQuota: quota, assistantQuotaSettings: settings,
+  });
+  const realFetch = globalThis.fetch;
+  const provider = vi.fn<typeof fetch>(async () => Response.json({
+    id: 'resp_recovery_fixture', status: hasUsage ? 'completed' : 'incomplete',
+    output: hasUsage ? [{ type: 'message', role: 'assistant', id: 'msg_fixture', status: 'completed',
+      content: [{ type: 'unsupported_fixture' }] }] : [],
+    incomplete_details: hasUsage ? null : { reason: 'max_output_tokens' },
+    usage: hasUsage ? { input_tokens: 101, output_tokens: 2, total_tokens: 103,
+      input_tokens_details: { cached_tokens: 90 }, output_tokens_details: { reasoning_tokens: 0 } } : null,
+  }, { headers: { 'x-request-id': 'req_recovery_fixture' } }));
+  const state = async () => (await bootstrap.query(`SELECT j.attempt_id, j.receipt, j.plan, j.final_answer,
+    (SELECT count(*)::int FROM app.assistant_conversation_turn t WHERE t.conversation_id = c.id) AS turns,
+    (SELECT count(*)::int FROM app.assistant_pending_action p WHERE p.household_id = c.household_id) AS pending_actions,
+    (SELECT count(*)::int FROM app.stock_command s WHERE s.household_id = c.household_id) AS stock_commands,
+    (SELECT count(*)::int FROM app.stock_movement m WHERE m.household_id = c.household_id) AS movements
+    FROM app.assistant_request_journal j JOIN app.assistant_conversation c ON c.id = j.conversation_id WHERE j.request_id = $1`,
+  [scope.requestId])).rows;
+  const callState = async () => (await bootstrap.query(`SELECT attempt_id, call_ordinal, provider_correlation_id,
+    dispatched_at, reconciled_at, input_tokens, output_tokens, provider_request_id, provider_response_id
+    FROM app.assistant_quota_call WHERE request_id = $1`, [scope.requestId])).rows;
+  try {
+    await app.listen(0, '127.0.0.1');
+    const root = await app.getUrl();
+    vi.stubGlobal('fetch', (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const url = input instanceof Request ? input.url : String(input);
+      return url.startsWith(`${root}/`) ? realFetch(input, init) : provider(input, init);
+    });
+    const endpoint = `${root}/api/households/${scope.householdId}/assistant`;
+    const identity = { conversationId: scope.conversationId, requestId: scope.requestId };
+    const send = (path: string, body: object) => fetch(`${endpoint}/${path}`, {
+      method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const get = (path: string) => fetch(`${endpoint}/${path}?conversationId=${scope.conversationId}`);
+    const readEvents = async () => {
+      const response = await get(`runs/${scope.requestId}/events`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-type')).toContain('text/event-stream');
+      const frames = (await response.text()).split('\n\n').filter((frame) => frame.startsWith('id: '));
+      return frames.map((frame) => {
+        const [id, type, data] = frame.split('\n');
+        const event = JSON.parse(data.slice('data: '.length)) as { sequence: number; type: string };
+        expect(id).toBe(`id: ${event.sequence}`);
+        expect(type).toBe(`event: ${event.type}`);
+        return event;
+      });
+    };
+    const started = await send('runs', { ...identity, message: 'Peux-tu ajouter 2 portions de soupe dans tiroir bas ?' });
+    expect(started.status).toBe(202);
+    expect(await started.json()).toEqual({ runId: scope.requestId });
+    const code = hasUsage ? 'provider_result_unavailable' : 'provider_outcome_unknown';
+    const firstError = { version: 1, sequence: 1, type: 'error', payload: { code } };
+    expect(await readEvents()).toEqual([firstError]);
+    const firstSnapshot = await get(`runs/${scope.requestId}`);
+    expect(firstSnapshot.status).toBe(200);
+    expect(await firstSnapshot.json()).toEqual({ status: 'error', events: [firstError] });
+    expect(await (await get(`requests/${scope.requestId}`)).json()).toEqual({ status: 'pending' });
+    const before = await state();
+    expect(before).toEqual([{ attempt_id: expect.any(String), receipt: null, plan: null, final_answer: null,
+      turns: 0, pending_actions: 0, stock_commands: 0, movements: 0 }]);
+    expect(provider).toHaveBeenCalledOnce();
+    const correlation = new Headers(provider.mock.calls[0][1]?.headers).get('X-Client-Request-Id');
+    expect(correlation).toMatch(/^[a-f0-9-]{36}$/u);
+    const ledger = await callState();
+    expect(ledger).toEqual([{ attempt_id: before[0].attempt_id, call_ordinal: 1, provider_correlation_id: correlation,
+      dispatched_at: expect.any(Date), reconciled_at: hasUsage ? expect.any(Date) : null,
+      input_tokens: hasUsage ? '101' : null, output_tokens: hasUsage ? '2' : null,
+      provider_request_id: 'req_recovery_fixture', provider_response_id: 'resp_recovery_fixture' }]);
+
+    const resumed = await send('requests/resume', identity);
+    expect(resumed.status).toBe(200);
+    const { message } = await resumed.json() as { message: string };
+    expect(message).toContain('Consulte le stock et l’historique');
+    expect(message).not.toContain('quota');
+    expect(await (await get(`requests/${scope.requestId}`)).json()).toEqual({ status: 'completed', answer: message });
+    const completed = { version: 1, sequence: 3, type: 'completed', payload: { message } };
+    expect(await readEvents()).toEqual([firstError, { version: 1, sequence: 2, type: 'text.delta', payload: { delta: message } }, completed]);
+    const after = await state();
+    expect(after).toEqual([{ ...before[0], attempt_id: expect.any(String), final_answer: message, turns: 1 }]);
+    expect(after[0].attempt_id).not.toBe(before[0].attempt_id);
+    expect(await callState()).toEqual(ledger);
+    expect(provider).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+    await app.close();
+  }
+});
 
 it('allows just one across concurrent households when the common budget cannot cover both', async () => {
   const [first, second] = await Promise.all([createRun(alice), createRun(bob)]);
@@ -142,7 +250,9 @@ it('deduplicates reservation, dispatch and reconciliation, and records the obser
   expect(await quota.reserve(scope, call, limits)).toBe('duplicate');
   expect(await Promise.all([quota.dispatch(scope, 1, receipt), quota.dispatch(scope, 1, receipt)]))
     .toEqual(expect.arrayContaining([true, false]));
+  expect(await quota.reserve(scope, call, limits)).toBe('already-dispatched');
   expect(await quota.reconcile(scope, 1, usage, proof)).toBe(true);
+  expect(await quota.reserve(scope, call, limits)).toBe('already-reconciled');
   expect(await quota.reconcile(scope, 1, usage, proof)).toBe(true);
   expect(await quota.reconcile(scope, 1, { ...usage, estimatedCostMicros: 1 }, proof)).toBe(false);
   expect(await quota.readUserUsage(alice, scope.sessionId)).toEqual({ dailyInteractions: 1, monthlyCostMicros: 20 });
@@ -153,6 +263,44 @@ it('deduplicates reservation, dispatch and reconciliation, and records the obser
     input_tokens: '25', cached_input_tokens: '7', cache_write_tokens: '3', output_tokens: '5', estimated_cost_micros: '20',
     provider_request_id: proof.providerRequestId, provider_response_id: proof.providerResponseId,
   }]);
+});
+
+it('allows exactly one new attempt to reserve an unsent call without counting the previous hold twice', async () => {
+  const first = await createRun(alice);
+  expect(await quota.reserve(first, call, limits)).toBe('reserved');
+  await withDatabaseActor(runtime, alice, (client) => client.query(
+    'SELECT app.release_assistant_run($1, $2, $3)', [first.householdId, first.conversationId, first.runId],
+  ));
+  const retries = [first, first].map((scope) => ({ ...scope, runId: randomUUID() }));
+  const outcomes = await Promise.all(retries.map((scope) => recovery.resume(scope)));
+  expect(outcomes.map(({ status }) => status).sort()).toEqual(['acquired', 'busy']);
+  const winner = retries[outcomes.findIndex(({ status }) => status === 'acquired')];
+  expect(await quota.reserve(winner, call, limits)).toBe('reserved');
+  expect(await quota.dispatch(first, 1, dispatchParameters())).toBe(false);
+  expect(await quota.dispatch(winner, 1, dispatchParameters())).toBe(true);
+  expect(await quota.readUserUsage(alice, first.sessionId)).toEqual({ dailyInteractions: 1, monthlyCostMicros: 60 });
+  expect((await bootstrap.query(`SELECT attempt_id, dispatched_at IS NOT NULL AS dispatched
+    FROM app.assistant_quota_call WHERE request_id = $1`, [first.requestId])).rows)
+    .toEqual([{ attempt_id: winner.runId, dispatched: true }]);
+});
+
+it('requires the originating active session for requests admitted through the non-streaming endpoint', async () => {
+  const first = await createRun(alice);
+  const other = await createRun(alice);
+  const request = { ...first, requestId: randomUUID(), runId: randomUUID(), message: 'Test inventory question' };
+  const release = (runId: string) => withDatabaseActor(runtime, alice, (client) => client.query(
+    'SELECT app.release_assistant_run($1, $2, $3)', [first.householdId, first.conversationId, runId],
+  ));
+  await release(first.runId);
+  expect(await recovery.claim(request)).toMatchObject({ status: 'acquired' });
+  expect(await quota.reserve({ ...request, sessionId: other.sessionId }, call, limits)).toBe('unavailable');
+  await release(request.runId);
+  const retry = { ...request, runId: randomUUID() };
+  const rejected = { ...retry, sessionId: other.sessionId };
+  expect(await recovery.status(rejected)).toEqual({ status: 'session_replaced' });
+  expect(await recovery.resume(rejected)).toEqual({ status: 'unavailable' });
+  expect(await recovery.resume(retry)).toMatchObject({ status: 'acquired' });
+  expect(await quota.reserve(retry, call, limits)).toBe('reserved');
 });
 
 it('recovers expired undispatched holds and retains dispatched uncertainty after conversation deletion', async () => {
