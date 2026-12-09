@@ -25,7 +25,8 @@ const source = { product: reference, source: reference.optional() };
 const quantity = z.union([measurement, z.object({ kind: z.literal('UNKNOWN') }).strict()]);
 const intent = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('ADD'), product: reference, destination: z.union([reference, emptyReference]),
-    amount: quantity }).strict(),
+    amount: z.union([quantity, amount.extend({ kind: z.literal('ESTIMATED') })]), allowPrivateProductCreation: z.literal(true).optional(),
+    productNameEvidence: z.enum(['SUPPORTED', 'QUOTED', 'UNVERIFIED']).optional() }).strict(),
   z.object({ operation: z.literal('CONSUME'), ...source, amount: measurement }).strict(),
   z.object({ operation: z.literal('DISCARD'), ...source, amount: measurement }).strict(),
   z.object({ operation: z.literal('CORRECT'), ...source, amount: quantity.nullable() }).strict(),
@@ -40,6 +41,7 @@ const binding = z.object({
 const location = z.object({ freezerId: uuid, locationId: uuid }).strict();
 const references = z.object({
   productId: uuid.optional(),
+  absentProductName: z.string().min(1).max(200).optional(),
   sourceLocation: location.optional(),
   source: location.extend({ positionId: uuid, lotId: uuid, version: z.number().int().positive() }).optional(),
   destination: location.optional(),

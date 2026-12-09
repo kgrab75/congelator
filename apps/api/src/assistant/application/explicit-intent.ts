@@ -5,9 +5,16 @@ type ExplicitAmount = KnownQuantity & { kind: 'EXACT' };
 type MeasuredAmount = ExplicitAmount | { kind: 'MISSING_UNIT'; value: string };
 
 export type InventoryReference = string | { kind: 'NAME' | 'ID'; value: string };
+export type ProductNameEvidence = 'SUPPORTED' | 'QUOTED' | 'UNVERIFIED';
+
+export function isVerifiedProductName(evidence: ProductNameEvidence | undefined) {
+  return evidence === 'SUPPORTED' || evidence === 'QUOTED';
+}
 
 export type ExplicitInventoryIntent =
-  | { operation: 'ADD'; product: InventoryReference; destination: InventoryReference; amount: MeasuredAmount | { kind: 'UNKNOWN' } }
+  | { operation: 'ADD'; product: InventoryReference; destination: InventoryReference;
+    amount: KnownQuantity | { kind: 'MISSING_UNIT'; value: string } | { kind: 'UNKNOWN' };
+    allowPrivateProductCreation?: true; productNameEvidence?: ProductNameEvidence }
   | { operation: 'CONSUME'; product: InventoryReference; amount: MeasuredAmount; source?: InventoryReference }
   | { operation: 'DISCARD'; product: InventoryReference; amount: MeasuredAmount; source?: InventoryReference }
   | { operation: 'CORRECT'; product: InventoryReference; amount: MeasuredAmount | { kind: 'UNKNOWN' } | null; source?: InventoryReference }
@@ -26,17 +33,22 @@ const units = new Map<string, Unit>([
   ['unité', 'unit'], ['unités', 'unit'], ['paquet', 'packet'], ['paquets', 'packet'],
   ['sachet', 'bag'], ['sachets', 'bag'], ['boîte', 'box'], ['boîtes', 'box'], ['bocal', 'jar'], ['bocaux', 'jar'],
 ]);
+const dictatedUnits = new Map<string, Unit>([
+  ['gramme', 'g'], ['grammes', 'g'], ['kilo', 'kg'], ['kilos', 'kg'], ['kilogramme', 'kg'], ['kilogrammes', 'kg'],
+  ['millilitre', 'ml'], ['millilitres', 'ml'], ['centilitre', 'cl'], ['centilitres', 'cl'], ['litre', 'l'], ['litres', 'l'],
+  ['piece', 'piece'], ['pieces', 'piece'], ['unite', 'unit'], ['unites', 'unit'], ['boite', 'box'], ['boites', 'box'],
+]);
 const letters = 'a-zàâäçéèêëîïôöùûüÿœæ';
 // Bare product words must identify food, not a free-form temporal complement.
 // Household names outside this conservative vocabulary remain available as quoted literals or IDs.
-const foodWords = ['soupe', 'soup', 'pois', 'carotte', 'carottes', 'fraise', 'fraises', 'pain', 'poisson',
+export const commonFoodNames = ['soupe', 'soup', 'pois', 'carotte', 'carottes', 'fraise', 'fraises', 'pain', 'poisson',
   'épinard', 'épinards', 'poulet', 'boeuf', 'bœuf', 'porc', 'veau', 'agneau', 'dinde', 'canard', 'jambon',
   'saumon', 'thon', 'cabillaud', 'crevette', 'crevettes', 'pomme', 'pommes', 'pâte', 'pâtes', 'riz',
   'haricot', 'haricots', 'brocoli', 'courgette', 'courgettes', 'tomate', 'tomates', 'pizza', 'glace',
-  'beurre', 'lait', 'fromage', 'fruit', 'fruits', 'légume', 'légumes', 'plat', 'plats'];
-const foodWord = foodWords.join('|');
+  'beurre', 'lait', 'fromage', 'fruit', 'fruits', 'légume', 'légumes', 'plat', 'plats'] as const;
+const foodWord = commonFoodNames.join('|');
 const bareProduct = new RegExp(`^(?:petit(?:e)?s? )?(?:${foodWord})(?: (?:hachées?|hachés?|entières?|entiers?|tranchées?|tranchés?|surgelées?|surgelés?|du jour))?$`, 'u');
-const bareLocation = /^(?:(?:tiroir|bac|panier|compartiment|étagère|congélateur)(?: (?:[0-9]+|(?:du )?(?:haut|bas|milieu)|(?:de )?(?:gauche|droite)))?|source|destination|cuisine|garage|cellier)$/u;
+export const bareLocation = /^(?:(?:tiroir|bac|panier|compartiment|étagère|congélateur)(?: (?:[0-9]+|(?:du )?(?:haut|bas|milieu)|(?:de )?(?:gauche|droite)))?|source|destination|cuisine|garage|cellier)$/u;
 const allowedMessage = new RegExp(`^[${letters}0-9 .,';!\uE000\uE001-]+$`, 'u');
 const amountPattern = `(?<value>un|une|(?:0|[1-9][0-9]{0,11})(?:[.,][0-9]{1,6})?)(?: (?<unit>[${letters}]+))?`;
 const amountOnly = new RegExp(`^${amountPattern}$`, 'u');
@@ -51,6 +63,33 @@ export function referenceKind(reference: InventoryReference): 'NAME' | 'ID' {
 
 export function referenceValue(reference: InventoryReference): string {
   return typeof reference === 'string' ? reference : reference.value;
+}
+
+const irregularSingular = new Map([['yeux', 'oeil'], ['cieux', 'ciel'], ['aieux', 'aieul']]);
+
+function productWordForms(value: string) {
+  return foldAccents(value).toLocaleLowerCase('fr').replaceAll('œ', 'oe').replaceAll('æ', 'ae')
+    .split(/[\p{Zs}\p{Pd}'’]+/u).filter(Boolean).map((word) => {
+      const regular = word.length > 3 ? word.replace(/[sx]$/u, '') : word;
+      const root = /^(\p{L}+)aux$/u.exec(word)?.[1];
+      const irregular = irregularSingular.get(word);
+      // These forms only identify candidates for clarification. French -aux
+      // can correspond to -al, -ail or -au depending on the word.
+      if (root) return [regular, `${root}al`, `${root}ail`];
+      return irregular ? [regular, irregular] : [regular];
+    });
+}
+
+export type ProductNameComparison = 'FULL_NAME' | 'PREFIX';
+
+export function possiblySameProduct(left: InventoryReference, right: InventoryReference, comparison: ProductNameComparison = 'PREFIX') {
+  if (referenceKind(left) !== referenceKind(right)) return false;
+  if (referenceKind(left) === 'ID') return referenceValue(left).toLowerCase() === referenceValue(right).toLowerCase();
+  const first = productWordForms(referenceValue(left));
+  const second = productWordForms(referenceValue(right));
+  if (comparison === 'FULL_NAME' && first.length !== second.length) return false;
+  const [shorter, longer] = first.length <= second.length ? [first, second] : [second, first];
+  return shorter.length > 0 && shorter.every((forms, index) => forms.some((form) => longer[index].includes(form)));
 }
 
 const negated = /\bn'|\b(?:ne|pas|jamais|sans|aucun|aucune|ni|non|sauf|evite)\b/u;
@@ -68,9 +107,9 @@ function splitOnce(text: string, separator: string): [string, string] | null {
   return left && right && rest.length === 0 ? [left, right] : null;
 }
 
-function parseAmount(groups: Record<string, string | undefined>): MeasuredAmount | null {
+export function parseAmount(groups: Record<string, string | undefined>, dictation = false): MeasuredAmount | null {
   const { unit: unitText } = groups;
-  const unit = unitText === undefined ? undefined : units.get(unitText);
+  const unit = unitText === undefined ? undefined : units.get(unitText) ?? (dictation ? dictatedUnits.get(unitText) : undefined);
   if (!groups.value || (unitText !== undefined && !unit)) return null;
   const value = groups.value === 'un' || groups.value === 'une' ? '1' : groups.value.replace(',', '.');
   try {

@@ -3,10 +3,11 @@ import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { lockActiveSession } from '../../auth/infrastructure/active-session.js';
 import { AssistantUnavailable } from '../application/assistant.js';
-import type { AssistantMutationRun, AssistantMutations } from '../application/assistant.js';
+import type { AssistantClarification, AssistantMutationRun, AssistantMutations } from '../application/assistant.js';
 import type { AssistantInteraction } from '../application/run-events.js';
+import { isVerifiedProductName, possiblySameProduct, referenceKind } from '../application/explicit-intent.js';
 import type { ExplicitInventoryIntent, InventoryReference } from '../application/explicit-intent.js';
-import { acceptsClarification, matchesStockReferences, planRemainingStockActions, planStockActions, positionLabel } from '../application/plan-stock-action.js';
+import { acceptsClarification, contradictsCatalogProducts, matchesStockReferences, matchingProducts, planRemainingStockActions, planStockActions, positionLabel } from '../application/plan-stock-action.js';
 import type { ClarificationField, PlannedStockResult, ResolvedIntent, StockSnapshot } from '../application/plan-stock-action.js';
 import { isStorageHabit, storageContextHint } from '../application/storage-habits.js';
 import type { StorageHabitProposal } from '../application/storage-habits.js';
@@ -26,10 +27,11 @@ const questionLabels: Record<ClarificationField, string> = {
   unit: 'Quelle unité pour cette quantité ?',
 };
 
-function amountLabel(amount: Extract<ExplicitInventoryIntent, { operation: 'CORRECT' }>['amount']) {
+function amountLabel(amount: Extract<ExplicitInventoryIntent, { amount: unknown }>['amount']) {
   if (amount === null) return 'absent du stock';
   if (amount.kind === 'UNKNOWN') return 'quantité inconnue';
-  return amount.kind === 'MISSING_UNIT' ? `${amount.value} (unité à préciser)` : `${amount.value} ${amount.unit}`;
+  if (amount.kind === 'MISSING_UNIT') return `${amount.value} (unité à préciser)`;
+  return `${amount.kind === 'ESTIMATED' ? 'environ ' : ''}${amount.value} ${amount.unit}`;
 }
 
 function referenceLabel(reference: InventoryReference) {
@@ -89,13 +91,18 @@ function describeQuestion({ field, choices }: { field: ClarificationField; choic
 }
 
 function clarificationQuestions(progress: ClarificationProgress) {
-  return progress.remaining.flatMap(({ slot, intent, issue }) => issue
-    ? [{ slot, question: `Action ${slot} — ${describeIntent(intent)}. ${describeQuestion(issue)}` }] : []).slice(0, 5);
+  return progress.remaining.flatMap(({ slot, intent, issue, references }) => issue
+    ? [{ slot, question: `Action ${slot} — ${describeIntent(intent)}. ${describeQuestion(issue)}`,
+      quoteProduct: issue.field === 'product' && intent.operation === 'ADD'
+        && !isVerifiedProductName(intent.productNameEvidence) && references?.absentProductName !== undefined,
+      destinationOnly: issue.field === 'destination' && intent.operation === 'ADD' && intent.allowPrivateProductCreation === true }] : []).slice(0, 5);
 }
 
 function clarificationPrompt(id: string, progress: ClarificationProgress) {
-  const lines = clarificationQuestions(progress).map(({ slot, question }) => `${question}\n`
-    + `Écris « précise ${id} ${slot} : » suivi de cette seule action, avec la référence précisée.`);
+  const lines = clarificationQuestions(progress).map(({ slot, question, destinationOnly, quoteProduct }) => `${question}\n`
+    + `Écris « précise ${id} ${slot} : »${destinationOnly ? ' puis indique le nom de l’emplacement entre guillemets français ou son identifiant.'
+      : quoteProduct ? ' suivi de cette seule action, avec le nom exact du produit entre guillemets français.'
+        : ' suivi de cette seule action, avec la référence précisée.'}`);
   return [...lines, `Pour abandonner les actions restantes, écris « annule action ${id} ».`].join('\n');
 }
 
@@ -134,6 +141,15 @@ function answerText(result: EffectResult) {
   return typeof result === 'string' ? result : result.answer;
 }
 
+function ignoredStatementsNotice(result: EffectResult, ignoredStatements?: true): EffectResult {
+  if (!ignoredStatements) return result;
+  const notice = 'Les actions niées ou envisagées restent hors de l’inventaire.';
+  const answer = `${answerText(result)}\n${notice}`;
+  if (typeof result === 'string') return answer;
+  result.interaction.payload.message += `\n${notice}`;
+  return { answer, interaction: result.interaction };
+}
+
 type Scope = { client: PoolClient; actor: string; householdId: string; conversationId: string; sessionId: string; assertRun: () => Promise<void> };
 
 const uuid = z.uuid();
@@ -159,14 +175,15 @@ const clarificationDraftSchema = clarificationBindingSchema.extend({
   progress: clarificationProgressSchema,
 });
 const current = clarificationBindingSchema.nullable();
+const ignoredStatements = z.literal(true).optional();
 const effectSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('REPLY'), answer: z.string().min(1) }),
   z.strictObject({ type: z.literal('REMIND'), current: clarificationBindingSchema, notice: z.string() }),
-  z.strictObject({ type: z.literal('CLARIFY'), current, draft: clarificationDraftSchema, revisions: stockRevisionsSchema }),
+  z.strictObject({ type: z.literal('CLARIFY'), current, draft: clarificationDraftSchema, revisions: stockRevisionsSchema, ignoredStatements }),
   z.strictObject({
     type: z.literal('STOCK'), current, mode: z.enum(['PREPARE', 'APPLY']),
     pending: pendingActionDraftSchema, slots: z.array(z.number().int().min(1).max(50)).min(1).max(50),
-    clarification: clarificationDraftSchema.nullable(), revisions: stockRevisionsSchema,
+    clarification: clarificationDraftSchema.nullable(), revisions: stockRevisionsSchema, ignoredStatements,
   }),
   z.strictObject({ type: z.literal('CONFIRM'), current, actionId: uuid }),
   z.strictObject({ type: z.literal('CANCEL'), current, actionId: uuid }),
@@ -299,7 +316,11 @@ export class PostgresAssistantMutations implements AssistantMutations {
       const current = await readClarification(scope.client, householdId);
       if (current) return remind(current);
       const snapshot = await this.snapshot(scope);
-      return this.draftEffect(scope, planStockActions(intents, snapshot), snapshot, null);
+      if (run.negatedProducts?.length && contradictsCatalogProducts(intents, run.negatedProducts, snapshot.products)) {
+        return reply('Le message décrit des actions contradictoires pour le même produit. Quels produits as-tu effectivement rangés ? Reformule le récit complet.');
+      }
+      const effect = await this.draftEffect(scope, planStockActions(intents, snapshot), snapshot, null);
+      return run.ignoredStatements && (effect.type === 'CLARIFY' || effect.type === 'STOCK') ? { ...effect, ignoredStatements: true } : effect;
     });
   }
 
@@ -343,20 +364,41 @@ export class PostgresAssistantMutations implements AssistantMutations {
 
   async clarify(
     actor: string, householdId: string, sessionId: string, clarificationId: string, slot: number,
-    intents: readonly ExplicitInventoryIntent[], run: AssistantMutationRun,
+    response: AssistantClarification, run: AssistantMutationRun,
   ) {
     return this.execute(actor, householdId, sessionId, run, async (scope) => {
       const current = await readClarification(scope.client, householdId, clarificationId);
       if (!current || current.state !== 'OPEN') return reply('Cette clarification n’est plus disponible.');
       if (current.hasAmbiguousStoredReferences) return remind(current);
       const target = current.progress.remaining.find((entry) => entry.slot === slot);
-      const [answer] = intents;
-      if (!target?.issue || intents.length !== 1 || !answer || !acceptsClarification(target.intent, target.issue.field, answer)) {
+      const answer = 'destination' in response
+        ? target?.intent.operation === 'ADD' && target.intent.allowPrivateProductCreation && target.issue?.field === 'destination'
+          ? { ...target.intent, destination: response.destination } : undefined
+        : response.length === 1 ? response[0] : undefined;
+      if (!target?.issue || !answer || !acceptsClarification(target.intent, target.issue.field, answer)) {
         return remind(current, 'La précision doit porter sur une seule référence de l’action demandée.');
       }
 
       const snapshot = await this.snapshot(scope);
-      const remaining = current.progress.remaining.map((entry) => entry.slot === slot ? { ...entry, intent: answer } : entry);
+      // Only a completed fact that was already eligible for private creation
+      // can retain that authority while clarifying its product. A verified
+      // name can settle a spelling variant. An unverified name needs a literal.
+      const absent = target.references?.absentProductName;
+      const originalNameEvidence = target.intent.operation === 'ADD' ? target.intent.productNameEvidence : undefined;
+      const namesAbsentProduct = absent !== undefined && answer.operation === 'ADD' && referenceKind(answer.product) === 'NAME'
+        && (!isVerifiedProductName(originalNameEvidence)
+          ? answer.productNameEvidence === 'QUOTED'
+          : isVerifiedProductName(answer.productNameEvidence) && possiblySameProduct({ kind: 'NAME', value: absent }, answer.product, 'FULL_NAME'));
+      if (target.issue.field === 'product' && absent !== undefined && answer.operation === 'ADD' && !namesAbsentProduct
+        && matchingProducts(snapshot.products, answer.product).length === 0) {
+        return remind(current, 'Précise le nom exact du produit pour cette action.');
+      }
+      const clarified = answer.operation === 'ADD' ? { ...answer,
+        allowPrivateProductCreation: target.intent.operation === 'ADD' && (target.issue.field !== 'product' || namesAbsentProduct)
+          ? target.intent.allowPrivateProductCreation : undefined,
+        productNameEvidence: target.issue.field === 'product' ? answer.productNameEvidence : originalNameEvidence,
+      } : answer;
+      const remaining = current.progress.remaining.map((entry) => entry.slot === slot ? { ...entry, intent: clarified } : entry);
       const revisions = await this.verifyBindings(scope, current.progress, remaining, snapshot);
       const plan = planRemainingStockActions(remaining, snapshot, current.progress.applied.map(({ lotId }) => lotId));
       return this.draftEffect(scope, plan, snapshot, current, revisions);
@@ -403,6 +445,8 @@ export class PostgresAssistantMutations implements AssistantMutations {
       if (existing) return { slot, intent, binding: existing };
       if (!binding) {
         const retained = { ...references, ...prior?.references };
+        if (references?.absentProductName !== undefined) retained.absentProductName = references.absentProductName;
+        else delete retained.absentProductName;
         // A unit answer preserves the named location. If that location does
         // not hold the product, the next answer must be able to select a source.
         if (prior?.issue?.field === 'unit' && issue?.field === 'source' && !references?.sourceLocation) {
@@ -462,10 +506,10 @@ export class PostgresAssistantMutations implements AssistantMutations {
         await this.pending.requireRevisions(client, householdId, effect.revisions);
         await saveClarification(client, householdId, id, revision, 'OPEN', progress);
         const notice = recordedActions(progress);
-        return clarificationResult(`${notice}${clarificationPrompt(id, progress)}`, id, progress, notice);
+        return ignoredStatementsNotice(clarificationResult(`${notice}${clarificationPrompt(id, progress)}`, id, progress, notice), effect.ignoredStatements);
       }
       case 'STOCK':
-        return this.applyStock(scope, effect);
+        return ignoredStatementsNotice(await this.applyStock(scope, effect), effect.ignoredStatements);
       case 'CANCEL':
         return this.cancelAction(scope, effect.actionId, current);
       case 'CONFIRM':

@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { AssistantQuotaExceeded } from './metering.js';
 import { isDeepStrictEqual } from 'node:util';
+import { parseClarificationDestination, parseCompletedAdditions } from './completed-additions.js';
 import { parseExplicitInventoryIntent, parseExplicitInventoryRequest } from './explicit-intent.js';
-import type { ExplicitInventoryIntent, ExplicitInventoryRequest } from './explicit-intent.js';
+import type { ExplicitInventoryIntent, ExplicitInventoryRequest, InventoryReference } from './explicit-intent.js';
 import { BufferedAssistantSession } from './conversations.js';
 import type { AssistantConversationStore } from './conversations.js';
 import type { AssistantRecoveryClaim, AssistantRecoveryScope, AssistantRecoveryStore } from './recovery.js';
@@ -46,7 +47,11 @@ export interface AssistantMutationRun {
   readonly deadline: number;
   readonly recovery?: AssistantRecoveryScope;
   readonly streaming?: boolean;
+  readonly ignoredStatements?: boolean;
+  readonly negatedProducts?: readonly InventoryReference[];
 }
+
+export type AssistantClarification = readonly ExplicitInventoryIntent[] | { destination: InventoryReference };
 
 export interface AssistantMutations {
   resume?(actor: string, householdId: string, sessionId: string, run: AssistantMutationRun): Promise<string>;
@@ -57,7 +62,7 @@ export interface AssistantMutations {
   confirm(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun): Promise<string>;
   cancel(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun): Promise<string>;
   clarify(actor: string, householdId: string, sessionId: string, clarificationId: string, slot: number,
-    intents: readonly ExplicitInventoryIntent[], run: AssistantMutationRun): Promise<string>;
+    response: AssistantClarification, run: AssistantMutationRun): Promise<string>;
 }
 
 export class AssistantUnavailable extends Error {}
@@ -313,7 +318,8 @@ export class Assistant {
         if (!this.inventory.stockHistory) throw new AssistantUnavailable();
         return capture('history', 'Historique du stock', () => this.inventory.stockHistory!(actor, householdId));
       };
-      const request = parseExplicitInventoryRequest(message);
+      const completedAdditions = this.mutations && parseCompletedAdditions(message);
+      const request = completedAdditions ?? parseExplicitInventoryRequest(message);
       const intents = request?.kind === 'COMMANDS' ? request.intents : null;
       const confirmation = /^(confirme|annule action) ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[.!]?$/iu.exec(message);
       const clarification = /^précise ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) ([1-9][0-9]?)\s*:\s*(.+)$/iu.exec(message);
@@ -350,11 +356,20 @@ export class Assistant {
         preferenceProposal = true;
         answer = declaredHabit ? await this.mutations.proposeHabit(actor, householdId, sessionId, declaredHabit, mutationRun)
           : 'Indique une habitude de rangement liée à un emplacement du congélateur, en 200 caractères maximum.';
-      } else if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference)) {
+      } else if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference || completedAdditions)) {
         if (!sessionId) throw new AssistantUnavailable();
         const run = mutationRun;
         await ensureAccess();
-        if (ambiguousReference) {
+        if (completedAdditions?.kind === 'CLARIFICATION') {
+          const questions = {
+            product: 'Quel est le nom exact du produit ? Reformule le récit complet avec son nom entre guillemets français (« … »).',
+            quantity: 'Quelle quantité as-tu finalement rangée, et dans quelle unité ?',
+            destination: 'Dans quel emplacement les as-tu rangés ? Reformule le récit complet avec son nom entre guillemets français (« … ») ou son identifiant.',
+            details: 'Quels produits as-tu déjà rangés ? Indique leur quantité et leur emplacement. Tu peux aussi utiliser l’onglet Inventaire.',
+          };
+          answer = questions[completedAdditions.field];
+          await publish?.([{ type: 'clarification', payload: { message: answer } }]);
+        } else if (ambiguousReference) {
           answer = clarifyReference(ambiguousReference);
           await publish?.([{ type: 'clarification', payload: { message: answer } }]);
         } else if (requestProposal && incompleteProposal) {
@@ -367,15 +382,24 @@ export class Assistant {
           answer = verified ? await this.mutations.propose(actor, householdId, sessionId, verified, run)
             : 'Reformule une demande de stock avec une action, un produit et les précisions nécessaires.';
         } else if (clarification) {
-          const clarified = parseExplicitInventoryRequest(clarification[3]);
-          if (clarified?.kind === 'COMMANDS' && clarified.intents.length === 1) {
+          // A slot already binds the action. An imperative restatement can
+          // specify its product name using the same evidence as a completed fact.
+          const completedClarification = parseCompletedAdditions(clarification[3].replace(/^ajoute +/iu, "J'ai rangé "));
+          const clarified = completedClarification ?? parseExplicitInventoryRequest(clarification[3]);
+          const includesNegation = completedClarification?.kind === 'COMMANDS' && completedClarification.negatedProducts?.length;
+          const destination = parseClarificationDestination(clarification[3]);
+          if (destination) {
+            answer = await this.mutations.clarify(actor, householdId, sessionId, clarification[1], Number(clarification[2]), { destination }, run);
+          } else if (clarified?.kind === 'COMMANDS' && clarified.intents.length === 1 && !includesNegation) {
             answer = await this.mutations.clarify(actor, householdId, sessionId, clarification[1], Number(clarification[2]), clarified.intents, run);
           } else {
             answer = clarified?.kind === 'AMBIGUOUS_REFERENCE' ? clarifyReference(clarified.field)
               : 'Je ne reconnais pas cette précision. Reformule uniquement l’action demandée.';
             await publish?.([{ type: 'clarification', payload: { message: answer } }]);
           }
-        } else if (intents) answer = await this.mutations.perform(actor, householdId, sessionId, intents, run);
+        } else if (intents) answer = await this.mutations.perform(actor, householdId, sessionId, intents,
+          completedAdditions?.kind === 'COMMANDS' && completedAdditions.ignoredStatements
+            ? { ...run, ignoredStatements: true, negatedProducts: completedAdditions.negatedProducts } : run);
         else if (confirmation![1].toLowerCase() === 'confirme') {
           answer = await this.mutations.confirm(actor, householdId, sessionId, confirmation![2], run);
         } else answer = await this.mutations.cancel(actor, householdId, sessionId, confirmation![2], run);
