@@ -3,6 +3,7 @@ import { AssistantCallFailure, AssistantQuotaExceeded } from './metering.js';
 import type { AssistantCallFailureReason } from './metering.js';
 import { isDeepStrictEqual } from 'node:util';
 import { parseClarificationDestination, parseCompletedAdditions } from './completed-additions.js';
+import { parseCompletedConsumption } from './completed-consumption.js';
 import { parseExplicitInventoryIntent, parseExplicitInventoryRequest } from './explicit-intent.js';
 import type { ExplicitInventoryIntent, ExplicitInventoryRequest, InventoryReference } from './explicit-intent.js';
 import { BufferedAssistantSession } from './conversations.js';
@@ -382,7 +383,10 @@ export class Assistant {
         return capture('history', 'Historique du stock', () => this.inventory.stockHistory!(actor, householdId));
       };
       const completedAdditions = this.mutations && parseCompletedAdditions(message);
-      const request = completedAdditions ?? parseExplicitInventoryRequest(message);
+      const completedConsumption = this.mutations && parseCompletedConsumption(message);
+      const explicitRequest = parseExplicitInventoryRequest(message);
+      const request = completedAdditions ?? (explicitRequest?.kind === 'COMMANDS' ? explicitRequest : null)
+        ?? (completedConsumption?.kind === 'COMMANDS' ? completedConsumption : null) ?? explicitRequest ?? completedConsumption;
       const intents = request?.kind === 'COMMANDS' ? request.intents : null;
       const confirmation = /^(confirme|annule action) ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[.!]?$/iu.exec(message);
       const clarification = /^précise ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) ([1-9][0-9]?)\s*:\s*(.+)$/iu.exec(message);
@@ -420,11 +424,14 @@ export class Assistant {
         preferenceProposal = true;
         answer = declaredHabit ? await this.mutations.proposeHabit(actor, householdId, sessionId, declaredHabit, mutationRun)
           : 'Indique une habitude de rangement liée à un emplacement du congélateur, en 200 caractères maximum.';
-      } else if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference || completedAdditions)) {
+      } else if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference || completedAdditions || completedConsumption)) {
         if (!sessionId) throw new AssistantUnavailable();
         const run = mutationRun;
         await ensureAccess();
-        if (completedAdditions?.kind === 'CLARIFICATION') {
+        if (request === completedConsumption && completedConsumption?.kind === 'CLARIFICATION') {
+          answer = 'Précise la consommation, le produit et si la fraction porte sur la quantité initiale ou le restant.';
+          await publish?.([{ type: 'clarification', payload: { message: answer } }]);
+        } else if (completedAdditions?.kind === 'CLARIFICATION') {
           const questions = {
             product: 'Quel est le nom exact du produit ? Reformule le récit complet avec son nom entre guillemets français (« … »).',
             quantity: 'Quelle quantité as-tu finalement rangée, et dans quelle unité ?',
@@ -452,7 +459,10 @@ export class Assistant {
           // A slot already binds the action. An imperative restatement can
           // specify its product name using the same evidence as a completed fact.
           const completedClarification = parseCompletedAdditions(clarification[3].replace(/^ajoute +/iu, "J'ai rangé "));
-          const clarified = completedClarification ?? parseExplicitInventoryRequest(clarification[3]);
+          const explicitClarification = parseExplicitInventoryRequest(clarification[3]);
+          const naturalClarification = parseCompletedConsumption(clarification[3]);
+          const clarified = completedClarification ?? (explicitClarification?.kind === 'COMMANDS' ? explicitClarification : null)
+            ?? (naturalClarification?.kind === 'COMMANDS' ? naturalClarification : null) ?? explicitClarification ?? naturalClarification;
           const includesNegation = completedClarification?.kind === 'COMMANDS' && completedClarification.negatedProducts?.length;
           const destination = parseClarificationDestination(clarification[3]);
           if (destination) {

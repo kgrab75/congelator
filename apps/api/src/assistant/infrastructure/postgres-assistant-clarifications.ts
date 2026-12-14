@@ -27,13 +27,17 @@ const intent = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('ADD'), product: reference, destination: z.union([reference, emptyReference]),
     amount: z.union([quantity, amount.extend({ kind: z.literal('ESTIMATED') })]), allowPrivateProductCreation: z.literal(true).optional(),
     productNameEvidence: z.enum(['SUPPORTED', 'QUOTED', 'UNVERIFIED']).optional() }).strict(),
-  z.object({ operation: z.literal('CONSUME'), ...source, amount: measurement }).strict(),
+  z.object({ operation: z.literal('CONSUME'), ...source, requiresIndividualContainer: z.literal(true).optional(), amount: z.union([measurement,
+    z.object({ kind: z.literal('ALL') }).strict(),
+    z.object({ kind: z.literal('FRACTION'), basis: z.enum(['INITIAL', 'REMAINING']), numerator: z.number().int().positive(), denominator: z.number().int().positive() }).strict(),
+    z.object({ kind: z.literal('MISSING_BASIS'), numerator: z.number().int().positive(), denominator: z.number().int().positive() }).strict(),
+  ]) }).strict(),
   z.object({ operation: z.literal('DISCARD'), ...source, amount: measurement }).strict(),
   z.object({ operation: z.literal('CORRECT'), ...source, amount: quantity.nullable() }).strict(),
   z.object({ operation: z.literal('MOVE'), product: reference, source: reference, destination: reference }).strict(),
   z.object({ operation: z.literal('UNDO'), movementId: z.union([uuid, emptyReference]) }).strict(),
 ]);
-const issue = z.object({ field: z.enum(['product', 'source', 'destination', 'movementId', 'unit']), choices: z.array(z.string()) }).strict();
+const issue = z.object({ field: z.enum(['product', 'source', 'destination', 'movementId', 'unit', 'basis']), choices: z.array(z.string()) }).strict();
 const binding = z.object({
   signature: z.string().regex(/^[0-9a-f]{64}$/u),
   lot: z.object({ id: uuid, version: z.number().int().positive(), equivalenceVersion }).strict().optional(),

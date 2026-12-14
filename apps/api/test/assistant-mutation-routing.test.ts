@@ -14,8 +14,6 @@ const slots = (product: string, amount: ReturnType<typeof exact> | { kind: 'UNKN
 });
 
 it.each([
-  ['Je viens d’utiliser la moitié du stock de crevettes décortiquées et la totalité des rouleaux d’agneau', 'retrait exprimé en fraction ou en totalité'],
-  ['Consomme la totalité du stock de soupe', 'retrait exprimé en fraction ou en totalité'],
   ['Propose-moi une recette avec mon stock', 'proposer de recettes'],
 ])('identifies an unsupported capability before consulting a provider: %s', async (message, explanation) => {
   const consult = vi.fn(async () => {});
@@ -27,6 +25,22 @@ it.each([
   expect(answer).toContain('l’inventaire et l’historique');
   expect(consult).not.toHaveBeenCalled();
   expect(perform).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['Je viens d’utiliser la moitié du stock de crevettes décortiquées et la totalité des rouleaux d’agneau', 2],
+  ['Consomme la totalité du stock de soupe', 1],
+])('routes a supported relative withdrawal without a provider: %s', async (message, count) => {
+  const consult = vi.fn();
+  const perform = vi.fn<import('../src/assistant/application/assistant.js').AssistantMutations['perform']>(async () => 'Enregistré');
+  const assistant = new Assistant({ consult }, { authorize: async () => true, list: vi.fn() }, undefined, undefined,
+    { perform, confirm: vi.fn(), cancel: vi.fn(), clarify: vi.fn() });
+  expect(await assistant.ask('actor', 'household', message, async () => true, 'session')).toBe('Enregistré');
+  expect(perform).toHaveBeenCalledWith('actor', 'household', 'session', expect.arrayContaining([
+    expect.objectContaining({ operation: 'CONSUME' }),
+  ]), expect.anything());
+  expect(perform.mock.calls[0][3]).toHaveLength(count);
+  expect(consult).not.toHaveBeenCalled();
 });
 
 it.each(['Combien reste-t-il du stock de soupe ?', 'Montre-moi la totalité du stock', 'As-tu le produit « recette aux légumes » ?'])(
