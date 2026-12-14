@@ -55,7 +55,8 @@ export function createInventoryAssistant(model: string | Model, apiKey?: string,
     : model;
   const resolveModel = (scope?: AssistantRecoveryScope, deadline?: number): Model => {
     if (!metering) return underlyingModel();
-    if (!scope || !metering.settings) throw new AssistantCallFailure('configuration');
+    if (!metering.settings) throw new AssistantCallFailure('configuration');
+    if (!scope) throw new Error('Assistant request context is unavailable');
     return meteredModel(underlyingModel(), metering.quota, scope, metering.settings, deadline);
   };
   const configureAgent = (selected: Model, mode: 'read' | 'proposal', readTools: Agent['tools'] = []) => new Agent({

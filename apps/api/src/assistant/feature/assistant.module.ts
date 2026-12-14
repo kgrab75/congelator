@@ -8,8 +8,9 @@ import { ApiOperation, ApiQuery, ApiResponse } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import type { Pool } from 'pg';
 import { arraySchema, jsonOperation, objectSchema, textField } from '../../http/public-contract.js';
-import { Assistant, AssistantBusy, AssistantUnavailable } from '../application/assistant.js';
+import { Assistant, AssistantBusy, AssistantUnavailable, assistantFailureMessage } from '../application/assistant.js';
 import type { AssistantFailureObservation, AssistantPort } from '../application/assistant.js';
+import { manualStockGuidance, quotaConfigurationUnavailable } from '../application/request-guidance.js';
 import { PostgresAssistantConversations } from '../infrastructure/postgres-assistant-conversations.js';
 import { PostgresAssistantMutations } from '../infrastructure/postgres-assistant-mutations.js';
 import { PostgresAssistantRecovery } from '../infrastructure/postgres-assistant-recovery.js';
@@ -57,7 +58,7 @@ class AssistantController {
     const householdId = await this.parseHouseholdId(id);
     const sessionId = await this.requireSession(request, actor);
     if (!await new PostgresAssistantInventory(this.access.pool).authorize(actor, householdId)) throw new NotFoundException();
-    if (!this.access.quota || !this.access.quotaSettings) throw new ServiceUnavailableException();
+    if (!this.access.quota || !this.access.quotaSettings) throw new ServiceUnavailableException(quotaConfigurationUnavailable);
     const usage = await this.access.quota.readUserUsage(actor, sessionId);
     if (!usage) throw new NotFoundException();
     return { ...usage, dailyLimit: this.access.quotaSettings.limits.dailyInteractions,
@@ -143,7 +144,7 @@ class AssistantController {
   @jsonOperation('startAssistantRun', 202, runStartedSchema, runInputSchema)
   async startRun(@Req() request: Request, @Param('householdId') id: string, @Body() body: unknown) {
     const actor = await this.requireMutationActor(request);
-    if (!this.access.agent) throw new ServiceUnavailableException('Assistant is unavailable');
+    if (!this.access.agent) throw new ServiceUnavailableException(`L’assistant est indisponible. ${manualStockGuidance}`);
     if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).sort().join(',') !== 'conversationId,message,requestId') {
       throw new BadRequestException();
     }
@@ -276,8 +277,8 @@ class AssistantController {
     } catch (error) {
       if (error instanceof TypeError) throw new BadRequestException();
       if (error instanceof AssistantUnavailable) throw new NotFoundException();
-      if (error instanceof AssistantBusy) throw new ConflictException('An assistant run is already active or the request conflicts');
-      throw new ServiceUnavailableException('Assistant is unavailable');
+      if (error instanceof AssistantBusy) throw new ConflictException(assistantFailureMessage(error));
+      throw new ServiceUnavailableException(assistantFailureMessage(error));
     }
   }
 
@@ -308,8 +309,8 @@ class AssistantController {
       return { message };
     } catch (error) {
       if (error instanceof AssistantUnavailable) throw new NotFoundException();
-      if (error instanceof AssistantBusy) throw new ConflictException('An assistant run is already active or the request conflicts');
-      throw new ServiceUnavailableException('Assistant is unavailable');
+      if (error instanceof AssistantBusy) throw new ConflictException(assistantFailureMessage(error));
+      throw new ServiceUnavailableException(assistantFailureMessage(error));
     }
   }
 
@@ -322,7 +323,7 @@ class AssistantController {
     const actor = await this.access.resolveActor(request.headers);
     if (!actor) throw new UnauthorizedException();
     if (request.get('origin') !== this.access.origin) throw new ForbiddenException();
-    if (!this.access.agent) throw new ServiceUnavailableException('Assistant is unavailable');
+    if (!this.access.agent) throw new ServiceUnavailableException(`L’assistant est indisponible. ${manualStockGuidance}`);
     const householdId = await this.parseHouseholdId(id);
     if (!body || typeof body !== 'object' || Array.isArray(body)
       || Object.keys(body).sort().join(',') !== 'conversationId,message,requestId' || typeof (body as { message?: unknown }).message !== 'string') {
@@ -349,8 +350,8 @@ class AssistantController {
     } catch (error) {
       if (error instanceof TypeError) throw new BadRequestException();
       if (error instanceof AssistantUnavailable) throw new NotFoundException();
-      if (error instanceof AssistantBusy) throw new ConflictException('An assistant run is already active');
-      throw new ServiceUnavailableException('Assistant is unavailable');
+      if (error instanceof AssistantBusy) throw new ConflictException(assistantFailureMessage(error));
+      throw new ServiceUnavailableException(assistantFailureMessage(error));
     }
   }
 

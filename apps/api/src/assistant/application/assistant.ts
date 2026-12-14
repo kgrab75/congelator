@@ -9,6 +9,7 @@ import { BufferedAssistantSession } from './conversations.js';
 import type { AssistantConversationStore } from './conversations.js';
 import type { AssistantRecoveryClaim, AssistantRecoveryScope, AssistantRecoveryStore } from './recovery.js';
 import type { AssistantRunEventBody, AssistantRunFailureCode, AssistantRunStore, AssistantToolName, AssistantUsage } from './run-events.js';
+import { checkStockBeforeRepeating, manualStockGuidance, quotaConfigurationUnavailable, unsupportedRequestGuidance } from './request-guidance.js';
 import { asksAboutStorageHabits, declaredStorageHabit, inferredStorageHabit } from './storage-habits.js';
 import type { StorageHabitProposal } from './storage-habits.js';
 
@@ -90,13 +91,30 @@ function runFailureCode(error: unknown): AssistantRunFailureCode {
   return 'unavailable';
 }
 
-function providerRecoveryGuidance(error: unknown) {
+export function assistantFailureMessage(error: unknown) {
+  const recovery = `Reprends la demande existante si elle est disponible. ${checkStockBeforeRepeating}`;
+  if (error instanceof AssistantCallFailure && error.reason === 'configuration') return `${quotaConfigurationUnavailable} ${recovery}`;
+  switch (runFailureCode(error)) {
+    case 'busy': return `Une demande est déjà en cours ou cette demande est en conflit. ${recovery}`;
+    case 'provider_outcome_unknown': return `L’appel au fournisseur de l’assistant n’a pas pu être confirmé. Le résultat de la demande reste incertain. ${recovery}`;
+    case 'provider_result_unavailable': return `La réponse du fournisseur de l’assistant n’a pas pu être utilisée. ${recovery}`;
+    case 'unavailable': return `La demande n’a pas pu aboutir. La cause et le résultat restent incertains. ${recovery}`;
+  }
+}
+
+function completedFailureGuidance(error: unknown) {
+  if (error instanceof AssistantQuotaExceeded) {
+    const reason = error.reason === 'daily-limit' ? 'La limite quotidienne de l’assistant est atteinte.'
+      : error.reason === 'user-budget' ? 'Le budget mensuel de ton assistant est atteint.'
+        : 'Le budget mensuel global de l’assistant est atteint.';
+    return `${reason} ${manualStockGuidance}`;
+  }
   if (!(error instanceof AssistantCallFailure)) return undefined;
   if (error.reason === 'already-dispatched') {
-    return 'Le résultat de l’appel de l’assistant reste incertain. Consulte le stock et l’historique avant de répéter une action. Tu peux toujours utiliser les fonctions manuelles.';
+    return `Le résultat de l’appel de l’assistant reste incertain. ${checkStockBeforeRepeating} Tu peux toujours utiliser les fonctions manuelles.`;
   }
   if (error.reason === 'already-reconciled') {
-    return 'Le résultat de la demande n’a pas pu être récupéré. Consulte le stock et l’historique avant de répéter une action. Tu peux toujours utiliser les fonctions manuelles.';
+    return `Le résultat de la demande n’a pas pu être récupéré. ${checkStockBeforeRepeating} Tu peux toujours utiliser les fonctions manuelles.`;
   }
   return undefined;
 }
@@ -378,6 +396,7 @@ export class Assistant {
       const requestProposal = incompleteProposal || (this.agent.propose && this.mutations?.propose) ? parsedProposal : null;
       const mutationRun = { conversationId, runId, deadline, signal: runSignal, ...(scope && { recovery: scope }), streaming: !!publish };
       const declaredHabit = this.mutations?.proposeHabit && declaredStorageHabit(message);
+      const unsupported = unsupportedRequestGuidance(message);
       let answer: string;
       if (recoveryClaim?.status === 'acquired' && recoveryClaim.journal.receipt !== null) {
         answer = recoveryClaim.journal.receipt;
@@ -424,8 +443,11 @@ export class Assistant {
           runSignal.throwIfAborted();
           await ensureAccess();
           const verified = verifiedProposal(output, requestProposal);
-          answer = verified ? await this.mutations.propose(actor, householdId, sessionId, verified, run)
-            : 'Reformule une demande de stock avec une action, un produit et les précisions nécessaires.';
+          if (verified) answer = await this.mutations.propose(actor, householdId, sessionId, verified, run);
+          else {
+            answer = 'Reformule une demande de stock avec une action, un produit et les précisions nécessaires.';
+            await publish?.([{ type: 'clarification', payload: { message: answer } }]);
+          }
         } else if (clarification) {
           // A slot already binds the action. An imperative restatement can
           // specify its product name using the same evidence as a completed fact.
@@ -452,6 +474,9 @@ export class Assistant {
           { type: 'message', role: 'user', status: 'completed', content: [{ type: 'input_text', text: message }] },
           { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: answer }] },
         ]);
+      } else if (unsupported) {
+        await ensureAccess();
+        answer = unsupported;
       } else {
         let suggestedHabit: StorageHabitProposal | null = null;
         let habitAnswer: string | null = null;
@@ -487,6 +512,7 @@ export class Assistant {
           answer = otherAnswer ?? (!read
             ? habitAnswer ?? help
             : facts === null ? (() => { throw new AssistantUnavailable(); })() : describeInventory(facts));
+          if (!otherAnswer && !read && !habitAnswer) await publish?.([{ type: 'clarification', payload: { message: help } }]);
         }
       }
       if (publish) {
@@ -509,13 +535,11 @@ export class Assistant {
       return answer;
     } catch (error) {
       this.reportFailure(stage, runId, error, runSignal.aborted);
-      let guidance = providerRecoveryGuidance(error);
-      if (error instanceof AssistantQuotaExceeded) {
-        const answer = error.reason === 'daily-limit' ? 'La limite quotidienne de l’assistant est atteinte.'
-          : error.reason === 'user-budget' ? 'Le budget mensuel de ton assistant est atteint.'
-            : 'Le budget mensuel global de l’assistant est atteint.';
-        guidance = `${answer} Tu peux toujours utiliser les fonctions manuelles.`;
+      if (error instanceof AssistantCallFailure && error.reason === 'configuration' && publish) {
+        if (!await revalidate() || !await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
+        await publish([{ type: 'text.delta', payload: { delta: `${quotaConfigurationUnavailable} ${checkStockBeforeRepeating}` } }]);
       }
+      const guidance = completedFailureGuidance(error);
       if (guidance) {
         if (!await revalidate() || !await this.inventory.authorize(actor, householdId)) throw new AssistantUnavailable();
         await publish?.([{ type: 'text.delta', payload: { delta: guidance } }]);
