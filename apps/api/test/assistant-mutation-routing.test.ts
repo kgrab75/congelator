@@ -371,3 +371,26 @@ describe('conversation mutation routing', () => {
   });
 
 });
+
+it.each([
+  ["J'ai déplacé toutes les crevettes du bac du haut vers le bac du bas", 'whole'],
+  ["J'ai déplacé les crevettes du bac du haut vers le bac du bas", 'unclear'],
+  ['Déplace crevettes de bac du haut vers bac du bas', 'unclear'],
+  ["J'ai déplacé 2 portions de crevettes du bac du haut vers le bac du bas", 'amount'],
+])('routes a move with its expressed scope: %s', async (message, mode) => {
+  const consult = vi.fn();
+  const perform = vi.fn<import('../src/assistant/application/assistant.js').AssistantMutations['perform']>(async () => 'Enregistré');
+  const assistant = new Assistant({ consult }, { authorize: async () => true, list: vi.fn() }, undefined, undefined,
+    { perform, confirm: vi.fn(), cancel: vi.fn(), clarify: vi.fn() });
+  const answer = await assistant.ask('actor', 'household', message, async () => true, 'session');
+  if (mode !== 'unsupported') {
+    expect(answer).toBe('Enregistré');
+    expect(perform).toHaveBeenCalledOnce();
+    expect(perform.mock.calls[0][3][0]).toMatchObject({ operation: 'MOVE',
+      ...(mode === 'unclear' ? { requiresWholePosition: true } : mode === 'amount' ? { unverifiedAmount: '2 portions' } : {}) });
+  } else {
+    expect(answer).toContain('Précise');
+    expect(perform).not.toHaveBeenCalled();
+  }
+  expect(consult).not.toHaveBeenCalled();
+});
