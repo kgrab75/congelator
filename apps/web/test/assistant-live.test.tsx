@@ -31,6 +31,96 @@ const frame = (sequence: number, type: string, payload: unknown) => new TextEnco
   `id: ${sequence}\nevent: ${type}\ndata: ${JSON.stringify({ version: 1, sequence, type, payload })}\n\n`,
 );
 
+it('shows the final receipt after replaying text from an earlier failed attempt', async () => {
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  saveLatestAssistantRun(sessionStorage, { actor: 'actor-1', household: 'home' }, identity);
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.getAssistantRun).mockResolvedValue({ data: { status: 'completed', events: [
+    { version: 1, sequence: 1, type: 'text.delta', payload: { delta: 'Ancien échec' } },
+    { version: 1, sequence: 2, type: 'error', payload: { code: 'unavailable' } },
+    { version: 1, sequence: 3, type: 'completed', payload: { message: 'Stock enregistré' } },
+  ] }, status: 200 } as never);
+  const signal = new AbortController().signal;
+  const actions = { user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', 'home'],
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <AssistantConversation householdId="home" actions={actions} /></QueryClientProvider>);
+  expect(await screen.findByText('Stock enregistré')).toBeTruthy();
+  expect(screen.queryByText('Ancien échec')).toBeNull();
+});
+
+it('shows the verified quota configuration cause when explicit recovery returns 503', async () => {
+  const user = userEvent.setup();
+  const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+  savePendingRequest(sessionStorage, { actor: 'actor-1', household: 'home' }, identity);
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'pending' }, status: 200 } as never);
+  vi.mocked(api.getAssistantRun).mockResolvedValue({ data: { status: 'failed', events: [] }, status: 200 } as never);
+  vi.mocked(api.resumeAssistantRequest).mockResolvedValue({ status: 503, data: { message: 'La configuration des quotas de l’assistant est indisponible. Reprends la demande existante si elle est disponible. Consulte le stock et l’historique avant de répéter une action.' } } as never);
+  const signal = new AbortController().signal;
+  const actions = { user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', 'home'], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <AssistantConversation householdId="home" actions={actions} /></QueryClientProvider>);
+  await user.click(await screen.findByRole('button', { name: 'Reprendre la demande' }));
+  expect(await screen.findByText(/La configuration des quotas de l’assistant est indisponible/)).toBeTruthy();
+});
+
+it.each(['send', 'reload'] as const)('warns about an uncertain outcome on %s transport failure', async (entry) => {
+  const user = userEvent.setup();
+  const signal = new AbortController().signal;
+  const actions = { user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', 'home'], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'pending' }, status: 200 } as never);
+  if (entry === 'reload') {
+    const identity = { conversationId: '00000000-0000-4000-8000-000000000001', requestId: '00000000-0000-4000-8000-000000000002' };
+    savePendingRequest(sessionStorage, { actor: 'actor-1', household: 'home' }, identity);
+    saveLatestAssistantRun(sessionStorage, { actor: 'actor-1', household: 'home' }, identity);
+    vi.mocked(api.getAssistantRun).mockResolvedValue({ data: { status: 'running', events: [] }, status: 200 } as never);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream({ start(controller) { controller.close(); } }),
+      { headers: { 'content-type': 'text/event-stream' } })));
+  } else {
+    vi.mocked(api.startAssistantRun).mockResolvedValue({ data: {}, status: 503 } as never);
+  }
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <AssistantConversation householdId="home" actions={actions} /></QueryClientProvider>);
+  if (entry === 'send') {
+    const input = await screen.findByLabelText('Votre question');
+    await waitFor(() => expect((input as HTMLTextAreaElement).disabled).toBe(false));
+    await user.type(input, 'Consomme une soupe');
+    await user.click(screen.getByRole('button', { name: 'Envoyer' }));
+  }
+  expect(await screen.findByText(/consultez le stock et l’historique avant de répéter/)).toBeTruthy();
+  expect(await screen.findByRole('button', { name: 'Reprendre la demande' })).toBeTruthy();
+});
+
+it('offers manual inventory and safe guidance after an interrupted stream', async () => {
+  const user = userEvent.setup();
+  const signal = new AbortController().signal;
+  const actions = { user: { id: 'actor-1' }, signal, queryKey: ['household', 'actor-1', 'home'], refreshSession: vi.fn(),
+    async run<T>(operation: (options: RequestInit) => Promise<{ data: T }>) { return (await operation({ signal })).data; },
+  } as unknown as ReturnType<typeof useHouseholdActions>;
+  vi.mocked(api.getAssistantConversation).mockResolvedValue({ data: [], status: 200 } as never);
+  vi.mocked(api.getAssistantRequest).mockResolvedValue({ data: { status: 'pending' }, status: 200 } as never);
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream({ start(controller) { controller.close(); } }),
+    { headers: { 'content-type': 'text/event-stream' } })));
+  const openInventory = vi.fn();
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <AssistantConversation householdId="home" actions={actions} onOpenInventory={openInventory} /></QueryClientProvider>);
+  const input = await screen.findByLabelText('Votre question');
+  await waitFor(() => expect((input as HTMLTextAreaElement).disabled).toBe(false));
+  await user.type(input, 'Consomme une soupe');
+  await user.click(screen.getByRole('button', { name: 'Envoyer' }));
+  expect(await screen.findByText(/La demande a été interrompue/)).toBeTruthy();
+  expect(await screen.findByRole('button', { name: 'Reprendre la demande' })).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: 'Consulter l’inventaire et l’historique' }));
+  expect(openInventory).toHaveBeenCalledOnce();
+});
+
 it.each([
   ['provider_outcome_unknown', 'Le résultat de l’appel de l’assistant reste incertain.'],
   ['provider_result_unavailable', 'La réponse de l’assistant n’a pas pu être utilisée.'],

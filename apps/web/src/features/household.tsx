@@ -95,7 +95,7 @@ export function HouseholdScreen({ id, onExit, onSwitch }: {
       })}
     </nav>
     {section === 'inventory' ? <Inventory householdId={id} actions={actions} />
-      : section === 'assistant' ? <AssistantConversation householdId={id} actions={actions} />
+      : section === 'assistant' ? <AssistantConversation householdId={id} actions={actions} onOpenInventory={() => setSection('inventory')} />
       : section === 'preferences' ? <Preferences householdId={id} owner={owner} actions={actions} />
       : section === 'catalog' ? <Catalog householdId={id} actions={actions} />
       : section === 'settings' ? <HouseholdSettings household={home} actions={actions} onExit={() => exit(false)} />

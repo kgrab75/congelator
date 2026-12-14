@@ -545,6 +545,7 @@ it('preserves independent stock after a failed addition and rolls back its new c
   const receipt = await fixture.resume(requestId);
   expect(receipt).toContain('Enregistré : ajouter crevettes décortiquées');
   expect(receipt).toContain("Non appliqué : ajouter rouleaux d'agneau");
+  expect(receipt).toContain('Consulte le stock et l’historique avant de répéter une action.');
   expect(await fixture.ask(message, requestId)).toBe(receipt);
   expect(await fixture.resume(requestId)).toBe(receipt);
   expect(await fixture.catalog()).toEqual([{ name: 'crevettes décortiquées', global_product_id: null }]);
@@ -1114,7 +1115,7 @@ it('revalidates a frozen clarification reminder after a different request closes
   const retry = { ...reminder, runId: randomUUID() };
   expect(await repository.resume(retry)).toMatchObject({ status: 'acquired' });
   const response = await service().resume(alice, household, sessionId, { ...run, runId: retry.runId, recovery: retry });
-  expect(response).toContain('la demande a changé');
+  expect(response).toContain('Un conflit a empêché le traitement.');
   expect(response).not.toContain(clarificationId);
   expect(await assistantMovements(household)).toEqual([]);
 });
@@ -1123,6 +1124,7 @@ it('commits only independent stock, retains the unresolved slot and isolates con
   const { household, otherHousehold, sessionId, bobSession, add, consume, stock, service, run, bobRun, otherRun } = await stockClarificationFixture();
   const initial = await service().perform(alice, household, sessionId, [add, consume], run);
   expect(initial).toContain('Enregistré : ajouter fraises');
+  expect(initial).toContain('En attente de précision.');
   expect(initial).toContain('Quel emplacement ou quelle position');
   const clarification = /précise ([0-9a-f-]{36}) 2/u.exec(initial)?.[1];
   expect(clarification).toBeTruthy();
@@ -1150,6 +1152,7 @@ it('commits only independent stock, retains the unresolved slot and isolates con
     service().clarify(alice, household, sessionId, clarification!, 2, [answer], run),
   ]);
   expect(retries).toEqual(expect.arrayContaining([expect.stringContaining('Enregistré : consommer'), expect.stringContaining('n’est plus disponible')]));
+  expect(retries).toEqual(expect.arrayContaining([expect.stringContaining('1 action a déjà été enregistrée.')]));
   expect(await assistantMovements(household)).toEqual([
     recorded, expect.objectContaining({ operation: 'CONSUME', lot_id: stock.top.lotId }),
   ]);
@@ -1396,7 +1399,7 @@ it('does not move the replacement lot when a clarification only specifies the de
 
   const answer = await service().clarify(alice, household, sessionId, clarificationId!, 1,
     [{ ...move, destination: 'tiroir 3' }], run);
-  expect(answer).toContain('stock ou la demande a changé');
+  expect(answer).toContain('Un conflit a empêché le traitement.');
   expect(await assistantMovements(household)).toEqual([]);
   expect((await bootstrap.query('SELECT location_id FROM app.stock_position WHERE household_id = $1 AND id = $2',
     [household, stock.bottom.positionId])).rows).toEqual([{ location_id: top }]);

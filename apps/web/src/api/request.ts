@@ -1,7 +1,7 @@
 import { i18n } from '../i18n';
 
 export class RequestError extends Error {
-  constructor(readonly status: number) {
+  constructor(readonly status: number, readonly assistantCause?: 'quota_configuration' | 'provider_outcome_unknown' | 'provider_result_unavailable') {
     super(`HTTP ${status}`);
   }
 }
@@ -19,7 +19,14 @@ export async function result<T>(response: Promise<{ data: T; status: number }>):
     if (error instanceof TypeError) throw new NetworkError('Fetch failed', { cause: error });
     throw error;
   });
-  if (status < 200 || status >= 300) throw new RequestError(status);
+  if (status < 200 || status >= 300) {
+    const message = status === 503 && data && typeof data === 'object' && 'message' in data ? data.message : undefined;
+    const suffix = ' Reprends la demande existante si elle est disponible. Consulte le stock et l’historique avant de répéter une action.';
+    const cause = message === `La configuration des quotas de l’assistant est indisponible.${suffix}` ? 'quota_configuration'
+      : message === `L’appel au fournisseur de l’assistant n’a pas pu être confirmé. Le résultat de la demande reste incertain.${suffix}` ? 'provider_outcome_unknown'
+        : message === `La réponse du fournisseur de l’assistant n’a pas pu être utilisée.${suffix}` ? 'provider_result_unavailable' : undefined;
+    throw new RequestError(status, cause);
+  }
   return data;
 }
 

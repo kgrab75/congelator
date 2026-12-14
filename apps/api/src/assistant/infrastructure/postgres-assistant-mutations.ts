@@ -9,6 +9,7 @@ import { isVerifiedProductName, possiblySameProduct, referenceKind } from '../ap
 import type { ExplicitInventoryIntent, InventoryReference } from '../application/explicit-intent.js';
 import { acceptsClarification, contradictsCatalogProducts, matchesStockReferences, matchingProducts, planRemainingStockActions, planStockActions, positionLabel } from '../application/plan-stock-action.js';
 import type { ClarificationField, PlannedStockResult, ResolvedIntent, StockSnapshot } from '../application/plan-stock-action.js';
+import { checkStockBeforeRepeating } from '../application/request-guidance.js';
 import { isStorageHabit, storageContextHint } from '../application/storage-habits.js';
 import type { StorageHabitProposal } from '../application/storage-habits.js';
 import { actionSignature, clarificationProgressSchema, readClarification, saveClarification } from './postgres-assistant-clarifications.js';
@@ -18,7 +19,8 @@ import { PostgresAssistantRecovery } from './postgres-assistant-recovery.js';
 import { pendingActionDraftSchema, PostgresPendingActions, RollbackPending, stockRevisionsSchema } from './postgres-pending-actions.js';
 import type { LotRevision, PendingActionOutcome } from './postgres-pending-actions.js';
 
-const conflict = 'La modification demandée n’a pas été appliquée car le stock ou la demande a changé.';
+const conflict = `Un conflit a empêché le traitement. La modification demandée n’a pas été appliquée lors de cette tentative. ${checkStockBeforeRepeating}`;
+const awaitingClarification = 'En attente de précision.';
 const questionLabels: Record<ClarificationField, string> = {
   source: 'Quel emplacement ou quelle position désignes-tu ?',
   destination: 'Vers quel emplacement ?',
@@ -77,7 +79,7 @@ function formatOutcomes(results: readonly PendingActionOutcome[], descriptions: 
       ? 'référence indisponible' : 'conflit ou quantité incompatible'}`,
   ]);
   return [succeeded.length ? `${rejected.length ? '' : 'La modification du stock a été enregistrée. '}Enregistré : ${succeeded.join(' ; ')}.` : '',
-    rejected.length ? `Non appliqué : ${rejected.join(' ; ')}.` : ''].filter(Boolean).join('\n');
+    rejected.length ? `Non appliqué : ${rejected.join(' ; ')}. ${checkStockBeforeRepeating}` : ''].filter(Boolean).join('\n');
 }
 
 function confirmationPrompt(actionId: string, description?: string) {
@@ -103,7 +105,7 @@ function clarificationPrompt(id: string, progress: ClarificationProgress) {
     + `Écris « précise ${id} ${slot} : »${destinationOnly ? ' puis indique le nom de l’emplacement entre guillemets français ou son identifiant.'
       : quoteProduct ? ' suivi de cette seule action, avec le nom exact du produit entre guillemets français.'
         : ' suivi de cette seule action, avec la référence précisée.'}`);
-  return [...lines, `Pour abandonner les actions restantes, écris « annule action ${id} ».`].join('\n');
+  return [awaitingClarification, ...lines, `Pour abandonner les actions restantes, écris « annule action ${id} ».`].join('\n');
 }
 
 function recordedActions(progress: ClarificationProgress) {
@@ -122,7 +124,7 @@ function activePrompt({ id, progress, hasAmbiguousStoredReferences }: Clarificat
 type EffectResult = string | { answer: string; interaction: AssistantInteraction };
 
 function confirmationResult(answer: string, actionId: string, description?: string, notice?: string): EffectResult {
-  const message = [notice, 'Cette opération nécessite une confirmation dans les cinq minutes.', description].filter(Boolean).join('\n');
+  const message = [notice, 'Cette opération est en attente de confirmation. Confirme-la dans les cinq minutes.', description].filter(Boolean).join('\n');
   return { answer, interaction: { type: 'confirmation', payload: { actionId, message } } };
 }
 
@@ -132,7 +134,7 @@ function clarificationResult(answer: string, clarificationId: string, progress: 
   const prompt = hasAmbiguousStoredReferences
     ? 'Annule les actions restantes, puis reformule-les avec leurs références exactes.'
     : 'Précise les références des actions restantes.';
-  const message = [notice?.trim(), ...(questions.length ? questions.map(({ question }) => question) : [prompt])]
+  const message = [notice?.trim(), awaitingClarification, ...(questions.length ? questions.map(({ question }) => question) : [prompt])]
     .filter(Boolean).join('\n');
   return { answer, interaction: { type: 'clarification', payload: { clarificationId, slots: questions.map(({ slot }) => slot), message } } };
 }
@@ -580,7 +582,8 @@ export class PostgresAssistantMutations implements AssistantMutations {
     const progress = { applied: [...applied, ...receipts], remaining };
     await assertRun();
     await saveClarification(client, householdId, id, revision, remaining.length ? 'OPEN' : 'CLOSED', progress);
-    return remaining.length ? clarificationResult(`${success}\n${clarificationPrompt(id, progress)}`, id, progress, success) : success;
+    const outcome = `${recordedActions(clarification.progress)}${success}`;
+    return remaining.length ? clarificationResult(`${outcome}\n${clarificationPrompt(id, progress)}`, id, progress, outcome) : outcome;
   }
 
   async cancel(actor: string, householdId: string, sessionId: string, actionId: string, run: AssistantMutationRun) {
@@ -605,16 +608,17 @@ export class PostgresAssistantMutations implements AssistantMutations {
 
   private async cancelAction({ client, householdId, assertRun }: Scope, id: string, current: Clarification | null) {
     if (current && (current.id === id || current.progress.pendingActionId === id)) {
-      if (current.progress.pendingActionId) {
-        await this.pending.cancelInTransaction(client, householdId, current.progress.pendingActionId);
-      }
+      const pendingId = current.progress.pendingActionId;
+      const cancelled = !pendingId || await this.pending.cancelInTransaction(client, householdId, pendingId);
       const progress = { ...current.progress, remaining: [] };
       await assertRun();
       await saveClarification(client, householdId, current.id, current.revision, 'CLOSED', progress);
-      return `${recordedActions(progress)}Les actions restantes ont été annulées.`;
+      const outcome = cancelled ? 'Les actions restantes ont été annulées.'
+        : `Cette confirmation n’est plus disponible. ${checkStockBeforeRepeating}`;
+      return `${recordedActions(progress)}${outcome}`;
     }
     return await this.pending.cancelInTransaction(client, householdId, id)
-      ? 'La demande a été annulée.' : 'Cette demande n’est plus disponible.';
+      ? 'La demande a été annulée.' : `Cette demande n’est plus disponible. ${checkStockBeforeRepeating}`;
   }
 
   private async confirmAction({ client, actor, householdId, assertRun }: Scope, id: string, current: Clarification | null) {
@@ -624,7 +628,8 @@ export class PostgresAssistantMutations implements AssistantMutations {
         await assertRun();
         await saveClarification(client, householdId, current.id, current.revision, 'CLOSED', current.progress);
       }
-      return formatOutcomes(result.results, result.descriptions);
+      const beforeConfirmation = current?.progress.pendingActionId === id ? recordedActions(current.progress) : '';
+      return `${beforeConfirmation}${formatOutcomes(result.results, result.descriptions)}`;
     }
     if (result.status === 'expired') return 'Cette confirmation a expiré. Annule la demande avant de reformuler les actions restantes.';
     if (result.status === 'unavailable') throw new RollbackPending('unavailable');

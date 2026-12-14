@@ -4,12 +4,69 @@ const { Assistant } = await import(new URL('../dist/assistant/application/assist
 const { createInventoryAssistant } = await import(
   new URL('../dist/assistant/infrastructure/openai-assistant.js', import.meta.url).href
 ) as typeof import('../src/assistant/infrastructure/openai-assistant.js');
+const { AssistantCallFailure, AssistantQuotaExceeded } = await import(
+  new URL('../dist/assistant/application/metering.js', import.meta.url).href
+) as typeof import('../src/assistant/application/metering.js');
 
 const conversationId = '00000000-0000-4000-8000-000000000001';
 const requestId = '00000000-0000-4000-8000-000000000002';
 const request = { conversationId, requestId };
 
 describe('durable assistant request routing', () => {
+  it.each([
+    [new AssistantQuotaExceeded('daily-limit'), 'La limite quotidienne de l’assistant est atteinte.'],
+    [new AssistantQuotaExceeded('user-budget'), 'Le budget mensuel de ton assistant est atteint.'],
+    [new AssistantQuotaExceeded('global-budget'), 'Le budget mensuel global de l’assistant est atteint.'],
+  ])('persists specific admission guidance through the existing completion contract: %s', async (failure, message) => {
+    const journal = { receipt: null, plan: null };
+    const runs = { start: vi.fn(async () => ({ status: 'acquired', journal })), append: vi.fn(async () => true), fail: vi.fn() };
+    const recovery = { complete: vi.fn<(input: { assistantMessage: string }) => Promise<boolean>>().mockResolvedValue(true) };
+    const assistant = new Assistant({ consult: async () => { throw failure; } }, { authorize: async () => true, list: vi.fn() },
+      { getSessionItems: vi.fn(async () => []), release: vi.fn() } as never, undefined, undefined, recovery as never, runs as never);
+    await expect(assistant.startRun('actor', 'household', 'session', request, 'Montre le stock', async () => true)).resolves.toBe(requestId);
+    await vi.waitFor(() => expect(recovery.complete).toHaveBeenCalledOnce());
+    const answer = recovery.complete.mock.calls[0][0].assistantMessage;
+    expect(answer).toContain(message);
+    expect(answer).toContain('l’inventaire et l’historique');
+    expect(runs.append).toHaveBeenCalledWith(expect.objectContaining({ requestId }), [{ type: 'text.delta', payload: { delta: answer } }]);
+    expect(runs.fail).not.toHaveBeenCalled();
+  });
+
+  it('reports missing quota configuration without completing the recoverable request', async () => {
+    const journal = { receipt: null, plan: null };
+    const runs = { start: vi.fn(async () => ({ status: 'acquired', journal })), append: vi.fn(async () => true), fail: vi.fn() };
+    const recovery = { complete: vi.fn() };
+    const assistant = new Assistant({ consult: async () => { throw new AssistantCallFailure('configuration'); } },
+      { authorize: async () => true, list: vi.fn() }, { getSessionItems: vi.fn(async () => []), release: vi.fn() } as never,
+      undefined, undefined, recovery as never, runs as never);
+    await assistant.startRun('actor', 'household', 'session', request, 'Montre le stock', async () => true);
+    await vi.waitFor(() => expect(runs.fail).toHaveBeenCalledOnce());
+    expect(recovery.complete).not.toHaveBeenCalled();
+    expect(runs.append).toHaveBeenCalledWith(expect.objectContaining({ requestId }), [expect.objectContaining({
+      type: 'text.delta', payload: { delta: expect.stringContaining('configuration des quotas') },
+    })]);
+  });
+
+  it.each([
+    [new AssistantCallFailure('reservation'), 'unavailable'],
+    [new AssistantCallFailure('transport'), 'provider_outcome_unknown'],
+    [new AssistantCallFailure('response'), 'provider_result_unavailable'],
+    [new Error('PRIVATE_SYNTHETIC_FAILURE'), 'unavailable'],
+  ])('keeps failures with no verified result recoverable: %s', async (failure, code) => {
+    const journal = { receipt: null, plan: null };
+    const runs = { start: vi.fn(async () => ({ status: 'acquired', journal })), append: vi.fn(async () => true), fail: vi.fn() };
+    const recovery = { complete: vi.fn() };
+    const observation = vi.fn();
+    const assistant = new Assistant({ consult: async () => { throw failure; } }, { authorize: async () => true, list: vi.fn() },
+      { getSessionItems: vi.fn(async () => []), release: vi.fn() } as never, undefined, undefined, recovery as never,
+      runs as never, 60_000, observation);
+    await assistant.startRun('actor', 'household', 'session', request, 'PRIVATE_SYNTHETIC_QUESTION', async () => true);
+    await vi.waitFor(() => expect(runs.fail).toHaveBeenCalledWith(expect.objectContaining({ requestId }), code));
+    expect(runs.append).not.toHaveBeenCalled();
+    expect(recovery.complete).not.toHaveBeenCalled();
+    expect(JSON.stringify(observation.mock.calls)).not.toContain('PRIVATE_SYNTHETIC');
+  });
+
   it('returns a previously committed answer without consulting the model or mutating stock', async () => {
     const recovery = { claim: vi.fn(async () => ({ status: 'completed' as const, answer: 'Déjà enregistrée.' })) };
     const agent = { consult: vi.fn(async () => {}) };

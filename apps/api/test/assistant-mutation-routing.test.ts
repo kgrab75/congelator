@@ -13,6 +13,30 @@ const slots = (product: string, amount: ReturnType<typeof exact> | { kind: 'UNKN
   productNameEvidence,
 });
 
+it.each([
+  ['Je viens d’utiliser la moitié du stock de crevettes décortiquées et la totalité des rouleaux d’agneau', 'retrait exprimé en fraction ou en totalité'],
+  ['Consomme la totalité du stock de soupe', 'retrait exprimé en fraction ou en totalité'],
+  ['Propose-moi une recette avec mon stock', 'proposer de recettes'],
+])('identifies an unsupported capability before consulting a provider: %s', async (message, explanation) => {
+  const consult = vi.fn(async () => {});
+  const perform = vi.fn();
+  const assistant = new Assistant({ consult }, { authorize: async () => true, list: vi.fn() }, undefined, undefined,
+    { perform, confirm: vi.fn(), cancel: vi.fn(), clarify: vi.fn() });
+  const answer = await assistant.ask('actor', 'household', message, async () => true, 'session');
+  expect(answer).toContain(explanation);
+  expect(answer).toContain('l’inventaire et l’historique');
+  expect(consult).not.toHaveBeenCalled();
+  expect(perform).not.toHaveBeenCalled();
+});
+
+it.each(['Combien reste-t-il du stock de soupe ?', 'Montre-moi la totalité du stock', 'As-tu le produit « recette aux légumes » ?'])(
+  'keeps stock questions and product names on the read path: %s', async (message) => {
+    const consult = vi.fn<import('../src/assistant/application/assistant.js').AssistantPort['consult']>(async (_message, read) => { await read(); });
+    const assistant = new Assistant({ consult }, { authorize: async () => true, list: async () => [] });
+    await expect(assistant.ask('actor', 'household', message)).resolves.toContain('Le stock de ce foyer est vide.');
+    expect(consult).toHaveBeenCalledOnce();
+  });
+
 describe('completed additions regression cases', () => {
   it.each([
     ['past-fact-versus-future-intent', [slots('soupe', exact('2'))], true],

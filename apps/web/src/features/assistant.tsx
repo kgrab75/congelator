@@ -16,11 +16,17 @@ import type { useHouseholdActions } from './private-scope';
 type Actions = ReturnType<typeof useHouseholdActions>;
 type Message = api.GetAssistantConversation200Item;
 
-export function AssistantConversation({ householdId, actions }: { householdId: string; actions: Actions }) {
+export function AssistantConversation({ householdId, actions, onOpenInventory }: { householdId: string; actions: Actions; onOpenInventory?: () => void }) {
   const { t } = useTranslation();
-  const assistantError = (reason: unknown) => reason instanceof AssistantStreamFailure && reason.code === 'provider_outcome_unknown'
+  const assistantError = (reason: unknown) => reason instanceof RequestError && reason.assistantCause === 'quota_configuration'
+    ? t('assistantQuotaConfigurationUnavailable') : reason instanceof RequestError && reason.assistantCause === 'provider_outcome_unknown'
+      ? t('assistantProviderOutcomeUnknown') : reason instanceof RequestError && reason.assistantCause === 'provider_result_unavailable'
+        ? t('assistantProviderResultUnavailable') : reason instanceof AssistantStreamFailure && reason.code === 'provider_outcome_unknown'
     ? t('assistantProviderOutcomeUnknown') : reason instanceof AssistantStreamFailure && reason.code === 'provider_result_unavailable'
-      ? t('assistantProviderResultUnavailable') : requestError(reason);
+      ? t('assistantProviderResultUnavailable') : reason instanceof AssistantStreamFailure && reason.code === 'busy'
+        ? t('assistantBusy') : reason instanceof AssistantStreamFailure || !(reason instanceof RequestError)
+          ? t('assistantInterrupted') : reason.status === 409 ? t('assistantBusy')
+            : reason.status >= 500 ? t('assistantInterrupted') : requestError(reason);
   const queryClient = useQueryClient();
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -75,6 +81,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
     const identity = loadLatestAssistantRun(sessionStorage, { actor: actions.user.id, household: householdId });
     if (!identity) return;
     void (async () => {
+      let attaching = false;
       try {
         const snapshot = await result(api.getAssistantRun(householdId, identity.requestId,
           { conversationId: identity.conversationId }, privateOptions(actions)));
@@ -84,17 +91,19 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
           if (event.type === 'confirmation') setInteraction({ kind: 'confirmation', ...event.payload });
           if (event.type === 'clarification') setInteraction({ kind: 'clarification', ...event.payload });
           if (event.type === 'component' && event.payload.kind === 'inventory') setInventoryCount(event.payload.count);
+          if (event.type === 'text.delta') setStreamText((text) => text + event.payload.delta);
           if (event.type === 'error') setError(assistantError(new AssistantStreamFailure(event.payload.code)));
-          if (event.type === 'completed') { setError(''); setRecoveredMessage({ requestId: identity.requestId, text: event.payload.message }); }
+          if (event.type === 'completed') { setError(''); setStreamText(''); setRecoveredMessage({ requestId: identity.requestId, text: event.payload.message }); }
         });
         for (const event of snapshot.events) accept({ id: String(event.sequence), type: event.type, data: JSON.stringify(event) });
         if (active && snapshot.status === 'running') {
+          attaching = true;
           setPending(true);
           setStreamText('');
           try { await followRun(identity); } finally { if (active) setPending(false); }
         }
       } catch (reason) {
-        if (active && reason instanceof AssistantStreamFailure) setError(assistantError(reason));
+        if (active && (attaching || reason instanceof AssistantStreamFailure)) setError(assistantError(reason));
         // A missing or inaccessible run must never restore a stale action.
       }
     })();
@@ -123,7 +132,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
             if (event.type === 'confirmation') setInteraction({ kind: 'confirmation', ...event.payload });
             if (event.type === 'clarification') setInteraction({ kind: 'clarification', ...event.payload });
             if (event.type === 'component' && event.payload.kind === 'inventory') setInventoryCount(event.payload.count);
-            if (event.type === 'completed') setRecoveredMessage({ requestId: recoveryIdentity!.requestId, text: event.payload.message });
+            if (event.type === 'completed') { setStreamText(''); setRecoveredMessage({ requestId: recoveryIdentity!.requestId, text: event.payload.message }); }
           });
           for (const event of snapshot.events) accept({ id: String(event.sequence), type: event.type, data: JSON.stringify(event) });
           if (cancelled || actions.signal.aborted) return;
@@ -205,6 +214,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
       if (event.type === 'component' && event.payload.kind === 'inventory') setInventoryCount(event.payload.count);
       if (event.type === 'completed') {
         completed = true;
+        setStreamText('');
         setRecoveredMessage({ requestId: identity.requestId, text: event.payload.message });
       }
     });
@@ -391,6 +401,7 @@ export function AssistantConversation({ householdId, actions }: { householdId: s
 
   return <Panel title={t('assistant')}>
     <p className="muted">{t('assistantIntro')}</p>
+    {onOpenInventory && <button className="button button-secondary" type="button" onClick={onOpenInventory}>{t('assistantOpenInventory')}</button>}
     {quota.data && <p className="muted">{t('assistantQuotaStatus', { interactions: quota.data.dailyInteractions,
       dailyLimit: quota.data.dailyLimit, cost: new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' }).format(quota.data.monthlyCostMicros / 1_000_000),
       limit: new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' }).format(quota.data.monthlyLimitMicros / 1_000_000) })}</p>}
