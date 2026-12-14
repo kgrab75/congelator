@@ -14,6 +14,55 @@ describe('planning explicit assistant stock actions', () => {
   const identifier = '00000000-0000-4000-8000-000000000001';
   const missingIdentifier = '00000000-0000-4000-8000-000000000002';
 
+  it('passes fractions to the stock use case and requires a unique position', () => {
+    const intent = { operation: 'CONSUME' as const, product: 'pois',
+      amount: { kind: 'FRACTION' as const, basis: 'INITIAL' as const, numerator: 1, denominator: 2 } };
+    expect(planStockActions([intent], snapshot)).toMatchObject({ status: 'ready', actions: [{ input: {
+      positionId: 'position', amount: intent.amount,
+    } }] });
+    expect(planStockActions([intent], { ...snapshot, stock: [stock, { ...stock, positionId: 'second', lotId: 'second-lot' }] }))
+      .toMatchObject({ status: 'clarification', remaining: [{ issue: { field: 'source' } }] });
+    expect(acceptsClarification(intent, 'source', { ...intent, source: 'top' })).toBe(true);
+    expect(acceptsClarification(intent, 'source', { ...intent, source: 'top', amount: { ...intent.amount, basis: 'REMAINING' } })).toBe(false);
+  });
+
+  it('binds the selected position before asking for the fraction basis', () => {
+    const intent = { operation: 'CONSUME' as const, product: 'pois', source: 'tiroir haut',
+      amount: { kind: 'MISSING_BASIS' as const, numerator: 1, denominator: 2 } };
+    expect(planStockActions([intent], snapshot)).toMatchObject({ status: 'clarification', remaining: [{
+      issue: { field: 'basis' }, references: { source: { positionId: 'position', lotId: 'lot', version: 3 } },
+    }] });
+  expect(planStockActions([{ ...intent, requiresIndividualContainer: true }], snapshot))
+    .toMatchObject({ status: 'clarification', remaining: [{ issue: { field: 'source' } }] });
+  expect(planStockActions([{ ...intent, requiresIndividualContainer: true }],
+    { ...snapshot, stock: [{ ...stock, individualContainer: true }] })).toMatchObject({
+    status: 'clarification', remaining: [{ issue: { field: 'basis' }, references: { source: { positionId: 'position' } } }],
+  });
+  });
+
+  it('does not apply an action while another product might identify the same stock', () => {
+    const amount = { kind: 'FRACTION' as const, basis: 'REMAINING' as const, numerator: 1, denominator: 2 };
+    const result = planStockActions([
+      { operation: 'CONSUME', product: 'pois', amount },
+      { operation: 'CONSUME', product: 'petits pois fins', amount },
+    ], snapshot);
+    expect(result.status).toBe('clarification');
+    expect(result.remaining).toHaveLength(2);
+  });
+
+  it('asks which lot is intended before filtering for an individually tracked package', () => {
+    const intent = { operation: 'CONSUME' as const, product: 'pois', requiresIndividualContainer: true as const,
+      amount: { kind: 'FRACTION' as const, basis: 'INITIAL' as const, numerator: 1, denominator: 2 } };
+    const mixed = { ...snapshot, stock: [
+      { ...stock, individualContainer: true },
+      { ...stock, positionId: 'other', lotId: 'other-lot', individualContainer: false },
+    ] };
+    expect(planStockActions([intent], mixed)).toMatchObject({ status: 'clarification', remaining: [{ issue: { field: 'source' } }] });
+    expect(planStockActions([{ ...intent, source: { kind: 'ID', value: 'position' } }], mixed)).toMatchObject({
+      status: 'ready', actions: [{ input: { positionId: 'position' } }],
+    });
+  });
+
   it('resolves a quoted UUID as a product name or alias and a bare UUID only as a product ID', () => {
     const catalogue = { ...snapshot, products: [
       { ...product, name: identifier, aliases: [missingIdentifier] },

@@ -80,7 +80,7 @@ const correction = new RegExp(`^${number} *[\\p{L}]+ *,? *(?:pardon|non pardon|j
 const itemSeparator = new RegExp(`(?:(?<![0-9]), *|, +| et )(?=(?:(?:environ|à peu près) )?${number} *(?:[\\p{L}]+ )?(?:de |d')|(?:j'ai )?(?:rangé|mis|placé|congelé|entreposé|consommé|mangé|utilisé) )`, 'u');
 const unknownQuantityTail = /, *(?:mais )?je ne sais (?:plus|pas) combien$/u;
 
-function readReference(text: string, literals: Map<string, string>, field: 'product' | 'location'): InventoryReference | null {
+export function readReference(text: string, literals: Map<string, string>, field: 'product' | 'location'): InventoryReference | null {
   const literal = literals.get(text);
   if (literal) {
     if (field === 'product' && literal.length > 200) return null;
@@ -106,7 +106,7 @@ function readLocation(text: string, literals: Map<string, string>, canClarify: b
   return canClarify && plainName.test(name) && !ambiguousName.test(name) && !continuation.test(name) ? '' : null;
 }
 
-function nameEvidence(text: string, literals: Map<string, string>): Addition['productNameEvidence'] {
+export function nameEvidence(text: string, literals: Map<string, string>): Addition['productNameEvidence'] {
   if (literals.has(text)) return 'QUOTED';
   if (referenceId.test(text)) return undefined;
   // Bare words can identify a candidate in the catalog. For a new name, only
@@ -114,7 +114,7 @@ function nameEvidence(text: string, literals: Map<string, string>): Addition['pr
   return supportedFoodName.test(foldFoodWord(text)) ? 'SUPPORTED' : 'UNVERIFIED';
 }
 
-function splitLocation(text: string, literals: Map<string, string>, consuming: boolean) {
+export function splitLocation(text: string, literals: Map<string, string>, consuming: boolean) {
   const pieces = text.split(' dans ');
   if (pieces.length === 2) return { item: pieces[0], location: readLocation(pieces[1], literals, !consuming) };
   if (pieces.length !== 1) return { item: text, location: null };
@@ -122,7 +122,7 @@ function splitLocation(text: string, literals: Map<string, string>, consuming: b
   return from ? { item: from[1], location: readLocation(from[2], literals, false) } : { item: text, location: undefined };
 }
 
-function readItem(text: string, literals: Map<string, string>, consuming: boolean) {
+export function readItem(text: string, literals: Map<string, string>, consuming: boolean) {
   const { item, location } = splitLocation(text, literals, consuming);
   if (location === null) return { clarification: 'destination' as const };
   const groups = measuredItem.exec(item.replace(correction, ''))?.groups;

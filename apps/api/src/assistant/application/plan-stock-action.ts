@@ -5,7 +5,7 @@ import type { Quantity } from '../../inventory/domain/stock.js';
 import { classifyStockMutationGroup } from './autonomy-policy.js';
 import type { ValidatedStockMutation } from './autonomy-policy.js';
 import { isVerifiedProductName, possiblySameProduct, referenceKind, referenceValue } from './explicit-intent.js';
-import type { ExplicitInventoryIntent, InventoryReference, ProductNameComparison } from './explicit-intent.js';
+import type { ExplicitInventoryIntent, InventoryReference, ProductNameComparison, RelativeAmount } from './explicit-intent.js';
 
 export type PlannedStockAction =
   | { type: 'ADD'; input: { productId: string; freezerId: string; locationId: string; quantity: Quantity } }
@@ -13,12 +13,12 @@ export type PlannedStockAction =
   | { type: 'CHANGE'; input: { positionId: string; sourceFreezerId: string; sourceLocationId: string;
     operation: 'MOVE'; freezerId: string; locationId: string } }
   | { type: 'CHANGE'; input: { positionId: string; sourceFreezerId: string; sourceLocationId: string;
-    operation: 'CONSUME' | 'DISCARD'; amount: { kind: 'MEASURED'; value: string; unit: string } } }
+    operation: 'CONSUME' | 'DISCARD'; amount: { kind: 'MEASURED'; value: string; unit: string } | RelativeAmount } }
   | { type: 'CORRECT'; input: { positionId: string; expectedVersion: number; quantity: Quantity | null } }
   | { type: 'UNDO'; movementId: string };
 
 export interface StockSnapshot { products: Product[]; freezers: FreezerDetail[]; stock: StockEntry[]; history: HistoryEntry[] }
-export type ClarificationField = 'product' | 'source' | 'destination' | 'movementId' | 'unit';
+export type ClarificationField = 'product' | 'source' | 'destination' | 'movementId' | 'unit' | 'basis';
 interface Issue { field: ClarificationField; choices: readonly string[] }
 const unitIssue: Issue = { field: 'unit', choices: [] };
 export interface SlottedIntent { slot: number; intent: ExplicitInventoryIntent }
@@ -178,7 +178,7 @@ function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: Return
   const ambiguousSource = sharedId && (!byPositionId || unique(atLocation)?.positionId !== byPositionId.positionId);
   const positions = byPositionId ? [byPositionId] : atLocation;
   const position = ambiguousSource ? null : unique(positions);
-  if (!position) {
+  if (!position || (intent.operation === 'CONSUME' && intent.requiresIndividualContainer && !position.individualContainer)) {
     if (intent.operation !== 'MOVE' && intent.amount?.kind === 'MISSING_UNIT') {
       return { ...productSlot, productKeys, issue: unitIssue, references: { ...references, sourceLocation } };
     }
@@ -198,12 +198,14 @@ function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: Return
   }
   const { operation, amount } = intent;
   if (amount?.kind === 'MISSING_UNIT') return { ...resolved, productKeys, issue: unitIssue };
+  if (amount?.kind === 'MISSING_BASIS') return { ...resolved, productKeys, issue: { field: 'basis', choices: [] } };
   if (operation === 'CORRECT') {
     return { ...resolved, policy: { operation, lotIds: [lotId], stockEffect: effect(position.quantity, amount) },
       action: { type: 'CORRECT', input: { positionId, expectedVersion: version, quantity: amount } } };
   }
   return { ...resolved, policy: { operation, lotIds: [lotId] }, action: { type: 'CHANGE', input: {
-    ...selection, operation, amount: { kind: 'MEASURED', value: amount.value, unit: amount.unit },
+    ...selection, operation, amount: amount.kind === 'FRACTION' || amount.kind === 'ALL' ? amount
+      : { kind: 'MEASURED', value: amount.value, unit: amount.unit },
   } } };
 }
 
@@ -238,6 +240,8 @@ function referenceField(intent: ExplicitInventoryIntent): ClarificationField {
 
 export function acceptsClarification(original: ExplicitInventoryIntent, field: ClarificationField, answer: ExplicitInventoryIntent) {
   if (original.operation !== answer.operation) return false;
+  if (original.operation === 'CONSUME' && answer.operation === 'CONSUME'
+    && original.requiresIndividualContainer !== answer.requiresIndividualContainer) return false;
   const fields = ['product', 'source', 'destination', 'movementId'] as const;
   const unchanged = (key: typeof fields[number]) => {
     const before = (original as Partial<Record<typeof key, InventoryReference>>)[key];
@@ -248,12 +252,26 @@ export function acceptsClarification(original: ExplicitInventoryIntent, field: C
   };
   if (fields.some((key) => key !== field && !unchanged(key))) return false;
   if (!('amount' in original) || !('amount' in answer)) return field !== 'unit';
+  if (field === 'basis') {
+    return original.amount?.kind === 'MISSING_BASIS' && answer.amount?.kind === 'FRACTION'
+      && original.amount.numerator === answer.amount.numerator && original.amount.denominator === answer.amount.denominator;
+  }
   if (field === 'unit') {
     return original.amount?.kind === 'MISSING_UNIT' && answer.amount?.kind === 'EXACT'
       && original.amount.value === answer.amount.value;
   }
   if (original.amount === null || answer.amount === null) return original.amount === answer.amount;
   if (original.amount.kind !== answer.amount.kind) return false;
+  if (original.amount.kind === 'MISSING_BASIS' || answer.amount.kind === 'MISSING_BASIS') {
+    return original.amount.kind === 'MISSING_BASIS' && answer.amount.kind === 'MISSING_BASIS'
+      && original.amount.numerator === answer.amount.numerator && original.amount.denominator === answer.amount.denominator;
+  }
+  if (original.amount.kind === 'ALL' || answer.amount.kind === 'ALL') return original.amount.kind === answer.amount.kind;
+  if (original.amount.kind === 'FRACTION' || answer.amount.kind === 'FRACTION') {
+    return original.amount.kind === 'FRACTION' && answer.amount.kind === 'FRACTION'
+      && original.amount.basis === answer.amount.basis && original.amount.numerator === answer.amount.numerator
+      && original.amount.denominator === answer.amount.denominator;
+  }
   if (original.amount.kind === 'MISSING_UNIT' || answer.amount.kind === 'MISSING_UNIT') {
     return original.amount.kind === 'MISSING_UNIT' && answer.amount.kind === 'MISSING_UNIT' && original.amount.value === answer.amount.value;
   }

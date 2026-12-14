@@ -7,8 +7,11 @@ import { PostgresCatalogStore } from '../../catalog/infrastructure/postgres-cata
 import { Inventory } from '../../inventory/application/inventory.js';
 import { PostgresInventoryStore } from '../../inventory/infrastructure/postgres-inventory-store.js';
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
-import { matchingProducts, plausibleProducts } from '../application/plan-stock-action.js';
+import { referenceKind, referenceValue } from '../application/explicit-intent.js';
+import type { InventoryReference } from '../application/explicit-intent.js';
+import { matchesStockReferences, matchingProducts, plausibleProducts } from '../application/plan-stock-action.js';
 import type { ExecutableStockPlan, ResolvedIntent } from '../application/plan-stock-action.js';
+import { PostgresAssistantInventory } from './postgres-assistant-inventory.js';
 
 const uuid = z.string().uuid();
 const amount = z.union([
@@ -29,12 +32,28 @@ const actionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('CORRECT'), input: z.object({ positionId: uuid, expectedVersion: z.number().int().positive(), quantity: z.unknown() }).strict() }).strict(),
   z.object({ type: z.literal('UNDO'), movementId: uuid }).strict(),
 ]);
+const stockReferenceSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('NAME'), value: z.string().min(1).max(1000) }),
+  z.strictObject({ kind: z.literal('ID'), value: uuid }),
+]);
+const withdrawalSelectionSchema = z.strictObject({
+  product: stockReferenceSchema,
+  productId: uuid,
+  source: stockReferenceSchema.optional(),
+  requiresIndividualContainer: z.literal(true).optional(),
+});
 const descriptionsSchema = z.array(z.string().min(1).max(4000)).min(1).max(50);
 const payloadSchema = z.object({
   actions: z.array(actionSchema).min(1).max(50),
   lotIds: z.array(uuid.nullable()).min(1).max(50),
   descriptions: descriptionsSchema,
-}).strict();
+  // Older payloads contain the frozen commands and revisions alone.
+  withdrawalSelections: z.array(withdrawalSelectionSchema.nullable()).min(1).max(50).optional(),
+}).strict().refine(({ actions, withdrawalSelections }) => !withdrawalSelections || (
+  withdrawalSelections.length === actions.length && actions.every((action, index) => (
+    isWithdrawal(action) === (withdrawalSelections[index] !== null)
+  ))
+));
 export const stockRevisionsSchema = z.record(uuid, z.strictObject({
   version: z.number().int().positive(),
   equivalenceVersion: z.string().regex(/^[0-9]+$/u),
@@ -64,13 +83,33 @@ const completedResultSchema = z.object({
   descriptions: descriptionsSchema,
 }).strict();
 export type PendingActionOutcome = z.output<typeof outcomeSchema>;
-export type PendingActionPlan = ExecutableStockPlan & { ready: readonly Pick<ResolvedIntent, 'revision'>[] };
+type PendingActionSelection = Pick<ResolvedIntent, 'revision'> & Partial<Pick<ResolvedIntent, 'intent' | 'references'>>;
+export type PendingActionPlan = ExecutableStockPlan & { ready: readonly PendingActionSelection[] };
 type PendingActionDraft = z.output<typeof pendingActionDraftSchema>;
 type Action = z.output<typeof actionSchema>;
 type BoundCommand = { index: number; commandId: string; lotId: string | null; action: Action };
 
 function createsLot(action: { type: Action['type'] }) {
   return action.type === 'ADD' || action.type === 'ADD_PRIVATE_PRODUCT';
+}
+
+function isWithdrawal(action: Action) {
+  return action.type === 'CHANGE' && (action.input.operation === 'CONSUME' || action.input.operation === 'DISCARD');
+}
+
+function storedReference(reference: InventoryReference) {
+  return { kind: referenceKind(reference), value: referenceValue(reference).trim() };
+}
+
+function withdrawalSelection({ intent, references }: PendingActionSelection) {
+  if ((intent?.operation !== 'CONSUME' && intent?.operation !== 'DISCARD') || !references?.productId) {
+    throw new RollbackPending('conflict');
+  }
+  return {
+    product: storedReference(intent.product), productId: references.productId,
+    source: intent.source ? storedReference(intent.source) : undefined,
+    requiresIndividualContainer: intent.operation === 'CONSUME' ? intent.requiresIndividualContainer : undefined,
+  };
 }
 
 export class RollbackPending extends Error {
@@ -95,7 +134,8 @@ function commandGroups(commands: readonly BoundCommand[]) {
 }
 
 export class PostgresPendingActions {
-  constructor(private readonly pool: Pool) {}
+  private readonly reads: PostgresAssistantInventory;
+  constructor(private readonly pool: Pool) { this.reads = new PostgresAssistantInventory(pool); }
 
   async withActionScope<T>(actor: string, householdId: string, sessionId: string, deadline: number, work: (client: PoolClient) => Promise<T>) {
     return this.run(actor, async (client) => {
@@ -134,15 +174,15 @@ export class PostgresPendingActions {
 
   prepare(actor: string, householdId: string, sessionId: string, plan: PendingActionPlan, descriptions: readonly string[]) {
     return this.run(actor, async (client) => {
-      const prepared = await this.prepareInTransaction(client, householdId, plan, descriptions);
+      const prepared = await this.prepareInTransaction(client, actor, householdId, plan, descriptions);
       if (!await lockActiveSession(client, actor, sessionId)) throw new RollbackPending('unavailable');
       return prepared;
     });
   }
 
-  async prepareInTransaction(client: PoolClient, householdId: string, plan: PendingActionPlan, descriptions: readonly string[]) {
+  async prepareInTransaction(client: PoolClient, actor: string, householdId: string, plan: PendingActionPlan, descriptions: readonly string[]) {
     const draft = await this.draft(client, householdId, plan, descriptions);
-    return this.prepareDraft(client, householdId, draft);
+    return this.prepareDraft(client, actor, householdId, draft);
   }
 
   async requireRevisions(client: PoolClient, householdId: string, expected: Record<string, LotRevision>) {
@@ -157,6 +197,8 @@ export class PostgresPendingActions {
 
   async draft(client: PoolClient, householdId: string, plan: PendingActionPlan, descriptions: readonly string[]): Promise<PendingActionDraft> {
     const expected = await this.revisions(client, householdId, plan);
+    const withdrawalSelections = plan.actions.some(isWithdrawal)
+      ? plan.actions.map((action, index) => isWithdrawal(action) ? withdrawalSelection(plan.ready[index]) : null) : undefined;
     const draft = pendingActionDraftSchema.safeParse({
       actionId: randomUUID(),
       commands: plan.actions.map(() => randomUUID()),
@@ -164,6 +206,7 @@ export class PostgresPendingActions {
         actions: plan.actions,
         lotIds: plan.ready.map(({ revision }) => revision?.lotId ?? null),
         descriptions,
+        withdrawalSelections,
       },
       expectedVersions: expected,
     });
@@ -176,12 +219,38 @@ export class PostgresPendingActions {
     return draft.data;
   }
 
-  async prepareDraft(client: PoolClient, householdId: string, { actionId, commands, payload, expectedVersions }: PendingActionDraft) {
+  async prepareDraft(client: PoolClient, actor: string, householdId: string, { actionId, commands, payload, expectedVersions }: PendingActionDraft) {
     const { rows: [{ result }] } = await client.query<{ result: { status: 'prepared'; expiresAt: string } | { status: 'unavailable' | 'conflict' } }>(
       'SELECT app.prepare_assistant_pending_action($1, $2, $3::uuid[], $4::jsonb, $5::jsonb) AS result',
       [householdId, actionId, commands, JSON.stringify(payload), JSON.stringify(expectedVersions)],
     );
-    return result.status === 'prepared' ? { ...result, actionId } : result;
+    if (result.status !== 'prepared') return result;
+    if (!await this.matchesWithdrawalSelections(client, actor, householdId, payload, expectedVersions)) throw new RollbackPending('conflict');
+    return { ...result, actionId };
+  }
+
+  private async matchesWithdrawalSelections(
+    client: PoolClient, actor: string, householdId: string, { actions, lotIds, withdrawalSelections }: PendingActionDraft['payload'],
+    expectedVersions: Record<string, LotRevision>,
+  ) {
+    if (!withdrawalSelections) return true;
+    // Both preparation and claim hold the household lifecycle lock. Other
+    // stock writers take it before changing the set of possible positions.
+    const snapshot = await this.reads.snapshot(actor, householdId, client);
+    if (!snapshot) throw new RollbackPending('unavailable');
+    return withdrawalSelections.every((selector, index) => {
+      if (!selector) return true;
+      const action = actions[index];
+      const lotId = lotIds[index];
+      const version = lotId && expectedVersions[lotId]?.version;
+      if (action.type !== 'CHANGE' || !lotId || !version) return false;
+      const { positionId, sourceFreezerId: freezerId, sourceLocationId: locationId } = action.input;
+      const { productId, ...intent } = selector;
+      // CONSUME and DISCARD resolve the same source. The withdrawal amount
+      // does not change the candidate set, and is already bound in the action.
+      return matchesStockReferences({ productId, source: { positionId, lotId, version, freezerId, locationId } },
+        { ...intent, operation: 'CONSUME', amount: { kind: 'ALL' } }, snapshot);
+    });
   }
 
   async cancelInTransaction(client: PoolClient, householdId: string, actionId: string) {
@@ -231,6 +300,10 @@ export class PostgresPendingActions {
       }
       return { index, commandId: claim.commandIds[index], action, lotId };
     });
+    if (!await this.matchesWithdrawalSelections(client, actor, householdId, parsed.data, claim.expectedVersions)) {
+      await this.finish(client, householdId, actionId, 'FAILED', { status: 'conflict' });
+      return { status: 'conflict' as const };
+    }
     await client.query("SELECT pg_catalog.set_config('app.stock_source', 'ASSISTANT', true)");
     const inventory = new Inventory(new PostgresInventoryStore(this.pool).forClient(client, actor));
     const newProductIds = new Set<string>();
@@ -251,12 +324,16 @@ export class PostgresPendingActions {
     }
     const completed = completedResultSchema.safeParse({ results, commands: claim.commandIds, descriptions: parsed.data.descriptions });
     if (!completed.success) throw new RollbackPending('conflict');
+    await this.finish(client, householdId, actionId, 'COMPLETED', completed.data);
+    return { status: 'completed' as const, ...completed.data };
+  }
+
+  private async finish(client: PoolClient, householdId: string, actionId: string, status: 'COMPLETED' | 'FAILED', result: object) {
     const { rows: [{ finished }] } = await client.query<{ finished: boolean }>(
       'SELECT app.finish_assistant_pending_action($1, $2, $3, $4::jsonb) AS finished',
-      [householdId, actionId, 'COMPLETED', JSON.stringify(completed.data)],
+      [householdId, actionId, status, JSON.stringify(result)],
     );
     if (!finished) throw new RollbackPending('conflict');
-    return { status: 'completed' as const, ...completed.data };
   }
 
   private async executeCommand(

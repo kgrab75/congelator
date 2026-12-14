@@ -27,12 +27,16 @@ const questionLabels: Record<ClarificationField, string> = {
   product: 'Quel produit désignes-tu ?',
   movementId: 'Quel mouvement de l’historique veux-tu annuler ?',
   unit: 'Quelle unité pour cette quantité ?',
+  basis: 'Cette fraction porte-t-elle sur la quantité initiale ou sur le restant ?',
 };
 
 function amountLabel(amount: Extract<ExplicitInventoryIntent, { amount: unknown }>['amount']) {
   if (amount === null) return 'absent du stock';
   if (amount.kind === 'UNKNOWN') return 'quantité inconnue';
   if (amount.kind === 'MISSING_UNIT') return `${amount.value} (unité à préciser)`;
+  if (amount.kind === 'ALL') return 'tout le restant';
+  if (amount.kind === 'MISSING_BASIS') return `${amount.numerator}/${amount.denominator} (base à préciser)`;
+  if (amount.kind === 'FRACTION') return `${amount.numerator}/${amount.denominator} ${amount.basis === 'INITIAL' ? 'de la quantité initiale' : 'du restant'}`;
   return `${amount.kind === 'ESTIMATED' ? 'environ ' : ''}${amount.value} ${amount.unit}`;
 }
 
@@ -547,7 +551,7 @@ export class PostgresAssistantMutations implements AssistantMutations {
   ) {
     if (slots.length !== pending.commands.length) throw new RollbackPending('conflict');
     await this.pending.requireRevisions(client, householdId, revisions);
-    const prepared = await this.pending.prepareDraft(client, householdId, pending);
+    const prepared = await this.pending.prepareDraft(client, actor, householdId, pending);
     if (prepared.status !== 'prepared') throw new RollbackPending(prepared.status);
     const pendingId = prepared.actionId;
     if (mode === 'PREPARE') {
