@@ -11,6 +11,147 @@ describe('planning explicit assistant stock actions', () => {
     version: 3, individualContainer: false, quantity: { kind: 'EXACT' as const, value: '4', unit: 'portion' as const } };
   const snapshot = { products: [product], freezers: [freezer], stock: [stock], history: [] };
 
+  it('asks which freezer contains a named source even when only one has matching stock', () => {
+    const second = { ...freezer, id: 'other-freezer', name: 'Garage', locations: [
+      { ...freezer.locations[0], id: 'other-top' },
+    ] };
+    const result = planStockActions([{ operation: 'MOVE', product: 'pois', source: 'Tiroir haut', destination: 'Tiroir bas' }], {
+      ...snapshot, freezers: [{ ...freezer, locations: [...freezer.locations,
+        { ...freezer.locations[0], id: 'bottom', name: 'Tiroir bas' }] }, second],
+    });
+    expect(result).toMatchObject({ status: 'clarification', remaining: [{ issue: { field: 'source', choices: [
+      'Cuisine › Tiroir haut (top)', 'Garage › Tiroir haut (other-top)',
+    ] } }] });
+  });
+
+  it('pins the selected lot before asking whether the whole position moved', () => {
+    const move = { operation: 'MOVE' as const, product: 'pois', source: 'Tiroir haut', destination: 'Tiroir bas', requiresWholePosition: true as const };
+    const accessible = { ...snapshot, freezers: [{ ...freezer, locations: [...freezer.locations,
+      { ...freezer.locations[0], id: 'bottom', name: 'Tiroir bas' }] }] };
+    const plan = planStockActions([move], accessible);
+    expect(plan).toMatchObject({ status: 'clarification', remaining: [{ issue: { field: 'scope' },
+      references: { source: { positionId: 'position', lotId: 'lot', version: 3 }, destination: { locationId: 'bottom' } } }] });
+    expect(acceptsClarification(move, 'scope', { ...move, requiresWholePosition: undefined })).toBe(true);
+    expect(acceptsClarification(move, 'destination', { ...move, destination: 'Tiroir haut', requiresWholePosition: undefined })).toBe(false);
+  });
+
+  it('does not apply grouped moves and withdrawals of the same product using a stale snapshot', () => {
+    const accessible = { ...snapshot, freezers: [{ ...freezer, locations: [...freezer.locations,
+      { ...freezer.locations[0], id: 'bottom', name: 'Tiroir bas' }] }], stock: [stock,
+      { ...stock, locationId: 'bottom', positionId: 'second', lotId: 'second-lot' }] };
+    expect(planStockActions([
+      { operation: 'MOVE', product: 'pois', source: 'Tiroir haut', destination: 'Tiroir bas' },
+      { operation: 'CONSUME', product: 'pois', source: 'Tiroir bas', amount: { kind: 'EXACT', value: '1', unit: 'portion' } },
+    ], accessible)).toMatchObject({ status: 'clarification', remaining: [{ issue: { field: 'source' } }, { issue: { field: 'source' } }] });
+  });
+
+  it('plans independent moves of different lots of the same product', () => {
+    const locations = ['one', 'two', 'three', 'four'].map((id) => ({ ...freezer.locations[0], id, name: id }));
+    const accessible = { ...snapshot, freezers: [{ ...freezer, locations }], stock: [
+      { ...stock, locationId: 'one' }, { ...stock, locationId: 'three', positionId: 'second', lotId: 'second-lot' },
+    ] };
+    expect(planStockActions([
+      { operation: 'MOVE', product: 'pois', source: 'one', destination: 'two' },
+      { operation: 'MOVE', product: 'pois', source: 'three', destination: 'four' },
+    ], accessible)).toMatchObject({ status: 'ready', actions: [
+      { input: { positionId: 'position', locationId: 'two' } }, { input: { positionId: 'second', locationId: 'four' } },
+    ] });
+  });
+
+  it('does not plan an addition and an all-stock move from the same location on one snapshot', () => {
+    const accessible = { ...snapshot, freezers: [{ ...freezer, locations: [...freezer.locations,
+      { ...freezer.locations[0], id: 'bottom', name: 'Tiroir bas' }] }] };
+    expect(planStockActions([
+      { operation: 'ADD', product: 'pois', destination: 'Tiroir haut', amount: { kind: 'EXACT', value: '1', unit: 'portion' } },
+      { operation: 'MOVE', product: 'pois', source: 'Tiroir haut', destination: 'Tiroir bas' },
+    ], accessible)).toMatchObject({ status: 'clarification', remaining: [{ slot: 1 }, { slot: 2, issue: { field: 'source' } }] });
+  });
+
+  it('does not plan an earlier undo and a move of the same product on one snapshot', () => {
+    const accessible = { ...snapshot, freezers: [{ ...freezer, locations: [...freezer.locations,
+      { ...freezer.locations[0], id: 'bottom', name: 'Tiroir bas' }] }], history: [{
+      id: 'movement', lotId: 'other-lot', positionId: 'other-position', productId: 'product', actorId: 'actor',
+      operation: 'MOVE', source: 'MANUAL', occurredAt: '2026-01-01', reverseOf: null, reconciles: null,
+      lotVersion: 3, positionPresent: true, before: null, after: null, children: [], removedChildren: [],
+    }] };
+    expect(planStockActions([{ operation: 'UNDO', movementId: 'movement' },
+      { operation: 'MOVE', product: 'pois', source: 'Tiroir haut', destination: 'Tiroir bas' }], accessible))
+      .toMatchObject({ status: 'clarification', remaining: [{ slot: 1 }, { slot: 2, issue: { field: 'source' } }] });
+  });
+
+  it('permits an undo that does not affect the source of a later move', () => {
+    const accessible = { ...snapshot, freezers: [{ ...freezer, locations: [...freezer.locations,
+      { ...freezer.locations[0], id: 'bottom', name: 'Tiroir bas' }] }], history: [{
+      id: 'movement', lotId: 'other-lot', positionId: 'other-position', productId: 'product', actorId: 'actor',
+      operation: 'MOVE', source: 'MANUAL', occurredAt: '2026-01-01', reverseOf: null, reconciles: null,
+      lotVersion: 3, positionPresent: true,
+      before: { freezerId: 'freezer', locationId: 'elsewhere', quantity: stock.quantity },
+      after: { freezerId: 'freezer', locationId: 'another', quantity: stock.quantity }, children: [], removedChildren: [],
+    }] };
+    expect(planStockActions([{ operation: 'UNDO', movementId: 'movement' },
+      { operation: 'MOVE', product: 'pois', source: 'Tiroir haut', destination: 'Tiroir bas' }], accessible))
+      .toMatchObject({ status: 'ready' });
+  });
+
+  it('accepts a specifically selected position when an earlier undo touches its location', () => {
+    const accessible = { ...snapshot, freezers: [{ ...freezer, locations: [...freezer.locations,
+      { ...freezer.locations[0], id: 'bottom', name: 'Tiroir bas' }] }], history: [{
+      id: 'movement', lotId: 'other-lot', positionId: 'other-position', productId: 'product', actorId: 'actor',
+      operation: 'MOVE', source: 'MANUAL', occurredAt: '2026-01-01', reverseOf: null, reconciles: null,
+      lotVersion: 3, positionPresent: true, before: { freezerId: 'freezer', locationId: 'top', quantity: stock.quantity },
+      after: { freezerId: 'freezer', locationId: 'bottom', quantity: stock.quantity }, children: [], removedChildren: [],
+    }] };
+    expect(planStockActions([{ operation: 'UNDO', movementId: 'movement' },
+      { operation: 'MOVE', product: 'pois', source: { kind: 'ID', value: 'position' }, destination: 'Tiroir bas' }], accessible))
+      .toMatchObject({ status: 'ready', actions: [{ type: 'UNDO' }, { input: { positionId: 'position' } }] });
+  });
+
+  it('plans a move before an addition to the source in the expressed order', () => {
+    const accessible = { ...snapshot, freezers: [{ ...freezer, locations: [...freezer.locations,
+      { ...freezer.locations[0], id: 'bottom', name: 'Tiroir bas' }] }] };
+    expect(planStockActions([
+      { operation: 'MOVE', product: 'pois', source: 'Tiroir haut', destination: 'Tiroir bas' },
+      { operation: 'ADD', product: 'pois', destination: 'Tiroir haut', amount: { kind: 'EXACT', value: '1', unit: 'portion' } },
+    ], accessible)).toMatchObject({ status: 'ready', actions: [
+      { input: { operation: 'MOVE', positionId: 'position' } }, { type: 'ADD', input: { locationId: 'top' } },
+    ] });
+  });
+
+  it('rejects an unsupported move amount while applying an independent action', () => {
+    const accessible = { ...snapshot, products: [product, { id: 'rice', name: 'Riz', aliases: [] }],
+      freezers: [{ ...freezer, locations: [...freezer.locations, { ...freezer.locations[0], id: 'bottom', name: 'Tiroir bas' }] }],
+      stock: [stock, { ...stock, productId: 'rice', lotId: 'rice-lot', positionId: 'rice-position' }] };
+    expect(planStockActions([
+      { operation: 'MOVE', product: 'pois', source: 'Tiroir haut', destination: 'Tiroir bas', unverifiedAmount: '2 portions' },
+      { operation: 'CONSUME', product: 'riz', amount: { kind: 'EXACT', value: '1', unit: 'portion' } },
+    ], accessible)).toMatchObject({ status: 'ready', actions: [{ input: { operation: 'CONSUME', positionId: 'rice-position' } }],
+      rejected: [{ slot: 1, intent: { unverifiedAmount: '2 portions' } }], remaining: [] });
+  });
+
+  it('moves a whole position only when its explicit amount exactly matches current stock', () => {
+    const accessible = { ...snapshot, freezers: [{ ...freezer, locations: [...freezer.locations,
+      { ...freezer.locations[0], id: 'bottom', name: 'Tiroir bas' }] }] };
+    const move = { operation: 'MOVE' as const, product: 'pois', source: 'Tiroir haut', destination: 'Tiroir bas',
+      wholeAmount: true as const, unverifiedAmount: '4 portions' };
+    expect(planStockActions([move], accessible)).toMatchObject({ status: 'ready', actions: [{ input: { positionId: 'position' } }] });
+    expect(planStockActions([{ ...move, unverifiedAmount: '2 portions' }], accessible)).toMatchObject({ status: 'clarification' });
+    expect(planStockActions([move], { ...accessible, stock: [{ ...stock, quantity: { kind: 'UNKNOWN' as const } }] }))
+      .toMatchObject({ status: 'clarification' });
+  });
+
+  it('does not count a rejected partial move toward the confirmation threshold', () => {
+    const accessible = { ...snapshot, products: [product, { id: 'rice', name: 'Riz', aliases: [] },
+      { id: 'bread', name: 'Pain', aliases: [] }], stock: [stock,
+      { ...stock, productId: 'rice', lotId: 'rice-lot', positionId: 'rice-position' },
+      { ...stock, productId: 'bread', lotId: 'bread-lot', positionId: 'bread-position' }] };
+    const amount = { kind: 'EXACT' as const, value: '1', unit: 'portion' as const };
+    expect(planStockActions([
+      { operation: 'MOVE', product: 'pois', source: 'Tiroir haut', destination: 'Tiroir bas', unverifiedAmount: '2 portions' },
+      { operation: 'CONSUME', product: 'riz', amount }, { operation: 'CONSUME', product: 'pain', amount },
+    ], accessible)).toMatchObject({ status: 'ready', requiresConfirmation: false,
+      rejected: [{ slot: 1 }], actions: [{ input: { positionId: 'rice-position' } }, { input: { positionId: 'bread-position' } }] });
+  });
+
   const identifier = '00000000-0000-4000-8000-000000000001';
   const missingIdentifier = '00000000-0000-4000-8000-000000000002';
 

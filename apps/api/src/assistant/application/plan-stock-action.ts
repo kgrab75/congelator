@@ -2,6 +2,7 @@ import type { Product } from '../../catalog/application/catalog.js';
 import type { FreezerDetail } from '../../freezers/application/freezers.js';
 import type { HistoryEntry, StockEntry } from '../../inventory/application/inventory.js';
 import type { Quantity } from '../../inventory/domain/stock.js';
+import { exactMoveAmount } from './completed-move.js';
 import { classifyStockMutationGroup } from './autonomy-policy.js';
 import type { ValidatedStockMutation } from './autonomy-policy.js';
 import { isVerifiedProductName, possiblySameProduct, referenceKind, referenceValue } from './explicit-intent.js';
@@ -18,7 +19,7 @@ export type PlannedStockAction =
   | { type: 'UNDO'; movementId: string };
 
 export interface StockSnapshot { products: Product[]; freezers: FreezerDetail[]; stock: StockEntry[]; history: HistoryEntry[] }
-export type ClarificationField = 'product' | 'source' | 'destination' | 'movementId' | 'unit' | 'basis';
+export type ClarificationField = 'product' | 'source' | 'destination' | 'movementId' | 'unit' | 'basis' | 'scope' | 'moveAmount';
 interface Issue { field: ClarificationField; choices: readonly string[] }
 const unitIssue: Issue = { field: 'unit', choices: [] };
 export interface SlottedIntent { slot: number; intent: ExplicitInventoryIntent }
@@ -44,8 +45,8 @@ export interface ExecutableStockPlan {
   versions: Record<string, number>;
 }
 export type PlannedStockResult =
-  | (ExecutableStockPlan & { status: 'ready' | 'partial'; ready: ResolvedIntent[]; remaining: RemainingIntent[]; requiresConfirmation: boolean })
-  | { status: 'clarification'; remaining: RemainingIntent[] };
+  | (ExecutableStockPlan & { status: 'ready' | 'partial'; ready: ResolvedIntent[]; remaining: RemainingIntent[]; requiresConfirmation: boolean; rejected?: SlottedIntent[] })
+  | { status: 'clarification'; remaining: RemainingIntent[]; rejected?: SlottedIntent[] };
 type UnresolvedIntent = SlottedIntent & { issue: Issue; productKeys?: string[]; references?: StockReferences };
 const isResolved = (candidate: ResolvedIntent | UnresolvedIntent): candidate is ResolvedIntent => 'action' in candidate;
 
@@ -167,6 +168,11 @@ function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: Return
   if (!product) return { ...slot, issue: productIssue, references: otherReferences };
   const productSlot = { ...slot, productKey: product.id, references };
   const productKeys = [product.id];
+  if (intent.operation === 'MOVE' && sourceText && referenceKind(sourceText) === 'NAME' && sources.length > 1) {
+    return { ...productSlot, productKeys, issue: { field: 'source', choices: sources.map(({ name, freezer, id }) => (
+      `${freezer.name} › ${name} (${id})`
+    )) } };
+  }
   const stock = snapshot.stock.filter(({ productId }) => productId === product.id);
   if (stock.length === 0) return { ...slot, issue: { field: 'product', choices: [] }, references: otherReferences };
   const atLocation = stock.filter(({ freezerId, locationId }) => (
@@ -193,6 +199,14 @@ function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: Return
   const selection = { positionId, sourceFreezerId, sourceLocationId };
   if (intent.operation === 'MOVE') {
     if (!target) return { ...resolved, productKeys, issue: destinationIssue };
+    if (intent.unverifiedAmount) {
+      const amount = intent.wholeAmount && exactMoveAmount(intent.unverifiedAmount);
+      if (!amount || position.quantity.kind !== 'EXACT' || amount.unit !== position.quantity.unit
+        || numeric(amount.value) !== numeric(position.quantity.value)) {
+        return { ...resolved, productKeys, issue: { field: 'moveAmount', choices: [] } };
+      }
+    }
+    if (intent.requiresWholePosition) return { ...resolved, productKeys, issue: { field: 'scope', choices: [] } };
     return { ...resolved, policy: { operation: 'MOVE', lotIds: [lotId] }, action: { type: 'CHANGE',
       input: { ...selection, operation: 'MOVE', freezerId: target.freezer.id, locationId: target.id } } };
   }
@@ -240,6 +254,12 @@ function referenceField(intent: ExplicitInventoryIntent): ClarificationField {
 
 export function acceptsClarification(original: ExplicitInventoryIntent, field: ClarificationField, answer: ExplicitInventoryIntent) {
   if (original.operation !== answer.operation) return false;
+  if (original.operation === 'MOVE' && answer.operation === 'MOVE') {
+    if (original.unverifiedAmount !== answer.unverifiedAmount || original.wholeAmount !== answer.wholeAmount || field === 'moveAmount') return false;
+    if (field === 'scope') {
+      if (!original.requiresWholePosition || answer.requiresWholePosition) return false;
+    } else if (original.requiresWholePosition !== answer.requiresWholePosition) return false;
+  }
   if (original.operation === 'CONSUME' && answer.operation === 'CONSUME'
     && original.requiresIndividualContainer !== answer.requiresIndividualContainer) return false;
   const fields = ['product', 'source', 'destination', 'movementId'] as const;
@@ -283,6 +303,21 @@ function positionOf(action: PlannedStockAction) {
   return action.type === 'CHANGE' || action.type === 'CORRECT' ? action.input.positionId : undefined;
 }
 
+function moveChangesSource(move: PlannedStockAction, other: PlannedStockAction) {
+  return move.type === 'CHANGE' && move.input.operation === 'MOVE' && other.type === 'CHANGE'
+    && move.input.freezerId === other.input.sourceFreezerId && move.input.locationId === other.input.sourceLocationId;
+}
+
+function undoMayChangeSource(undo: PlannedStockAction, move: PlannedStockAction, snapshot: StockSnapshot) {
+  if (undo.type !== 'UNDO' || move.type !== 'CHANGE' || move.input.operation !== 'MOVE') return false;
+  const movement = snapshot.history.find(({ id }) => id === undo.movementId);
+  if (!movement) return true;
+  const states = [movement.before, movement.after, ...movement.children, ...movement.removedChildren].filter((state) => state !== null);
+  return states.length === 0 || states.some(({ freezerId, locationId }) => (
+    freezerId === move.input.sourceFreezerId && locationId === move.input.sourceLocationId
+  ));
+}
+
 function competesWithPrivateCreation(candidate: ResolvedIntent, unresolved: UnresolvedIntent) {
   const { action } = candidate;
   const otherName = unresolved.references?.absentProductName;
@@ -301,11 +336,26 @@ export function planRemainingStockActions(
   if (slots.length === 0 || slots.length > 50) return { status: 'clarification', remaining: [] };
 
   const locations = stockLocations(snapshot);
-  const resolved = slots.map(({ slot, intent }) => resolve({ slot, intent }, snapshot, locations));
+  const resolved = slots.map(({ slot, intent }): ResolvedIntent | UnresolvedIntent =>
+    intent.operation === 'MOVE' && intent.unverifiedAmount && (!intent.wholeAmount || !exactMoveAmount(intent.unverifiedAmount))
+      ? { slot, intent, issue: { field: 'moveAmount', choices: [] } } : resolve({ slot, intent }, snapshot, locations));
   const selections = resolved.filter(isResolved);
   const newProducts = resolved.flatMap(({ references }) => references?.absentProductName === undefined ? [] : [references.absentProductName]);
   const candidates = resolved.map((candidate): ResolvedIntent | UnresolvedIntent => {
     if ('issue' in candidate) return candidate;
+    const action = candidate.action;
+    const explicitlySelectedPosition = candidate.intent.operation === 'MOVE'
+      && referenceKind(candidate.intent.source) === 'ID' && action.type === 'CHANGE'
+      && referenceValue(candidate.intent.source).toLowerCase() === action.input.positionId.toLowerCase();
+    if (action.type === 'CHANGE' && action.input.operation === 'MOVE'
+      && selections.some((other) => other.slot < candidate.slot && other.productKey === candidate.productKey
+        && ((!explicitlySelectedPosition && undoMayChangeSource(other.action, action, snapshot)) || ((other.action.type === 'ADD' || other.action.type === 'ADD_PRIVATE_PRODUCT')
+          && other.action.input.freezerId === action.input.sourceFreezerId
+          && other.action.input.locationId === action.input.sourceLocationId)))) {
+      return { slot: candidate.slot, intent: candidate.intent, productKeys: [candidate.productKey],
+        issue: { field: 'source', choices: [] }, references: { productId: candidate.references?.productId,
+          destination: candidate.references?.destination } };
+    }
     if (candidate.action.type === 'ADD_PRIVATE_PRODUCT') {
       const { productName } = candidate.action.input;
       const reference = { kind: 'NAME' as const, value: productName };
@@ -317,6 +367,11 @@ export function planRemainingStockActions(
       }
     }
     if (!candidate.revision) return candidate;
+    const sameProductMove = selections.some((other) => other.slot !== candidate.slot && other.productKey === candidate.productKey
+      && (moveChangesSource(candidate.action, other.action) || moveChangesSource(other.action, candidate.action)));
+    if (sameProductMove) return { slot: candidate.slot, intent: candidate.intent, productKeys: [candidate.productKey],
+      issue: { field: referenceField(candidate.intent), choices: [] },
+      references: { productId: candidate.references?.productId, destination: candidate.references?.destination } };
     const sameLot = selections.filter((other) => other.slot !== candidate.slot && other.revision?.lotId === candidate.revision?.lotId);
     if (!sameLot.some((other) => candidate.action.type === 'UNDO' || other.action.type === 'UNDO'
       || positionOf(other.action) === positionOf(candidate.action))) return candidate;
@@ -324,7 +379,9 @@ export function planRemainingStockActions(
       issue: { field: referenceField(candidate.intent), choices: [] },
       references: { productId: candidate.references?.productId, destination: candidate.references?.destination } };
   });
-  const uncertain = candidates.filter((candidate): candidate is UnresolvedIntent => 'issue' in candidate);
+  const rejected = candidates.flatMap((candidate) => 'issue' in candidate && candidate.issue.field === 'moveAmount'
+    ? [{ slot: candidate.slot, intent: candidate.intent }] : []);
+  const uncertain = candidates.filter((candidate): candidate is UnresolvedIntent => 'issue' in candidate && candidate.issue.field !== 'moveAmount');
   const ready = candidates.filter(isResolved);
   const previouslyApplied = { operation: 'ADD' as const, lotIds: completedLots };
   // Each unresolved command can affect one additional lot. Defer execution until the
@@ -340,13 +397,13 @@ export function planRemainingStockActions(
     && uncertain.every((unresolved) => unresolved.productKeys?.every((key) => key !== candidate.productKey)
       && !competesWithPrivateCreation(candidate, unresolved)));
   const applying = new Set(actionsToApply.map(({ slot }) => slot));
-  const remaining = candidates.filter(({ slot }) => !applying.has(slot)).map((candidate): RemainingIntent => {
+  const remaining = candidates.filter(({ slot }) => !applying.has(slot) && !rejected.some((entry) => entry.slot === slot)).map((candidate): RemainingIntent => {
     const { slot, intent } = candidate;
     return 'issue' in candidate ? { slot, intent, issue: candidate.issue, references: candidate.references } : { slot, intent, binding: candidate };
   });
-  if (actionsToApply.length === 0) return { status: 'clarification', remaining };
+  if (actionsToApply.length === 0) return { status: 'clarification', remaining, rejected };
   const versions = Object.fromEntries(actionsToApply.flatMap(({ revision }) => revision ? [[revision.lotId, revision.version]] : []));
-  return { status: uncertain.length === 0 ? 'ready' : 'partial', ready: actionsToApply, remaining,
+  return { status: uncertain.length === 0 ? 'ready' : 'partial', ready: actionsToApply, remaining, rejected,
     actions: actionsToApply.map(({ action }) => action), lots: Object.keys(versions), versions,
     requiresConfirmation: uncertain.length === 0
       && classifyStockMutationGroup([previouslyApplied, ...ready.map(({ policy }) => policy)]) === 'CONFIRMATION_REQUIRED' };

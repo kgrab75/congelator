@@ -20,7 +20,7 @@ export type ExplicitInventoryIntent =
   | { operation: 'CONSUME'; product: InventoryReference; amount: MeasuredAmount | RelativeAmount | UnclearFraction; source?: InventoryReference; requiresIndividualContainer?: true }
   | { operation: 'DISCARD'; product: InventoryReference; amount: MeasuredAmount; source?: InventoryReference }
   | { operation: 'CORRECT'; product: InventoryReference; amount: MeasuredAmount | { kind: 'UNKNOWN' } | null; source?: InventoryReference }
-  | { operation: 'MOVE'; product: InventoryReference; source: InventoryReference; destination: InventoryReference }
+  | { operation: 'MOVE'; product: InventoryReference; source: InventoryReference; destination: InventoryReference; requiresWholePosition?: true; unverifiedAmount?: string; wholeAmount?: true }
   | { operation: 'UNDO'; movementId: string };
 
 export type ExplicitInventoryRequest =

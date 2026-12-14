@@ -34,10 +34,12 @@ const intent = z.discriminatedUnion('operation', [
   ]) }).strict(),
   z.object({ operation: z.literal('DISCARD'), ...source, amount: measurement }).strict(),
   z.object({ operation: z.literal('CORRECT'), ...source, amount: quantity.nullable() }).strict(),
-  z.object({ operation: z.literal('MOVE'), product: reference, source: reference, destination: reference }).strict(),
+  z.object({ operation: z.literal('MOVE'), product: reference, source: reference, destination: reference,
+    requiresWholePosition: z.literal(true).optional(), unverifiedAmount: z.string().min(1).max(200).optional(),
+    wholeAmount: z.literal(true).optional() }).strict(),
   z.object({ operation: z.literal('UNDO'), movementId: z.union([uuid, emptyReference]) }).strict(),
 ]);
-const issue = z.object({ field: z.enum(['product', 'source', 'destination', 'movementId', 'unit', 'basis']), choices: z.array(z.string()) }).strict();
+const issue = z.object({ field: z.enum(['product', 'source', 'destination', 'movementId', 'unit', 'basis', 'scope', 'moveAmount']), choices: z.array(z.string()) }).strict();
 const binding = z.object({
   signature: z.string().regex(/^[0-9a-f]{64}$/u),
   lot: z.object({ id: uuid, version: z.number().int().positive(), equivalenceVersion }).strict().optional(),

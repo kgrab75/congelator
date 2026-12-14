@@ -4,6 +4,7 @@ import type { AssistantCallFailureReason } from './metering.js';
 import { isDeepStrictEqual } from 'node:util';
 import { parseClarificationDestination, parseCompletedAdditions } from './completed-additions.js';
 import { parseCompletedConsumption } from './completed-consumption.js';
+import { parseCompletedMove } from './completed-move.js';
 import { parseExplicitInventoryIntent, parseExplicitInventoryRequest } from './explicit-intent.js';
 import type { ExplicitInventoryIntent, ExplicitInventoryRequest, InventoryReference } from './explicit-intent.js';
 import { BufferedAssistantSession } from './conversations.js';
@@ -54,7 +55,7 @@ export interface AssistantMutationRun {
   readonly negatedProducts?: readonly InventoryReference[];
 }
 
-export type AssistantClarification = readonly ExplicitInventoryIntent[] | { destination: InventoryReference };
+export type AssistantClarification = readonly ExplicitInventoryIntent[] | { destination: InventoryReference } | { wholePosition: true };
 
 export interface AssistantMutations {
   resume?(actor: string, householdId: string, sessionId: string, run: AssistantMutationRun): Promise<string>;
@@ -140,14 +141,14 @@ function parseMessage(input: unknown) {
 }
 
 const politeVerbs = new Map([
-  ['ajouter', 'ajoute'], ['consommer', 'consomme'], ['déplacer', 'déplace'],
+  ['ajouter', 'ajoute'], ['consommer', 'consomme'],
   ['corriger', 'corrige'], ['jeter', 'jette'], ['annuler', 'annule'],
-  ['manger', 'consomme'], ['transférer', 'déplace'], ['rectifier', 'corrige'],
+  ['manger', 'consomme'], ['rectifier', 'corrige'],
 ]);
 const alternativeImperatives = new Map([
-  ['ajoutez', 'ajoute'], ['consommez', 'consomme'], ['déplacez', 'déplace'],
+  ['ajoutez', 'ajoute'], ['consommez', 'consomme'],
   ['corrigez', 'corrige'], ['jetez', 'jette'], ['annulez', 'annule'],
-  ['mange', 'consomme'], ['mangez', 'consomme'], ['transfère', 'déplace'],
+  ['mange', 'consomme'], ['mangez', 'consomme'],
   ['rectifie', 'corrige'], ['rectifiez', 'corrige'],
 ]);
 function requestedProposal(message: string): ExplicitInventoryRequest | null {
@@ -173,6 +174,11 @@ function verifiedProposal(output: unknown, requested: ExplicitInventoryIntent) {
 function clarifyReference(field: 'product' | 'location') {
   const name = field === 'product' ? 'produit' : 'emplacement';
   return `Pour une action immédiate, quel ${name} désignes-tu ? Reformule l’action complète avec son nom exact entre guillemets français (« … ») ou son identifiant.`;
+}
+
+function confirmsWholePosition(message: string) {
+  const text = message.normalize('NFC').trim().replace(/\p{Zs}+/gu, ' ');
+  return /^(?:oui|(?:oui,? )?(?:tout(?:e?s)?|la totalité|toute la position)) *[.!]?$/iu.test(text);
 }
 
 const responseLimit = 8000;
@@ -384,8 +390,12 @@ export class Assistant {
       };
       const completedAdditions = this.mutations && parseCompletedAdditions(message);
       const completedConsumption = this.mutations && parseCompletedConsumption(message);
+      const completedMove = this.mutations && parseCompletedMove(message);
       const explicitRequest = parseExplicitInventoryRequest(message);
-      const request = completedAdditions ?? (explicitRequest?.kind === 'COMMANDS' ? explicitRequest : null)
+      const unverifiedMove = (explicitRequest?.kind === 'COMMANDS' && explicitRequest.intents.some(({ operation }) => operation === 'MOVE'))
+        || (completedAdditions?.kind === 'COMMANDS' && completedAdditions.intents.some(({ operation }) => operation === 'MOVE'))
+        ? { kind: 'CLARIFICATION' as const, field: 'details' as const } : null;
+      const request = completedMove ?? unverifiedMove ?? completedAdditions ?? (explicitRequest?.kind === 'COMMANDS' ? explicitRequest : null)
         ?? (completedConsumption?.kind === 'COMMANDS' ? completedConsumption : null) ?? explicitRequest ?? completedConsumption;
       const intents = request?.kind === 'COMMANDS' ? request.intents : null;
       const confirmation = /^(confirme|annule action) ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[.!]?$/iu.exec(message);
@@ -424,14 +434,19 @@ export class Assistant {
         preferenceProposal = true;
         answer = declaredHabit ? await this.mutations.proposeHabit(actor, householdId, sessionId, declaredHabit, mutationRun)
           : 'Indique une habitude de rangement liée à un emplacement du congélateur, en 200 caractères maximum.';
-      } else if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference || completedAdditions || completedConsumption)) {
+      } else if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference || completedAdditions || completedConsumption || completedMove || unverifiedMove)) {
         if (!sessionId) throw new AssistantUnavailable();
         const run = mutationRun;
         await ensureAccess();
-        if (request === completedConsumption && completedConsumption?.kind === 'CLARIFICATION') {
+        if (request?.kind === 'CLARIFICATION' && (request === completedMove || request === unverifiedMove)) {
+          answer = completedMove?.kind === 'CLARIFICATION' && completedMove.field === 'request'
+            ? 'Tu peux déplacer une position entière entre deux emplacements du foyer. Pour effectuer un déplacement, formule une demande directe avec le produit, le départ et la destination. Tu peux aussi utiliser l’onglet Inventaire.'
+            : 'Précise le déplacement complet avec le produit, le départ et la destination. Pour déplacer une partie du stock, consulte l’inventaire manuel.';
+          await publish?.([{ type: 'clarification', payload: { message: answer } }]);
+        } else if (request === completedConsumption && completedConsumption?.kind === 'CLARIFICATION') {
           answer = 'Précise la consommation, le produit et si la fraction porte sur la quantité initiale ou le restant.';
           await publish?.([{ type: 'clarification', payload: { message: answer } }]);
-        } else if (completedAdditions?.kind === 'CLARIFICATION') {
+        } else if (request === completedAdditions && completedAdditions?.kind === 'CLARIFICATION') {
           const questions = {
             product: 'Quel est le nom exact du produit ? Reformule le récit complet avec son nom entre guillemets français (« … »).',
             quantity: 'Quelle quantité as-tu finalement rangée, et dans quelle unité ?',
@@ -461,13 +476,17 @@ export class Assistant {
           const completedClarification = parseCompletedAdditions(clarification[3].replace(/^ajoute +/iu, "J'ai rangé "));
           const explicitClarification = parseExplicitInventoryRequest(clarification[3]);
           const naturalClarification = parseCompletedConsumption(clarification[3]);
-          const clarified = completedClarification ?? (explicitClarification?.kind === 'COMMANDS' ? explicitClarification : null)
+          const moveClarification = parseCompletedMove(clarification[3]);
+          const clarified = moveClarification ?? completedClarification ?? (explicitClarification?.kind === 'COMMANDS' ? explicitClarification : null)
             ?? (naturalClarification?.kind === 'COMMANDS' ? naturalClarification : null) ?? explicitClarification ?? naturalClarification;
           const includesNegation = completedClarification?.kind === 'COMMANDS' && completedClarification.negatedProducts?.length;
           const destination = parseClarificationDestination(clarification[3]);
-          if (destination) {
+          if (confirmsWholePosition(clarification[3])) {
+            answer = await this.mutations.clarify(actor, householdId, sessionId, clarification[1], Number(clarification[2]), { wholePosition: true }, run);
+          } else if (destination) {
             answer = await this.mutations.clarify(actor, householdId, sessionId, clarification[1], Number(clarification[2]), { destination }, run);
-          } else if (clarified?.kind === 'COMMANDS' && clarified.intents.length === 1 && !includesNegation) {
+          } else if (clarified?.kind === 'COMMANDS' && clarified.intents.length === 1 && !includesNegation
+            && (clarified.intents[0].operation !== 'MOVE' || clarified === moveClarification)) {
             answer = await this.mutations.clarify(actor, householdId, sessionId, clarification[1], Number(clarification[2]), clarified.intents, run);
           } else {
             answer = clarified?.kind === 'AMBIGUOUS_REFERENCE' ? clarifyReference(clarified.field)
@@ -475,8 +494,9 @@ export class Assistant {
             await publish?.([{ type: 'clarification', payload: { message: answer } }]);
           }
         } else if (intents) answer = await this.mutations.perform(actor, householdId, sessionId, intents,
-          completedAdditions?.kind === 'COMMANDS' && completedAdditions.ignoredStatements
-            ? { ...run, ignoredStatements: true, negatedProducts: completedAdditions.negatedProducts } : run);
+          request && 'ignoredStatements' in request && request.ignoredStatements
+            ? { ...run, ignoredStatements: true, negatedProducts: 'negatedProducts' in request && Array.isArray(request.negatedProducts)
+              ? request.negatedProducts : undefined } : run);
         else if (confirmation![1].toLowerCase() === 'confirme') {
           answer = await this.mutations.confirm(actor, householdId, sessionId, confirmation![2], run);
         } else answer = await this.mutations.cancel(actor, householdId, sessionId, confirmation![2], run);

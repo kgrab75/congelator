@@ -28,6 +28,8 @@ const questionLabels: Record<ClarificationField, string> = {
   movementId: 'Quel mouvement de l’historique veux-tu annuler ?',
   unit: 'Quelle unité pour cette quantité ?',
   basis: 'Cette fraction porte-t-elle sur la quantité initiale ou sur le restant ?',
+  scope: 'As-tu déplacé toute cette position de stock ?',
+  moveAmount: 'La quantité indiquée ne peut pas être vérifiée pour ce déplacement. Utilise l’inventaire manuel.',
 };
 
 function amountLabel(amount: Extract<ExplicitInventoryIntent, { amount: unknown }>['amount']) {
@@ -51,7 +53,7 @@ function describeIntent(intent: ExplicitInventoryIntent) {
   const destination = 'destination' in intent && intent.destination ? referenceLabel(intent.destination) : undefined;
   switch (intent.operation) {
     case 'UNDO': return intent.movementId ? `annuler le mouvement ${intent.movementId}` : 'annuler une opération';
-    case 'MOVE': return `déplacer ${product} de ${source} vers ${destination}`;
+    case 'MOVE': return `déplacer ${intent.unverifiedAmount ? `${intent.unverifiedAmount} de ` : ''}${product} de ${source} vers ${destination}`;
     case 'ADD': return `ajouter ${product}${destination ? ` dans ${destination}` : ''} (${amountLabel(intent.amount)})`;
     case 'CORRECT': return `corriger ${product} (${amountLabel(intent.amount)})${source ? ` dans ${source}` : ''}`;
     case 'CONSUME':
@@ -89,6 +91,12 @@ function formatOutcomes(results: readonly PendingActionOutcome[], descriptions: 
 function confirmationPrompt(actionId: string, description?: string) {
   const request = description ? `Confirme cette opération dans les cinq minutes : ${description}\n` : '';
   return `${request}Écris « confirme ${actionId} » pour continuer, ou « annule action ${actionId} » pour refuser.`;
+}
+
+function formatRejectedMoves(rejected: z.output<typeof rejectedMoves>) {
+  if (!rejected?.length) return '';
+  const descriptions = rejected.map(({ slot, description }) => `action ${slot} — ${description}`).join(' ; ');
+  return `Non appliqué : ${descriptions}. La quantité indiquée n’a pas pu être vérifiée pour un déplacement complet. Utilise l’inventaire manuel.`;
 }
 
 function describeQuestion({ field, choices }: { field: ClarificationField; choices: readonly string[] }) {
@@ -182,14 +190,19 @@ const clarificationDraftSchema = clarificationBindingSchema.extend({
 });
 const current = clarificationBindingSchema.nullable();
 const ignoredStatements = z.literal(true).optional();
+const rejectedMoves = z.array(z.strictObject({
+  slot: z.number().int().min(1).max(50), description: z.string().min(1),
+})).max(50).optional();
 const effectSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('REPLY'), answer: z.string().min(1) }),
   z.strictObject({ type: z.literal('REMIND'), current: clarificationBindingSchema, notice: z.string() }),
-  z.strictObject({ type: z.literal('CLARIFY'), current, draft: clarificationDraftSchema, revisions: stockRevisionsSchema, ignoredStatements }),
+  z.strictObject({
+    type: z.literal('CLARIFY'), current, draft: clarificationDraftSchema, revisions: stockRevisionsSchema, ignoredStatements, rejected: rejectedMoves,
+  }),
   z.strictObject({
     type: z.literal('STOCK'), current, mode: z.enum(['PREPARE', 'APPLY']),
     pending: pendingActionDraftSchema, slots: z.array(z.number().int().min(1).max(50)).min(1).max(50),
-    clarification: clarificationDraftSchema.nullable(), revisions: stockRevisionsSchema, ignoredStatements,
+    clarification: clarificationDraftSchema.nullable(), revisions: stockRevisionsSchema, ignoredStatements, rejected: rejectedMoves,
   }),
   z.strictObject({ type: z.literal('CONFIRM'), current, actionId: uuid }),
   z.strictObject({ type: z.literal('CANCEL'), current, actionId: uuid }),
@@ -337,6 +350,7 @@ export class PostgresAssistantMutations implements AssistantMutations {
       const snapshot = await this.snapshot(scope);
       const plan = planStockActions([intent], snapshot);
       if (plan.status !== 'ready') {
+        if (plan.rejected?.length) return this.draftEffect(scope, plan, snapshot, null);
         const questions = plan.remaining.flatMap(({ issue }) => issue ? [describeQuestion(issue)] : []);
         return reply([...questions, 'Reformule la demande complète avec cette précision.'].join('\n'));
       }
@@ -377,7 +391,10 @@ export class PostgresAssistantMutations implements AssistantMutations {
       if (!current || current.state !== 'OPEN') return reply('Cette clarification n’est plus disponible.');
       if (current.hasAmbiguousStoredReferences) return remind(current);
       const target = current.progress.remaining.find((entry) => entry.slot === slot);
-      const answer = 'destination' in response
+      const answer = 'wholePosition' in response
+        ? target?.intent.operation === 'MOVE' && target.issue?.field === 'scope' && target.intent.requiresWholePosition
+          ? { ...target.intent, requiresWholePosition: undefined } : undefined
+        : 'destination' in response
         ? target?.intent.operation === 'ADD' && target.intent.allowPrivateProductCreation && target.issue?.field === 'destination'
           ? { ...target.intent, destination: response.destination } : undefined
         : response.length === 1 ? response[0] : undefined;
@@ -421,7 +438,7 @@ export class PostgresAssistantMutations implements AssistantMutations {
       if (existing && (existing.version !== revision.version || existing.equivalenceVersion !== revision.equivalenceVersion)) {
         throw new RollbackPending('conflict');
       }
-      boundLots.set(id, revision);
+      boundLots.set(id, { version: revision.version, equivalenceVersion: revision.equivalenceVersion });
     };
     for (const { binding, references, sourceEquivalenceVersion, ...entry } of progress.remaining) {
       const updated = revised.find(({ slot }) => slot === entry.slot);
@@ -477,16 +494,19 @@ export class PostgresAssistantMutations implements AssistantMutations {
     const draft = { id: existing?.id ?? randomUUID(), revision: existing?.revision ?? 0,
       progress: { applied: existing?.progress.applied ?? [], remaining } };
     const expected = { ...revisions, ...bound };
+    const rejected = plan.rejected?.map(({ slot, intent }) => ({ slot, description: describeIntent(intent) }));
     if (plan.status === 'clarification') {
-      return remaining.length ? { type: 'CLARIFY', current: bind(existing), draft, revisions: expected }
-        : reply('Précise le produit ou son emplacement.');
+      if (remaining.length || (existing && rejected?.length)) {
+        return { type: 'CLARIFY', current: bind(existing), draft, revisions: expected, rejected };
+      }
+      return reply(formatRejectedMoves(rejected) || 'Précise le produit ou son emplacement.');
     }
     const pending = await this.pending.draft(client, householdId, plan, descriptionsFor(plan.ready, snapshot));
     // A brand new request only creates clarification progress when an action
     // was applied and there are remaining questions for the same request.
     const clarification = existing || (plan.status === 'partial' && !plan.requiresConfirmation) ? draft : null;
     return { type: 'STOCK', current: bind(existing), mode: plan.requiresConfirmation ? 'PREPARE' : 'APPLY',
-      pending, slots: plan.ready.map(({ slot }) => slot), clarification, revisions: { ...pending.expectedVersions, ...expected } };
+      pending, slots: plan.ready.map(({ slot }) => slot), clarification, revisions: { ...pending.expectedVersions, ...expected }, rejected };
   }
 
   private async applyEffect(scope: Scope, effect: Effect): Promise<EffectResult> {
@@ -509,10 +529,14 @@ export class PostgresAssistantMutations implements AssistantMutations {
       }
       case 'CLARIFY': {
         const { id, revision, progress } = effect.draft;
+        const notice = [recordedActions(progress).trim(), formatRejectedMoves(effect.rejected)].filter(Boolean).join('\n');
+        const open = progress.remaining.length > 0;
+        if (!open && (!current || !effect.rejected?.length)) throw new RollbackPending('conflict');
         await this.pending.requireRevisions(client, householdId, effect.revisions);
-        await saveClarification(client, householdId, id, revision, 'OPEN', progress);
-        const notice = recordedActions(progress);
-        return ignoredStatementsNotice(clarificationResult(`${notice}${clarificationPrompt(id, progress)}`, id, progress, notice), effect.ignoredStatements);
+        await saveClarification(client, householdId, id, revision, open ? 'OPEN' : 'CLOSED', progress);
+        const answer = open ? [notice, clarificationPrompt(id, progress)].filter(Boolean).join('\n') : notice;
+        const result = open ? clarificationResult(answer, id, progress, notice) : answer;
+        return ignoredStatementsNotice(result, effect.ignoredStatements);
       }
       case 'STOCK':
         return ignoredStatementsNotice(await this.applyStock(scope, effect), effect.ignoredStatements);
@@ -547,23 +571,27 @@ export class PostgresAssistantMutations implements AssistantMutations {
   }
 
   private async applyStock(
-    { client, actor, householdId, assertRun }: Scope, { pending, slots, mode, clarification, revisions }: Extract<Effect, { type: 'STOCK' }>,
+    { client, actor, householdId, assertRun }: Scope,
+    { pending, slots, mode, clarification, revisions, rejected }: Extract<Effect, { type: 'STOCK' }>,
   ) {
     if (slots.length !== pending.commands.length) throw new RollbackPending('conflict');
     await this.pending.requireRevisions(client, householdId, revisions);
     const prepared = await this.pending.prepareDraft(client, actor, householdId, pending);
     if (prepared.status !== 'prepared') throw new RollbackPending(prepared.status);
     const pendingId = prepared.actionId;
+    const refusal = formatRejectedMoves(rejected);
     if (mode === 'PREPARE') {
       const description = pending.payload.descriptions.join(' ; ');
-      if (!clarification) return confirmationResult(confirmationPrompt(pendingId, description), pendingId, description);
-      const { id, revision, progress } = clarification;
-      await assertRun();
-      await saveClarification(client, householdId, id, revision, 'OPEN', {
-        applied: progress.applied, remaining: [], pendingActionId: pendingId, pendingDescription: description,
-      });
-      const notice = recordedActions(progress);
-      return confirmationResult(`${notice}${confirmationPrompt(pendingId, description)}`, pendingId, description, notice.trim());
+      const notice = [clarification && recordedActions(clarification.progress).trim(), refusal].filter(Boolean).join('\n');
+      if (clarification) {
+        const { id, revision, progress } = clarification;
+        await assertRun();
+        await saveClarification(client, householdId, id, revision, 'OPEN', {
+          applied: progress.applied, remaining: [], pendingActionId: pendingId, pendingDescription: description,
+        });
+      }
+      const answer = [notice, confirmationPrompt(pendingId, description)].filter(Boolean).join('\n');
+      return confirmationResult(answer, pendingId, description, notice);
     }
 
     await assertRun();
@@ -571,8 +599,8 @@ export class PostgresAssistantMutations implements AssistantMutations {
     if (result.status !== 'completed' || !('results' in result)) {
       throw new RollbackPending(result.status === 'unavailable' ? 'unavailable' : 'conflict');
     }
-    const success = formatOutcomes(result.results, result.descriptions);
-    if (!clarification) return success;
+    const outcomes = [formatOutcomes(result.results, result.descriptions), refusal].filter(Boolean).join('\n');
+    if (!clarification) return outcomes;
 
     const receipts = slots.flatMap((slot, index) => {
       const actionResult = result.results[index];
@@ -586,7 +614,7 @@ export class PostgresAssistantMutations implements AssistantMutations {
     const progress = { applied: [...applied, ...receipts], remaining };
     await assertRun();
     await saveClarification(client, householdId, id, revision, remaining.length ? 'OPEN' : 'CLOSED', progress);
-    const outcome = `${recordedActions(clarification.progress)}${success}`;
+    const outcome = `${recordedActions(clarification.progress)}${outcomes}`;
     return remaining.length ? clarificationResult(`${outcome}\n${clarificationPrompt(id, progress)}`, id, progress, outcome) : outcome;
   }
 
@@ -635,8 +663,12 @@ export class PostgresAssistantMutations implements AssistantMutations {
       const beforeConfirmation = current?.progress.pendingActionId === id ? recordedActions(current.progress) : '';
       return `${beforeConfirmation}${formatOutcomes(result.results, result.descriptions)}`;
     }
-    if (result.status === 'expired') return 'Cette confirmation a expiré. Annule la demande avant de reformuler les actions restantes.';
     if (result.status === 'unavailable') throw new RollbackPending('unavailable');
+    if (current?.progress.pendingActionId === id) {
+      await assertRun();
+      await saveClarification(client, householdId, current.id, current.revision, 'CLOSED', current.progress);
+    }
+    if (result.status === 'expired') return 'Cette confirmation a expiré. Reformule les actions restantes.';
     return conflict;
   }
 }

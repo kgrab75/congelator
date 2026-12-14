@@ -2,6 +2,24 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Pool } from 'pg';
 
 const { PostgresPendingActions } = await import(new URL('../dist/assistant/infrastructure/postgres-pending-actions.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-pending-actions.js');
+const { PostgresAssistantInventory } = await import(new URL('../dist/assistant/infrastructure/postgres-assistant-inventory.js', import.meta.url).href) as typeof import('../src/assistant/infrastructure/postgres-assistant-inventory.js');
+
+function mockMoveSnapshot(product: string, lot: string, position: string, source: string, destination: string) {
+  return vi.spyOn(PostgresAssistantInventory.prototype, 'snapshot').mockResolvedValue({
+    products: [{ id: product, name: 'soupe', aliases: [] }],
+    freezers: [
+      { id: source, name: 'Source', locations: [{ id: source, name: 'haut' }] },
+      { id: destination, name: 'Destination', locations: [{ id: destination, name: 'bas' }] },
+    ],
+    stock: [{ productId: product, lotId: lot, positionId: position, version: 3, freezerId: source, locationId: source,
+      individualContainer: false, quantity: { kind: 'EXACT', value: '1', unit: 'portion' } }], history: [],
+  } as never);
+}
+
+function moveSelector(productId: string, source: string, destination: string) {
+  return { product: { kind: 'ID', value: productId }, productId,
+    source: { kind: 'ID', value: source }, destination: { kind: 'ID', value: destination } };
+}
 
 describe('confirming pending assistant mutations', () => {
   it('prepares an immutable server plan with current lot and equivalence revisions', async () => {
@@ -99,7 +117,7 @@ describe('confirming pending assistant mutations', () => {
     const query = vi.fn(async (sql: string) => {
       if (sql.includes('claim_assistant_pending_action')) return { rows: [{ result: {
         status: 'claimed', commandIds, expectedVersions: { [lot]: { version: 3, equivalenceVersion: '0' } },
-        payload: { lotIds: [lot, null, lot], descriptions, actions: [
+        payload: { lotIds: [lot, null, lot], descriptions, moveSelections: [moveSelector(first, source, destination), null, null], actions: [
           { type: 'CHANGE', input: { operation: 'MOVE', positionId: first, sourceFreezerId: source, sourceLocationId: source,
             freezerId: destination, locationId: destination } },
           { type: 'ADD', input: { productId: first, freezerId: source, locationId: source, quantity: { kind: 'UNKNOWN' } } },
@@ -114,6 +132,7 @@ describe('confirming pending assistant mutations', () => {
       if (sql.includes('finish_assistant_pending_action')) return { rows: [{ finished: true }] };
       return { rows: [] };
     });
+    const snapshot = mockMoveSnapshot(first, lot, first, source, destination);
     const pool = { connect: async () => ({ query, release: vi.fn() }) } as unknown as Pool;
     expect(await new PostgresPendingActions(pool).confirm('actor', 'household', 'session', 'pending')).toEqual({
       status: 'completed', descriptions, commands: commandIds, results: [
@@ -132,6 +151,7 @@ describe('confirming pending assistant mutations', () => {
     expect(rollback).toBeGreaterThan(correct);
     expect(add).toBeGreaterThan(rollback);
     expect(calls.at(-1)).toBe('COMMIT');
+    snapshot.mockRestore();
   });
 
   it('refuses a revoked session before touching stock and rolls the claim back', async () => {
@@ -162,7 +182,8 @@ describe('confirming pending assistant mutations', () => {
     const query = vi.fn(async (sql: string, args?: unknown[]) => {
       if (sql.includes('claim_assistant_pending_action')) return { rows: [{ result: {
         status: 'claimed', commandIds, expectedVersions: { [lot]: { version: 3, equivalenceVersion: '0' } },
-        payload: { lotIds: [lot, lot], descriptions: ['déplacer le lot', 'corriger le lot'], actions: [
+        payload: { lotIds: [lot, lot], descriptions: ['déplacer le lot', 'corriger le lot'],
+          moveSelections: [moveSelector(first, source, destination), null], actions: [
           { type: 'CHANGE', input: { operation: 'MOVE', positionId: first, sourceFreezerId: source, sourceLocationId: source,
             freezerId: destination, locationId: destination } },
           { type: 'CORRECT', input: { positionId: second, expectedVersion: 3, quantity: { kind: 'UNKNOWN' } } },
@@ -181,8 +202,10 @@ describe('confirming pending assistant mutations', () => {
       if (sql.includes('finish_assistant_pending_action')) return { rows: [{ finished: true }] };
       return { rows: [] };
     });
+    const snapshot = mockMoveSnapshot(first, lot, first, source, destination);
     const pool = { connect: async () => ({ query, release: vi.fn() }) } as unknown as Pool;
     expect(await new PostgresPendingActions(pool).confirm('actor', 'household', 'session', 'pending')).toMatchObject({ status: 'completed' });
     expect(corrected).toEqual([{ positionId: second, expectedVersion: 4, quantity: { kind: 'UNKNOWN' } }]);
+    snapshot.mockRestore();
   });
 });

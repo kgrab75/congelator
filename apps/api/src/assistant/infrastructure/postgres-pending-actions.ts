@@ -42,6 +42,8 @@ const withdrawalSelectionSchema = z.strictObject({
   source: stockReferenceSchema.optional(),
   requiresIndividualContainer: z.literal(true).optional(),
 });
+const moveSelectionSchema = z.strictObject({ product: stockReferenceSchema, productId: uuid,
+  source: stockReferenceSchema, destination: stockReferenceSchema });
 const descriptionsSchema = z.array(z.string().min(1).max(4000)).min(1).max(50);
 const payloadSchema = z.object({
   actions: z.array(actionSchema).min(1).max(50),
@@ -49,11 +51,14 @@ const payloadSchema = z.object({
   descriptions: descriptionsSchema,
   // Older payloads contain the frozen commands and revisions alone.
   withdrawalSelections: z.array(withdrawalSelectionSchema.nullable()).min(1).max(50).optional(),
-}).strict().refine(({ actions, withdrawalSelections }) => !withdrawalSelections || (
+  moveSelections: z.array(moveSelectionSchema.nullable()).min(1).max(50).optional(),
+}).strict().refine(({ actions, withdrawalSelections, moveSelections }) => (!withdrawalSelections || (
   withdrawalSelections.length === actions.length && actions.every((action, index) => (
     isWithdrawal(action) === (withdrawalSelections[index] !== null)
   ))
-));
+)) && (!moveSelections || (moveSelections.length === actions.length && actions.every((action, index) => (
+  isMove(action) === (moveSelections[index] !== null)
+)))));
 export const stockRevisionsSchema = z.record(uuid, z.strictObject({
   version: z.number().int().positive(),
   equivalenceVersion: z.string().regex(/^[0-9]+$/u),
@@ -97,6 +102,8 @@ function isWithdrawal(action: Action) {
   return action.type === 'CHANGE' && (action.input.operation === 'CONSUME' || action.input.operation === 'DISCARD');
 }
 
+function isMove(action: Action) { return action.type === 'CHANGE' && action.input.operation === 'MOVE'; }
+
 function storedReference(reference: InventoryReference) {
   return { kind: referenceKind(reference), value: referenceValue(reference).trim() };
 }
@@ -110,6 +117,12 @@ function withdrawalSelection({ intent, references }: PendingActionSelection) {
     source: intent.source ? storedReference(intent.source) : undefined,
     requiresIndividualContainer: intent.operation === 'CONSUME' ? intent.requiresIndividualContainer : undefined,
   };
+}
+
+function moveSelection({ intent, references }: PendingActionSelection) {
+  if (intent?.operation !== 'MOVE' || !references?.productId) throw new RollbackPending('conflict');
+  return { product: storedReference(intent.product), productId: references.productId,
+    source: storedReference(intent.source), destination: storedReference(intent.destination) };
 }
 
 export class RollbackPending extends Error {
@@ -199,6 +212,8 @@ export class PostgresPendingActions {
     const expected = await this.revisions(client, householdId, plan);
     const withdrawalSelections = plan.actions.some(isWithdrawal)
       ? plan.actions.map((action, index) => isWithdrawal(action) ? withdrawalSelection(plan.ready[index]) : null) : undefined;
+    const moveSelections = plan.actions.some(isMove)
+      ? plan.actions.map((action, index) => isMove(action) ? moveSelection(plan.ready[index]) : null) : undefined;
     const draft = pendingActionDraftSchema.safeParse({
       actionId: randomUUID(),
       commands: plan.actions.map(() => randomUUID()),
@@ -207,6 +222,7 @@ export class PostgresPendingActions {
         lotIds: plan.ready.map(({ revision }) => revision?.lotId ?? null),
         descriptions,
         withdrawalSelections,
+        moveSelections,
       },
       expectedVersions: expected,
     });
@@ -226,7 +242,31 @@ export class PostgresPendingActions {
     );
     if (result.status !== 'prepared') return result;
     if (!await this.matchesWithdrawalSelections(client, actor, householdId, payload, expectedVersions)) throw new RollbackPending('conflict');
+    if (!await this.matchesMoveSelections(client, actor, householdId, payload, expectedVersions)) throw new RollbackPending('conflict');
     return { ...result, actionId };
+  }
+
+  private async matchesMoveSelections(
+    client: PoolClient, actor: string, householdId: string, { actions, lotIds, moveSelections }: PendingActionDraft['payload'],
+    expectedVersions: Record<string, LotRevision>,
+  ) {
+    if (!actions.some(isMove)) return true;
+    // Older unexecuted moves lack the original references and cannot be revalidated.
+    if (!moveSelections) return false;
+    const snapshot = await this.reads.snapshot(actor, householdId, client);
+    if (!snapshot) throw new RollbackPending('unavailable');
+    return moveSelections.every((selector, index) => {
+      if (!selector) return true;
+      const action = actions[index];
+      const lotId = lotIds[index];
+      const version = lotId && expectedVersions[lotId]?.version;
+      if (action.type !== 'CHANGE' || action.input.operation !== 'MOVE' || !lotId || !version) return false;
+      const { positionId, sourceFreezerId: freezerId, sourceLocationId: locationId } = action.input;
+      const { productId, ...intent } = selector;
+      return matchesStockReferences({ productId, source: { positionId, lotId, version, freezerId, locationId },
+        destination: { freezerId: action.input.freezerId, locationId: action.input.locationId } },
+      { ...intent, operation: 'MOVE' }, snapshot);
+    });
   }
 
   private async matchesWithdrawalSelections(
@@ -301,6 +341,10 @@ export class PostgresPendingActions {
       return { index, commandId: claim.commandIds[index], action, lotId };
     });
     if (!await this.matchesWithdrawalSelections(client, actor, householdId, parsed.data, claim.expectedVersions)) {
+      await this.finish(client, householdId, actionId, 'FAILED', { status: 'conflict' });
+      return { status: 'conflict' as const };
+    }
+    if (!await this.matchesMoveSelections(client, actor, householdId, parsed.data, claim.expectedVersions)) {
       await this.finish(client, householdId, actionId, 'FAILED', { status: 'conflict' });
       return { status: 'conflict' as const };
     }
