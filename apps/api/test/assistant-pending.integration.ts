@@ -499,6 +499,211 @@ function interruptBeforeAssistantReceipt(): Pool {
   } as unknown as Pool;
 }
 
+function locationConfirmation(preview: string) {
+  const actionId = /confirme ([0-9a-f-]{36})/u.exec(preview)?.[1];
+  assert(actionId);
+  return actionId;
+}
+
+it('previews a single partial correction and honors refusal without affecting omitted stock', async () => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask("J’ai rangé 4 portions de soupe et 4 portions de riz dans le tiroir du haut.");
+  const before = await fixture.storage();
+  const history = await assistantMovements(fixture.household);
+  const message = 'J’ai vérifié le tiroir du haut : deux portions de soupe.';
+  const preview = await fixture.ask(message);
+  expect(preview).toContain('inventaire partiel');
+  expect(preview).toContain('4 portions → 2 portions');
+  expect(preview).not.toContain('riz');
+  expect(await fixture.storage()).toEqual(before);
+  expect(await assistantMovements(fixture.household)).toEqual(history);
+
+  const refused = locationConfirmation(preview);
+  expect(await fixture.ask(`annule action ${refused}`)).toContain('annulée');
+  await expect(fixture.ask(`confirme ${refused}`)).rejects.toBeInstanceOf(AssistantUnavailable);
+  expect(await fixture.storage()).toEqual(before);
+  expect(await assistantMovements(fixture.household)).toEqual(history);
+
+  const accepted = locationConfirmation(await fixture.ask(message));
+  expect(await fixture.ask(`confirme ${accepted}`)).toContain('Enregistré');
+  expect(await fixture.storage()).toMatchObject([
+    { name: 'riz', value: '4', location_id: fixture.top }, { name: 'soupe', value: '2', location_id: fixture.top },
+  ]);
+  expect((await assistantMovements(fixture.household)).slice(history.length)).toMatchObject([{ operation: 'CORRECT' }]);
+  expect(fixture.agent.consult).not.toHaveBeenCalled();
+  expect(fixture.agent.propose).not.toHaveBeenCalled();
+});
+
+it('applies a complete inventory only after confirmation and recovers a response lost after commit', async () => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask("J’ai rangé 4 portions de soupe et 4 portions de riz dans le tiroir du haut.");
+  await fixture.ask("J’ai rangé 1 portion de riz dans le tiroir du bas.");
+  const fries = await fixture.product('frites');
+  const before = await fixture.storage();
+  const history = await assistantMovements(fixture.household);
+  const message = 'Inventaire complet du tiroir du haut : 3 portions de soupe et un paquet de frites.';
+  const previewRequest = randomUUID();
+  const preview = await fixture.ask(message, previewRequest);
+  expect(preview).toContain('inventaire complet');
+  expect(preview).toContain('4 portions → 3 portions');
+  expect(preview).toContain('4 portions → absent');
+  expect(preview).toContain('absent → 1 paquet (nouveau lot)');
+  expect(await fixture.resume(previewRequest)).toBe(preview);
+  expect(await fixture.storage()).toEqual(before);
+  expect(await assistantMovements(fixture.household)).toEqual(history);
+
+  const confirmation = `confirme ${locationConfirmation(preview)}`;
+  const requestId = randomUUID();
+  const loseCommittedResponse = {
+    connect: async () => {
+      const client = await runtime.connect();
+      let recordedReceipt = false;
+      return {
+        release: client.release.bind(client),
+        query: async (sql: string, values?: unknown[]) => {
+          const result = await client.query(sql, values);
+          if (sql.includes('app.record_assistant_recovery_receipt')) recordedReceipt = true;
+          if (recordedReceipt && sql === 'COMMIT') throw new Error('Response lost after stock commit');
+          return result;
+        },
+      };
+    },
+  } as unknown as Pool;
+
+  await expect(fixture.ask(confirmation, requestId, fixture.buildAssistant(loseCommittedResponse)))
+    .rejects.toThrow('Response lost after stock commit');
+  const after = await fixture.storage();
+  expect(after).toMatchObject([
+    { name: 'frites', product_id: fries, value: '1', unit: 'packet', location_id: fixture.top },
+    { name: 'riz', value: '1', location_id: fixture.bottom },
+    { name: 'soupe', value: '3', location_id: fixture.top },
+  ]);
+  const receipts = await assistantMovements(fixture.household);
+  expect(receipts.slice(history.length).map(({ operation }) => operation).sort()).toEqual(['ADD', 'CORRECT', 'CORRECT']);
+  const result = await fixture.resume(requestId);
+  expect(result).toContain('Enregistré');
+  expect(await fixture.ask(confirmation, requestId)).toBe(result);
+  expect(await fixture.ask(confirmation)).toBe(result);
+  expect(await fixture.storage()).toEqual(after);
+  expect(await assistantMovements(fixture.household)).toEqual(receipts);
+  expect(fixture.agent.consult).not.toHaveBeenCalled();
+});
+
+it('requires a product, quantity, exact location and lot allocation before offering reconciliation', async () => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask("J’ai rangé 4 portions de soupe dans le tiroir du haut.");
+  await addSoupLotManually(fixture.household, fixture.top);
+  const before = await fixture.storage();
+  const history = await assistantMovements(fixture.household);
+  const secondFreezer = await fixture.createFreezer(fixture.household, 'Garage');
+  const unknownLocation = await fixture.ask('Inventaire complet du tiroir du haut : 2 portions de soupe.');
+  expect(unknownLocation).toContain('Cuisine');
+  expect(unknownLocation).toContain('Garage');
+  const atTop = `Inventaire complet du ${fixture.top}`;
+  const unknown = await fixture.ask(`${atTop} : 2 portions de bolognaise.`);
+  expect(unknown).toContain('produit du catalogue');
+  const missing = await fixture.ask(`${atTop} : de la soupe.`);
+  expect(missing).toContain('Quelle quantité exacte');
+  const allocation = await fixture.ask(`${atTop} : 2 portions de soupe.`);
+  expect(allocation).toContain('entre les positions');
+  for (const question of [unknownLocation, unknown, missing, allocation]) expect(question).not.toContain('confirme');
+  expect(await fixture.storage()).toEqual(before);
+  expect(await assistantMovements(fixture.household)).toEqual(history);
+  expect(await fixture.catalog()).toEqual([{ name: 'soupe', global_product_id: null }]);
+
+  const { rows: positions } = await bootstrap.query<{ id: string }>(
+    'SELECT id FROM app.stock_position WHERE household_id = $1 AND location_id = $2 ORDER BY id', [fixture.household, fixture.top],
+  );
+  const unchanged = await fixture.ask(`${atTop} : 8 portions de soupe.`);
+  expect(unchanged).toContain('Aucun écart');
+  const preview = await fixture.ask(`${atTop} : 2 portions de soupe (position ${positions[0].id}) et 4 portions de soupe (position ${positions[1].id}).`);
+  expect(preview).toContain(positions[0].id);
+  expect(await fixture.ask(`confirme ${locationConfirmation(preview)}`)).toContain('Enregistré');
+  expect(await fixture.storage()).toMatchObject([{ value: '2', location_id: fixture.top }, { value: '4', location_id: fixture.top }]);
+  expect(await fixture.ask(`Inventaire complet du ${secondFreezer.top} : vide.`)).toContain('Aucun écart');
+});
+
+it.each(['new unreported stock', 'new version'])('rejects a complete inventory after concurrent %s', async (change) => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask("J’ai rangé 4 portions de soupe dans le tiroir du haut.");
+  await fixture.ask("J’ai rangé 1 portion de riz dans le tiroir du bas.");
+  const message = 'Inventaire complet du tiroir du haut : 2 portions de soupe.';
+  const preview = await fixture.ask(message);
+  const actionId = locationConfirmation(preview);
+  if (change === 'new unreported stock') {
+    await fixture.ask("J’ai rangé 1 portion de riz dans le tiroir du haut.");
+  } else {
+    await fixture.ask('Consomme 1 portion de soupe dans tiroir du haut.');
+  }
+  const before = await fixture.storage();
+  const movements = await assistantMovements(fixture.household);
+  expect(movements).toHaveLength(3);
+  expect(await fixture.ask(`confirme ${actionId}`)).toContain('conflit');
+  expect(await fixture.storage()).toEqual(before);
+  expect(await assistantMovements(fixture.household)).toEqual(movements);
+});
+
+it.each(['membership', 'session'])('denies a location correction after %s revocation and isolates the preview', async (revocation) => {
+  const fixture = await completedAdditionsFixture(bob);
+  await fixture.ask("J’ai rangé 4 portions de soupe dans le tiroir du haut.");
+  const outsideHousehold = await completedAdditionsFixture();
+  const before = await fixture.storage();
+  const preview = await fixture.ask('Inventaire complet du tiroir du haut : vide.');
+  const confirmation = `confirme ${locationConfirmation(preview)}`;
+  await expect(outsideHousehold.ask(confirmation)).rejects.toBeInstanceOf(AssistantUnavailable);
+  const aliceSession = await createSession(alice);
+  const recovery = new PostgresAssistantRecovery(runtime);
+  const aliceConversation = await recovery.generation(alice, fixture.household, aliceSession);
+  assert(aliceConversation);
+  await expect(fixture.buildAssistant().ask(alice, fixture.household, confirmation, async () => true, aliceSession, {
+    conversationId: aliceConversation, requestId: randomUUID(),
+  })).rejects.toBeInstanceOf(AssistantUnavailable);
+
+  if (revocation === 'membership') {
+    await bootstrap.query('DELETE FROM app.membership WHERE household_id = $1 AND user_id = $2', [fixture.household, bob]);
+  } else {
+    await bootstrap.query('DELETE FROM auth.session WHERE id = $1', [fixture.sessionId]);
+  }
+  await expect(fixture.ask(confirmation)).rejects.toBeInstanceOf(AssistantUnavailable);
+  expect(await fixture.storage()).toEqual(before);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD']);
+});
+
+it('keeps independent location corrections and reports a failed stock command on every replay', async () => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask("J’ai rangé 4 portions de soupe et 4 portions de riz dans le tiroir du haut.");
+  const soup = (await fixture.storage()).find(({ name }) => name === 'soupe');
+  assert(soup);
+  const { rows: [{ id: refusedPosition }] } = await bootstrap.query<{ id: string }>(`
+    SELECT p.id FROM app.stock_position p
+    JOIN app.stock_lot l ON (l.household_id, l.id) = (p.household_id, p.lot_id)
+    WHERE p.household_id = $1 AND l.product_id = $2`, [fixture.household, soup.product_id]);
+  const preview = await fixture.ask('Inventaire complet du tiroir du haut : 2 portions de soupe et 2 portions de riz.');
+  const confirmation = `confirme ${locationConfirmation(preview)}`;
+  const rejectOneCommand = {
+    connect: async () => {
+      const client = await runtime.connect();
+      return {
+        release: client.release.bind(client),
+        query: (sql: string, values?: unknown[]) => {
+          if (sql.includes('app.correct_stock') && typeof values?.[2] === 'string' && values[2].includes(refusedPosition)) {
+            return client.query("SELECT jsonb_build_object('status', 'conflict') AS result");
+          }
+          return client.query(sql, values);
+        },
+      };
+    },
+  } as unknown as Pool;
+  const requestId = randomUUID();
+  const result = await fixture.ask(confirmation, requestId, fixture.buildAssistant(rejectOneCommand));
+  expect(result).toContain('Enregistré : riz');
+  expect(result).toContain('Non appliqué : soupe');
+  expect(await fixture.resume(requestId)).toBe(result);
+  expect(await fixture.ask(confirmation)).toBe(result);
+  expect(await fixture.storage()).toMatchObject([{ name: 'riz', value: '2' }, { name: 'soupe', value: '4' }]);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'ADD', 'CORRECT']);
+});
+
 it('rectifies a historical addition after a withdrawal and move, preserving history, baseline and recovery', async () => {
   const fixture = await completedAdditionsFixture();
   await fixture.ask("J’ai rangé 500 g d’agneau dans le tiroir du haut.");

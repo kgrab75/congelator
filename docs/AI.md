@@ -36,6 +36,12 @@ For conversational corrections, the server distinguishes a currently observed qu
 
 The assistant distinguishes established quota limits and missing quota configuration from uncertain provider outcomes and other failures. It directs users to the existing request recovery and manual inventory and history when an outcome may be uncertain. Partial action receipts distinguish recorded movements from actions awaiting clarification or confirmation and actions not applied. The server recognizes unsupported recipe requests without calling the provider. Unrecognized wording still follows the existing interpretation and clarification paths. Existing HTTP and version 1 SSE shapes and durable request identities remain in use.
 
+## AST-015 location inventory
+
+The server recognizes bounded French location reports such as “J’ai vérifié le bac du haut : deux glaces et un paquet de frites.” A report compares only the cited products by default. An explicit complete inventory or report of an empty location includes every position stored directly there. The server resolves the location and catalog products in the active household. It asks for a full restatement with exact references or quantities when an observation is ambiguous. If the total disagrees with several positions for one product, the user can specify each position and its quantity or use the manual inventory.
+
+The preview displays the current and observed quantities and the resulting effects. Every reconciliation with proposed changes requires explicit acceptance of the preview through the existing pending action flow. The confirmation rechecks authorization, the original references, lot and equivalence revisions, and the complete set of positions in the compared scope under the household lock. The server records agreed differences with the existing stock addition and correction use cases. Independent stock work can partially succeed, and the durable receipt records which effects committed. Recovery reuses the same action and command IDs. This path makes no model calls.
+
 ## Architecture
 
 Agents SDK TypeScript, un agent avec tools par domaine. Adapter infrastructure derrière un port applicatif ; domaine sans dépendance SDK. Prompt versionné et profils FAST/REASONING/CULINARY configurables ; modèles sélectionnés après mesures qualité/coût/latence. Pas de RAG initial. Le LLM interprète et propose ; les cas d’utilisation déterminent droits, calculs, confirmations et mutation. Pas d’accès SQL direct pour le LLM.

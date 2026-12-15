@@ -13,6 +13,25 @@ const slots = (product: string, amount: ReturnType<typeof exact> | { kind: 'UNKN
   productNameEvidence,
 });
 
+it('routes a checked location and its observed products to a read-before-change preview', async () => {
+  const consult = vi.fn();
+  const perform = vi.fn();
+  const reconcileLocation = vi.fn(async () => 'Aperçu de l’inventaire');
+  const mutations = { perform, reconcileLocation, confirm: vi.fn(), cancel: vi.fn(), clarify: vi.fn() };
+  const assistant = new Assistant({ consult }, { authorize: async () => true, list: vi.fn() }, undefined, undefined, mutations);
+
+  const answer = await assistant.ask('actor', 'household', 'J’ai vérifié le bac du haut : deux glaces et un paquet de frites.',
+    async () => true, 'session');
+
+  expect(answer).toBe('Aperçu de l’inventaire');
+  expect(reconcileLocation).toHaveBeenCalledWith('actor', 'household', 'session', {
+    scope: 'PARTIAL', location: 'bac du haut',
+    items: [{ product: 'glaces', quantity: exact('2', 'piece') }, { product: 'frites', quantity: exact('1', 'packet') }],
+  }, expect.anything());
+  expect(consult).not.toHaveBeenCalled();
+  expect(perform).not.toHaveBeenCalled();
+});
+
 it.each([
   ['Propose-moi une recette avec mon stock', 'proposer de recettes'],
 ])('identifies an unsupported capability before consulting a provider: %s', async (message, explanation) => {

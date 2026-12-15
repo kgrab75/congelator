@@ -275,6 +275,8 @@ Accès complémentaires : foyer et membres, équipements, profil, préférences,
 | SC-09 | Changer de foyer pendant une clarification | Ne jamais appliquer silencieusement la réponse au mauvais foyer. |
 | SC-10 | Deux membres consomment simultanément la dernière glace | Une seule consommation effective ; l'autre reçoit un conflit ou une clarification. |
 
+For SC-06, a location report compares only the products named unless the user explicitly reports the full contents or an empty location. The preview covers positions stored directly at the identified location. It shows the proposed effects and asks the user to confirm before recording any adjustment.
+
 ## 13. Exigences transversales
 
 - Sécurité : authentification, autorisation côté serveur, isolation inter-foyers, validation des données et des outils IA, protection des secrets et limites d'usage.

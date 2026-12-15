@@ -8,6 +8,8 @@ import type { AssistantInteraction } from '../application/run-events.js';
 import { isVerifiedProductName, possiblySameProduct, referenceKind } from '../application/explicit-intent.js';
 import type { ExplicitInventoryIntent, InventoryReference } from '../application/explicit-intent.js';
 import { recordedHistoricalAmount } from '../application/historical-correction.js';
+import type { LocationInventory } from '../application/location-inventory.js';
+import { planLocationInventory } from '../application/plan-location-inventory.js';
 import { acceptsClarification, contradictsCatalogProducts, matchesStockReferences, matchingProducts, planRemainingStockActions, planStockActions, positionLabel } from '../application/plan-stock-action.js';
 import type { ClarificationField, PlannedStockResult, ResolvedIntent, StockSnapshot } from '../application/plan-stock-action.js';
 import { checkStockBeforeRepeating } from '../application/request-guidance.js';
@@ -226,7 +228,7 @@ const rejectedMoves = z.array(z.strictObject({
   slot: z.number().int().min(1).max(50), description: z.string().min(1),
 })).max(50).optional();
 const effectSchema = z.discriminatedUnion('type', [
-  z.strictObject({ type: z.literal('REPLY'), answer: z.string().min(1) }),
+  z.strictObject({ type: z.literal('REPLY'), answer: z.string().min(1), clarification: z.literal(true).optional() }),
   z.strictObject({ type: z.literal('REMIND'), current: clarificationBindingSchema, notice: z.string() }),
   z.strictObject({
     type: z.literal('CLARIFY'), current, draft: clarificationDraftSchema, revisions: stockRevisionsSchema, ignoredStatements, rejected: rejectedMoves,
@@ -361,6 +363,24 @@ export class PostgresAssistantMutations implements AssistantMutations {
     const snapshot = await this.reads.snapshot(actor, householdId, client);
     if (!snapshot) throw new RollbackPending('unavailable');
     return snapshot;
+  }
+
+  reconcileLocation(actor: string, householdId: string, sessionId: string, observation: LocationInventory, run: AssistantMutationRun) {
+    return this.execute(actor, householdId, sessionId, run, async ({ client }) => {
+      const current = await readClarification(client, householdId);
+      if (current) return remind(current);
+      const snapshot = await this.reads.snapshot(actor, householdId, client, { history: false });
+      if (!snapshot) throw new RollbackPending('unavailable');
+      const preview = planLocationInventory(observation, snapshot);
+      if (preview.kind === 'CLARIFICATION') return { type: 'REPLY', answer: preview.message, clarification: true };
+      if (!preview.changes.length) return reply(preview.message);
+
+      const pending = await this.pending.draftLocationInventory(client, householdId, observation, preview);
+      return {
+        type: 'STOCK', current: null, mode: 'PREPARE', pending,
+        slots: preview.changes.map((_, index) => index + 1), clarification: null, revisions: pending.expectedVersions,
+      };
+    });
   }
 
   async perform(actor: string, householdId: string, sessionId: string, intents: readonly ExplicitInventoryIntent[], run: AssistantMutationRun) {
@@ -551,7 +571,9 @@ export class PostgresAssistantMutations implements AssistantMutations {
   }
 
   private async applyEffect(scope: Scope, effect: Effect): Promise<EffectResult> {
-    if (effect.type === 'REPLY') return effect.answer;
+    if (effect.type === 'REPLY') return effect.clarification
+      ? { answer: effect.answer, interaction: { type: 'clarification', payload: { message: effect.answer } } }
+      : effect.answer;
     if (effect.type === 'PREFERENCE_PROPOSAL' || effect.type === 'PREFERENCE_DECISION') return this.applyPreference(scope, effect);
     const { client, householdId, assertRun } = scope;
     const current = await readClarification(client, householdId);
@@ -622,6 +644,11 @@ export class PostgresAssistantMutations implements AssistantMutations {
     const pendingId = prepared.actionId;
     const refusal = formatRejectedMoves(rejected);
     if (mode === 'PREPARE') {
+      if (pending.payload.locationInventory) {
+        const preview = pending.payload.locationInventory.preview;
+        const answer = `${preview}\n${confirmationPrompt(pendingId)}`;
+        return confirmationResult(answer, pendingId, preview);
+      }
       const description = pending.payload.descriptions.join(' ; ');
       const notice = [clarification && recordedActions(clarification.progress).trim(), refusal].filter(Boolean).join('\n');
       if (clarification) {

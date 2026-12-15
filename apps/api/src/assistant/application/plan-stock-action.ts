@@ -280,7 +280,11 @@ function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: Return
 }
 
 function stockLocations(snapshot: StockSnapshot) {
-  return snapshot.freezers.flatMap((freezer) => freezer.locations.map(({ id, name }) => ({ id, name, freezer })));
+  return snapshot.freezers.flatMap((freezer) => freezer.locations.map((location) => ({ ...location, freezer })));
+}
+
+export function matchingStockLocations(snapshot: StockSnapshot, reference: InventoryReference) {
+  return candidatesFor(stockLocations(snapshot), reference, ({ name }) => [name]);
 }
 
 function matchesLocation(expected: LocationReference | undefined, current: LocationReference | undefined) {
