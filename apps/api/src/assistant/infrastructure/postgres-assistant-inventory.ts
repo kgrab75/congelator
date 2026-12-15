@@ -43,7 +43,7 @@ export class PostgresAssistantInventory implements AssistantInventory {
     const details = await Promise.all(freezers.map(({ id }) => this.freezers.find(actor, householdId, id)));
     return details.some((detail) => detail === null) ? null : details;
   }
-  async snapshot(actor: string, householdId: string, client?: PoolClient): Promise<StockSnapshot | null> {
+  async snapshot(actor: string, householdId: string, client?: PoolClient, options = { history: true }): Promise<StockSnapshot | null> {
     if (client) {
       const catalog = new Catalog(new PostgresCatalogStore(this.pool).forClient(client, actor));
       const inventory = new Inventory(new PostgresInventoryStore(this.pool).forClient(client, actor));
@@ -51,7 +51,7 @@ export class PostgresAssistantInventory implements AssistantInventory {
       const products = await catalog.list(actor, householdId, '');
       const stock = await inventory.list(actor, householdId);
       const summaries = await freezerStore.list(actor, householdId);
-      const history = await inventory.history(actor, householdId);
+      const history = options.history ? await inventory.history(actor, householdId) : [];
       if (!products || !stock || !summaries || !history) return null;
       const freezers = [];
       for (const { id } of summaries) {
@@ -63,7 +63,7 @@ export class PostgresAssistantInventory implements AssistantInventory {
     }
     const [products, stock, freezers, history] = await Promise.all([
       this.catalog.list(actor, householdId, ''), this.inventory.list(actor, householdId),
-      this.freezerStructure(actor, householdId), this.inventory.history(actor, householdId),
+      this.freezerStructure(actor, householdId), options.history ? this.inventory.history(actor, householdId) : [],
     ]);
     if (!products || !stock || !freezers || !history || freezers.some((freezer) => freezer === null)) return null;
     return { actor, products, stock, freezers: freezers.filter((freezer) => freezer !== null), history };

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { Pool, PoolClient } from 'pg';
@@ -10,9 +10,11 @@ import { PostgresInventoryStore } from '../../inventory/infrastructure/postgres-
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
 import { referenceKind, referenceValue } from '../application/explicit-intent.js';
 import type { InventoryReference } from '../application/explicit-intent.js';
+import type { LocationInventory } from '../application/location-inventory.js';
+import { planLocationInventory } from '../application/plan-location-inventory.js';
 import { matchesStockReferences, matchingProducts, planStockActions, plausibleProducts } from '../application/plan-stock-action.js';
 import type { ExecutableStockPlan, ResolvedIntent } from '../application/plan-stock-action.js';
-import { correctionIntent, encodeIds } from './postgres-assistant-correction-intent.js';
+import { amount as exactQuantity, correctionIntent, encodeIds, reference } from './postgres-assistant-correction-intent.js';
 import { PostgresAssistantInventory } from './postgres-assistant-inventory.js';
 
 const uuid = z.string().uuid();
@@ -49,6 +51,15 @@ const moveSelectionSchema = z.strictObject({ product: stockReferenceSchema, prod
 const correctionSelectionSchema = z.strictObject({ intent: correctionIntent, movementId: uuid.optional() })
   .refine(({ intent, movementId }) => intent.operation !== 'HISTORICAL_CORRECTION' || movementId !== undefined);
 const descriptionsSchema = z.array(z.string().min(1).max(4000)).min(1).max(50);
+const locationInventorySchema = z.strictObject({
+  observation: z.strictObject({
+    location: reference,
+    scope: z.enum(['COMPLETE', 'PARTIAL']),
+    items: z.array(z.strictObject({ product: reference, quantity: exactQuantity.nullable(), positionId: uuid.optional() })).max(50),
+  }),
+  fingerprint: z.string().regex(/^[0-9a-f]{64}$/u),
+  preview: z.string().min(1).max(12000),
+});
 const payloadSchema = z.object({
   actions: z.array(actionSchema).min(1).max(50),
   lotIds: z.array(uuid.nullable()).min(1).max(50),
@@ -57,6 +68,7 @@ const payloadSchema = z.object({
   withdrawalSelections: z.array(withdrawalSelectionSchema.nullable()).min(1).max(50).optional(),
   moveSelections: z.array(moveSelectionSchema.nullable()).min(1).max(50).optional(),
   correctionSelections: z.array(correctionSelectionSchema.nullable()).min(1).max(50).optional(),
+  locationInventory: locationInventorySchema.optional(),
 }).strict().refine(({ actions, withdrawalSelections, moveSelections }) => (!withdrawalSelections || (
   withdrawalSelections.length === actions.length && actions.every((action, index) => (
     isWithdrawal(action) === (withdrawalSelections[index] !== null)
@@ -68,6 +80,8 @@ const payloadSchema = z.object({
     const type = actions[index].type;
     return selector === null || (selector.intent.operation === 'UNDO' ? type === 'UNDO' : type === 'CORRECT');
   })
+)).refine(({ actions, locationInventory, correctionSelections }) => !locationInventory || (
+  !correctionSelections && actions.every((action) => action.type === 'ADD' || action.type === 'CORRECT')
 ));
 export const stockRevisionsSchema = z.record(uuid, z.strictObject({
   version: z.number().int().positive(),
@@ -99,7 +113,11 @@ const completedResultSchema = z.object({
 }).strict();
 export type PendingActionOutcome = z.output<typeof outcomeSchema>;
 type PendingActionSelection = Pick<ResolvedIntent, 'revision'> & Partial<Pick<ResolvedIntent, 'intent' | 'references' | 'movement'>>;
-export type PendingActionPlan = ExecutableStockPlan & { ready: readonly PendingActionSelection[] };
+type LocationInventoryPreview = Extract<ReturnType<typeof planLocationInventory>, { kind: 'PREVIEW' }>;
+export type PendingActionPlan = ExecutableStockPlan & {
+  ready: readonly PendingActionSelection[];
+  locationInventory?: z.output<typeof locationInventorySchema>;
+};
 type PendingActionDraft = z.output<typeof pendingActionDraftSchema>;
 type Action = z.output<typeof actionSchema>;
 type BoundCommand = { index: number; commandId: string; lotId: string | null; action: Action };
@@ -113,6 +131,13 @@ function isWithdrawal(action: Action) {
 }
 
 function isMove(action: Action) { return action.type === 'CHANGE' && action.input.operation === 'MOVE'; }
+
+function locationFingerprint({ path, positions, selectedProducts }: LocationInventoryPreview) {
+  const entries = positions.map(({ positionId, lotId, productId, version, quantity, individualContainer }) => [
+    positionId, lotId, productId, version, quantity.kind, quantity.kind === 'UNKNOWN' ? null : [quantity.unit, quantity.value], individualContainer,
+  ]);
+  return createHash('sha256').update(JSON.stringify([path, entries, selectedProducts])).digest('hex');
+}
 
 function storedReference(reference: InventoryReference) {
   return { kind: referenceKind(reference), value: referenceValue(reference).trim() };
@@ -208,6 +233,17 @@ export class PostgresPendingActions {
     return this.prepareDraft(client, actor, householdId, draft);
   }
 
+  draftLocationInventory(client: PoolClient, householdId: string, observation: LocationInventory, preview: LocationInventoryPreview) {
+    const versions = Object.fromEntries(preview.positions.map(({ lotId, version }) => [lotId, version]));
+    return this.draft(client, householdId, {
+      actions: preview.changes.map(({ action }) => action),
+      lots: Object.keys(versions),
+      versions,
+      ready: preview.changes,
+      locationInventory: { observation, fingerprint: locationFingerprint(preview), preview: preview.message },
+    }, preview.changes.map(({ description }) => description));
+  }
+
   async requireRevisions(client: PoolClient, householdId: string, expected: Record<string, LotRevision>) {
     const current = await this.revisions(client, householdId, {
       lots: Object.keys(expected),
@@ -236,6 +272,7 @@ export class PostgresPendingActions {
         withdrawalSelections,
         moveSelections,
         correctionSelections: corrections.some(Boolean) ? corrections : undefined,
+        locationInventory: plan.locationInventory,
       },
       expectedVersions: expected,
     });
@@ -257,7 +294,23 @@ export class PostgresPendingActions {
     if (!await this.matchesWithdrawalSelections(client, actor, householdId, payload, expectedVersions)) throw new RollbackPending('conflict');
     if (!await this.matchesMoveSelections(client, actor, householdId, payload, expectedVersions)) throw new RollbackPending('conflict');
     if (!await this.matchesCorrectionSelections(client, actor, householdId, payload, expectedVersions)) throw new RollbackPending('conflict');
+    if (!await this.matchesLocationInventory(client, actor, householdId, payload)) throw new RollbackPending('conflict');
     return { ...result, actionId };
+  }
+
+  private async matchesLocationInventory(
+    client: PoolClient, actor: string, householdId: string, { locationInventory, actions, descriptions }: PendingActionDraft['payload'],
+  ) {
+    if (!locationInventory) return true;
+    // The household lifecycle lock also covers stock, catalog and freezer writes.
+    // Comparing the entire scope catches newly inserted positions as well as removed positions.
+    const snapshot = await this.reads.snapshot(actor, householdId, client, { history: false });
+    if (!snapshot) throw new RollbackPending('unavailable');
+    const current = planLocationInventory(locationInventory.observation, snapshot);
+    return current.kind === 'PREVIEW' && locationFingerprint(current) === locationInventory.fingerprint
+      && current.message === locationInventory.preview
+      && isDeepStrictEqual(current.changes.map(({ action }) => action), actions)
+      && isDeepStrictEqual(current.changes.map(({ description }) => description), descriptions);
   }
 
   private async matchesCorrectionSelections(
@@ -378,7 +431,8 @@ export class PostgresPendingActions {
       return { status: 'conflict' as const };
     }
     if (!await this.matchesMoveSelections(client, actor, householdId, parsed.data, claim.expectedVersions)
-      || !await this.matchesCorrectionSelections(client, actor, householdId, parsed.data, claim.expectedVersions)) {
+      || !await this.matchesCorrectionSelections(client, actor, householdId, parsed.data, claim.expectedVersions)
+      || !await this.matchesLocationInventory(client, actor, householdId, parsed.data)) {
       await this.finish(client, householdId, actionId, 'FAILED', { status: 'conflict' });
       return { status: 'conflict' as const };
     }

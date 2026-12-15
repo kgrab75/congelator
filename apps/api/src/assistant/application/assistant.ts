@@ -6,6 +6,8 @@ import { parseClarificationDestination, parseCompletedAdditions } from './comple
 import { parseCompletedConsumption } from './completed-consumption.js';
 import { parseCompletedMove } from './completed-move.js';
 import { parseCompletedCorrection } from './completed-correction.js';
+import { parseLocationInventory } from './location-inventory.js';
+import type { LocationInventory } from './location-inventory.js';
 import { parseExplicitInventoryIntent, parseExplicitInventoryRequest } from './explicit-intent.js';
 import type { ExplicitInventoryIntent, ExplicitInventoryRequest, InventoryReference } from './explicit-intent.js';
 import { BufferedAssistantSession } from './conversations.js';
@@ -60,6 +62,7 @@ export type AssistantClarification = readonly ExplicitInventoryIntent[] | { dest
 
 export interface AssistantMutations {
   resume?(actor: string, householdId: string, sessionId: string, run: AssistantMutationRun): Promise<string>;
+  reconcileLocation?(actor: string, householdId: string, sessionId: string, inventory: LocationInventory, run: AssistantMutationRun): Promise<string>;
   perform(actor: string, householdId: string, sessionId: string, intents: readonly ExplicitInventoryIntent[], run: AssistantMutationRun): Promise<string>;
   propose?(actor: string, householdId: string, sessionId: string, intent: ExplicitInventoryIntent, run: AssistantMutationRun): Promise<string>;
   proposeHabit?(actor: string, householdId: string, sessionId: string, preference: StorageHabitProposal, run: AssistantMutationRun): Promise<string>;
@@ -393,6 +396,7 @@ export class Assistant {
       const completedConsumption = this.mutations && parseCompletedConsumption(message);
       const completedMove = this.mutations && parseCompletedMove(message);
       const completedCorrection = this.mutations && parseCompletedCorrection(message);
+      const locationInventory = this.mutations?.reconcileLocation && parseLocationInventory(message);
       const explicitRequest = parseExplicitInventoryRequest(message);
       const unverifiedMove = (explicitRequest?.kind === 'COMMANDS' && explicitRequest.intents.some(({ operation }) => operation === 'MOVE'))
         || (completedAdditions?.kind === 'COMMANDS' && completedAdditions.intents.some(({ operation }) => operation === 'MOVE'))
@@ -436,11 +440,18 @@ export class Assistant {
         preferenceProposal = true;
         answer = declaredHabit ? await this.mutations.proposeHabit(actor, householdId, sessionId, declaredHabit, mutationRun)
           : 'Indique une habitude de rangement liée à un emplacement du congélateur, en 200 caractères maximum.';
-      } else if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference || completedAdditions || completedConsumption || completedMove || completedCorrection || unverifiedMove)) {
+      } else if (this.mutations && (locationInventory || intents || confirmation || clarification || requestProposal || ambiguousReference || completedAdditions || completedConsumption || completedMove || completedCorrection || unverifiedMove)) {
         if (!sessionId) throw new AssistantUnavailable();
         const run = mutationRun;
         await ensureAccess();
-        if (request === completedCorrection && completedCorrection?.kind === 'CLARIFICATION') {
+        if (locationInventory && this.mutations.reconcileLocation) {
+          if (locationInventory.kind === 'CLARIFICATION') {
+            answer = locationInventory.message;
+            await publish?.([{ type: 'clarification', payload: { message: answer } }]);
+          } else {
+            answer = await this.mutations.reconcileLocation(actor, householdId, sessionId, locationInventory.inventory, run);
+          }
+        } else if (request === completedCorrection && completedCorrection?.kind === 'CLARIFICATION') {
           const questions = {
             current: 'Quel produit observes-tu, quelle quantité reste-t-il et à quel emplacement ?',
             history: 'Quel mouvement veux-tu rectifier ? Précise le produit, la quantité enregistrée et la quantité corrigée.',
