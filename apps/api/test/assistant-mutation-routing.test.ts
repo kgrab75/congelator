@@ -7,6 +7,115 @@ const { parseCompletedAdditions } = await import(new URL('../dist/assistant/appl
 const exact = (value: string, unit = 'portion') => ({ kind: 'EXACT', value, unit });
 const lowerDrawer = 'tiroir du bas';
 const upperDrawer = 'tiroir du haut';
+
+it('asks for the distribution when an addition mentions several containers', () => {
+  expect(parseCompletedAdditions("J'ai congelé quatre portions de bourguignon dans deux boîtes.")).toEqual({
+    kind: 'CLARIFICATION', field: 'distribution',
+  });
+});
+
+it('keeps the food quantity and equal allocation in separately typed boxes', () => {
+  expect(parseCompletedAdditions("J'ai congelé quatre portions de bourguignon dans deux boîtes à parts égales dans le tiroir du bas."))
+    .toMatchObject({ kind: 'COMMANDS', intents: [{ operation: 'ADD', product: 'bourguignon', amount: exact('4'),
+      destination: lowerDrawer, packaging: { type: 'box', containers: [{ value: '2' }, { value: '2' }] },
+    }] });
+});
+
+it.each(['750 g', '0,75 kg'])('reads an explicitly uneven distribution across locations (%s)', (firstAmount) => {
+  expect(parseCompletedAdditions(`J’ai congelé 1 kg de soupe dans deux sachets, un de ${firstAmount} dans le tiroir du haut et un de 250 g dans le tiroir du bas.`))
+    .toMatchObject({ kind: 'COMMANDS', intents: [{ amount: exact('1', 'kg'), packaging: { type: 'bag', containers: [
+      { value: '0.75', destination: upperDrawer }, { value: '0.25', destination: lowerDrawer },
+    ] } }] });
+});
+
+it.each([
+  "J’ai congelé 4 portions de soupe dans 2 boites de 2 portions chacune dans le tiroir du bas.",
+  "Ajoute 4 portions de soupe dans deux boîtes avec deux portions par boîte dans le tiroir du bas.",
+  "J’ai acheté quatre portions de soupe puis j’ai tout rangé dans deux boîtes à parts égales dans le tiroir du bas.",
+])('keeps an explicit distribution through a supported formulation: %s', (message) => {
+  expect(parseCompletedAdditions(message)).toMatchObject({ kind: 'COMMANDS', intents: [
+    { destination: lowerDrawer, packaging: { type: 'box', containers: [{ value: '2' }, { value: '2' }] } },
+  ] });
+});
+
+it.each([
+  "J’ai congelé 5 portions de soupe dans deux boîtes de deux portions chacune dans le tiroir du bas.",
+  "J’ai congelé 1 portion de soupe dans trois boîtes à parts égales dans le tiroir du bas.",
+  "J’ai congelé 4 portions de soupe dans deux boîtes de deux portions dans le tiroir du bas.",
+  "J’ai congelé 4 portions de soupe dans dix-sept boîtes dans le tiroir du bas.",
+])('requires a valid and explicit distribution: %s', (message) => {
+  expect(parseCompletedAdditions(message)).toEqual({ kind: 'CLARIFICATION', field: 'distribution' });
+});
+
+it.each([
+  "Je n’ai pas congelé 4 portions de soupe dans deux boîtes à parts égales dans le tiroir du bas.",
+  "Je vais congeler 4 portions de soupe dans deux boîtes à parts égales dans le tiroir du bas.",
+  "Si je rentre tôt, j’ai congelé 4 portions de soupe dans deux boîtes à parts égales dans le tiroir du bas.",
+  "J’ai congelé 4 portions de soupe dans deux boîtes à parts égales dans le tiroir du bas ?",
+])('does not execute negated, future, hypothetical or interrogative packaging: %s', (message) => {
+  expect(parseCompletedAdditions(message)?.kind).not.toBe('COMMANDS');
+});
+
+it.each(['Demain, ', 'Demain ', ''])('preserves the future scope of a sequence (%s)', (prefix) => {
+  const message = `${prefix}je vais ranger 1 kg de soupe dans le tiroir du haut puis je congèle quatre portions de soupe dans deux boîtes à parts égales dans le tiroir du bas.`;
+  expect(parseCompletedAdditions(message)?.kind).not.toBe('COMMANDS');
+});
+
+it('keeps counted food units in an ordinary list with independently assigned locations', () => {
+  expect(parseCompletedAdditions('J’ai congelé 4 portions de poisson dans le tiroir haut et deux boîtes de soupe dans le tiroir bas.'))
+    .toMatchObject({ kind: 'COMMANDS', intents: [
+      { product: 'poisson', amount: exact('4'), destination: 'tiroir haut' },
+      { product: 'soupe', amount: exact('2', 'box'), destination: 'tiroir bas' },
+    ] });
+});
+
+it('parses an uneven packaged item and a separate item in the same list', () => {
+  expect(parseCompletedAdditions('J’ai congelé 4 portions de soupe dans deux boîtes, une de trois portions dans le tiroir haut et une d’une portion dans le tiroir bas et 500 g de poisson dans le tiroir bas.'))
+    .toMatchObject({ kind: 'COMMANDS', intents: [
+      { product: 'soupe', amount: exact('4'), packaging: { type: 'box', containers: [
+        { value: '3', destination: 'tiroir haut' }, { value: '1', destination: 'tiroir bas' },
+      ] } },
+      { product: 'poisson', amount: exact('500', 'g'), destination: 'tiroir bas' },
+    ] });
+});
+
+it('preserves a named but unresolved packaging destination in a list', () => {
+  expect(parseCompletedAdditions('J’ai congelé quatre portions de soupe dans deux boîtes à parts égales dans le coffre et 500 g de poisson dans le tiroir du bas.'))
+    .toMatchObject({ kind: 'COMMANDS', intents: [
+      { product: 'soupe', destination: '', packaging: { type: 'box' } },
+      { product: 'poisson', destination: lowerDrawer },
+    ] });
+});
+
+it('shares the final destination when earlier packages have no location of their own', () => {
+  expect(parseCompletedAdditions('J’ai congelé quatre portions de soupe dans deux boîtes à parts égales et 500 g de poisson dans le tiroir du bas.'))
+    .toMatchObject({ kind: 'COMMANDS', intents: [
+      { product: 'soupe', destination: lowerDrawer, packaging: { type: 'box' } },
+      { product: 'poisson', destination: lowerDrawer },
+    ] });
+});
+
+it.each([
+  "J'ai congelé quatre portions de soupe dans deux boites dans le tiroir du bas.",
+  "J'ai congelé quatre portions de soupe dans 2 sachets dans le tiroir du bas.",
+  "J'ai congelé quatre portions de soupe dans deux bocaux dans le tiroir du bas.",
+])('does not drop the container declaration: %s', (message) => {
+  expect(parseCompletedAdditions(message)).toEqual({ kind: 'CLARIFICATION', field: 'distribution' });
+});
+
+it('asks about containers without applying stock or calling the provider', async () => {
+  const consult = vi.fn();
+  const perform = vi.fn();
+  const assistant = new Assistant({ consult }, { authorize: async () => true, list: vi.fn() }, undefined, undefined,
+    { perform, confirm: vi.fn(), cancel: vi.fn(), clarify: vi.fn() });
+
+  const answer = await assistant.ask('actor', 'household',
+    "J'ai congelé quatre portions de soupe dans deux boites dans le tiroir du bas.", async () => true, 'session');
+
+  expect(answer).toContain('répartie entre les contenants');
+  expect(perform).not.toHaveBeenCalled();
+  expect(consult).not.toHaveBeenCalled();
+});
 const slots = (product: string, amount: ReturnType<typeof exact> | { kind: 'UNKNOWN' }, destination = lowerDrawer,
   productNameEvidence: 'SUPPORTED' | 'QUOTED' | 'UNVERIFIED' = 'SUPPORTED') => ({
   operation: 'ADD', product, destination, amount, allowPrivateProductCreation: true,

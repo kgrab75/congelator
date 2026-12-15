@@ -1,6 +1,6 @@
 import type { Product } from '../../catalog/application/catalog.js';
 import type { FreezerDetail } from '../../freezers/application/freezers.js';
-import type { HistoryEntry, StockEntry } from '../../inventory/application/inventory.js';
+import type { HistoryEntry, SplitPackaging, StockEntry, StockLocation } from '../../inventory/application/inventory.js';
 import { equalExactStockQuantity } from '../../inventory/domain/stock.js';
 import type { Quantity } from '../../inventory/domain/stock.js';
 import { exactMoveAmount } from './completed-move.js';
@@ -10,9 +10,13 @@ import type { ValidatedStockMutation } from './autonomy-policy.js';
 import { isVerifiedProductName, possiblySameProduct, referenceKind, referenceValue } from './explicit-intent.js';
 import type { ExplicitInventoryIntent, InventoryReference, ProductNameComparison, RelativeAmount } from './explicit-intent.js';
 
+interface PlannedAddition extends StockLocation {
+  quantity: Quantity;
+  packaging?: SplitPackaging & { quantities: string[] };
+}
 export type PlannedStockAction =
-  | { type: 'ADD'; input: { productId: string; freezerId: string; locationId: string; quantity: Quantity } }
-  | { type: 'ADD_PRIVATE_PRODUCT'; input: { productName: string; freezerId: string; locationId: string; quantity: Quantity } }
+  | { type: 'ADD'; input: PlannedAddition & { productId: string } }
+  | { type: 'ADD_PRIVATE_PRODUCT'; input: PlannedAddition & { productName: string } }
   | { type: 'CHANGE'; input: { positionId: string; sourceFreezerId: string; sourceLocationId: string;
     operation: 'MOVE'; freezerId: string; locationId: string } }
   | { type: 'CHANGE'; input: { positionId: string; sourceFreezerId: string; sourceLocationId: string;
@@ -21,19 +25,19 @@ export type PlannedStockAction =
   | { type: 'UNDO'; movementId: string };
 
 export interface StockSnapshot { actor?: string; products: Product[]; freezers: FreezerDetail[]; stock: StockEntry[]; history: HistoryEntry[] }
-export type ClarificationField = 'product' | 'source' | 'destination' | 'movementId' | 'unit' | 'basis' | 'scope' | 'moveAmount' | 'historyConflict';
+export type ClarificationField = 'product' | 'source' | 'packagingSource' | 'destination' | 'containerDestination' | 'movementId' | 'unit' | 'basis' | 'scope' | 'moveAmount' | 'historyConflict';
 interface Issue { field: ClarificationField; choices: readonly string[] }
 const unitIssue: Issue = { field: 'unit', choices: [] };
 export interface SlottedIntent { slot: number; intent: ExplicitInventoryIntent }
-interface LocationReference { freezerId: string; locationId: string }
-interface PositionReference extends LocationReference { positionId: string; lotId: string; version: number }
+interface PositionReference extends StockLocation { positionId: string; lotId: string; version: number }
 export interface StockReferences {
   productId?: string;
   absentProductName?: string;
-  sourceLocation?: LocationReference;
+  sourceLocation?: StockLocation;
   source?: PositionReference;
   correctionCandidates?: PositionReference[];
-  destination?: LocationReference;
+  destination?: StockLocation;
+  containerDestinations?: (StockLocation | null)[];
 }
 interface RemainingIntent extends SlottedIntent { issue?: Issue; binding?: ResolvedIntent; references?: StockReferences }
 export interface ResolvedIntent extends SlottedIntent {
@@ -101,7 +105,7 @@ export function positionLabel(position: StockEntry) {
   return position.locationPath?.map(({ name, ordinal }) => ordinal === null ? name : `${name} (n° ${ordinal})`).join(' › ');
 }
 
-function locationReference(location: { id: string; freezer: { id: string } } | null): LocationReference | undefined {
+function locationReference(location: { id: string; freezer: { id: string } } | null): StockLocation | undefined {
   return location ? { freezerId: location.freezer.id, locationId: location.id } : undefined;
 }
 
@@ -184,6 +188,12 @@ function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: Return
   const destination = locationReference(target);
   const possibleTargets = targetText === '' ? locations : targets;
   const destinationIssue = { field: 'destination' as const, choices: possibleTargets.map(({ name, freezer, id }) => `${freezer.name} › ${name} (${id})`) };
+  const packageTargets = intent.operation === 'ADD' ? intent.packaging?.containers.map(({ destination: individual }) => {
+    const candidates = individual === undefined ? possibleTargets
+      : individual ? candidatesFor(locations, individual, ({ name }) => [name]) : locations;
+    return { candidates, location: individual === undefined ? destination : individual ? locationReference(unique(candidates)) : undefined };
+  }) : undefined;
+  const containerDestinations = packageTargets?.map(({ location }) => location ?? null);
   const sourceText = 'source' in intent ? intent.source : undefined;
   const { locations: sources, position: identified } = sourceCandidates(snapshot, locations, sourceText);
   const sharedId = identified !== undefined && sources.length > 0;
@@ -196,9 +206,9 @@ function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: Return
   const newName = canCreate && possibleProducts.length === 0
     && referenceKind(intent.product) === 'NAME' ? referenceValue(intent.product).trim() : undefined;
   const productIssue = { field: 'product' as const, choices: possibleProducts.map(({ id, name }) => `${name} (${id})`) };
-  const otherReferences = { destination, sourceLocation, source: sourceReference(sharedId ? undefined : identified), absentProductName: newName };
+  const otherReferences = { destination, containerDestinations, sourceLocation, source: sourceReference(sharedId ? undefined : identified), absentProductName: newName };
 
-  const references = { productId: product?.id, destination, absentProductName: newName };
+  const references = { productId: product?.id, destination, containerDestinations, absentProductName: newName };
   if (intent.operation === 'ADD') {
     const addition = product ? { kind: 'existing' as const, productId: product.id }
       : newName && isVerifiedProductName(intent.productNameEvidence) ? { kind: 'new' as const, productName: newName } : null;
@@ -207,8 +217,17 @@ function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: Return
     const productKey = addition.kind === 'existing' ? addition.productId : `name:${normalized(addition.productName)}`;
     const selected = { ...slot, references };
     if (intent.amount.kind === 'MISSING_UNIT') return { ...selected, productKeys: [productKey], issue: unitIssue };
-    if (!target) return { ...selected, productKeys: [productKey], issue: destinationIssue };
-    const input = { freezerId: target.freezer.id, locationId: target.id, quantity: intent.amount };
+    const destinations = containerDestinations?.filter((location) => location !== null);
+    if (intent.packaging && destinations?.length !== intent.packaging.containers.length) {
+      const choices = [...new Set(packageTargets?.flatMap(({ location, candidates }) =>
+        location ? [] : candidates.map(({ name, freezer, id }) => `${freezer.name} › ${name} (${id})`)))];
+      return { ...selected, productKeys: [productKey], issue: { field: 'containerDestination', choices } };
+    }
+    const anchor = destinations?.[0] ?? destination;
+    if (!anchor) return { ...selected, productKeys: [productKey], issue: destinationIssue };
+    const input = { ...anchor, quantity: intent.amount, ...(intent.packaging && destinations && { packaging: {
+      type: intent.packaging.type, destinations, quantities: intent.packaging.containers.map(({ value }) => value),
+    } }) };
     return { ...selected, productKey, policy: { operation: 'ADD', lotIds: [`new:${slot.slot}`] },
       action: addition.kind === 'existing' ? { type: 'ADD', input: { ...input, productId: addition.productId } }
         : { type: 'ADD_PRIVATE_PRODUCT', input: { ...input, productName: addition.productName } } };
@@ -287,7 +306,7 @@ export function matchingStockLocations(snapshot: StockSnapshot, reference: Inven
   return candidatesFor(stockLocations(snapshot), reference, ({ name }) => [name]);
 }
 
-function matchesLocation(expected: LocationReference | undefined, current: LocationReference | undefined) {
+function matchesLocation(expected: StockLocation | undefined, current: StockLocation | undefined) {
   return expected === undefined || (expected.freezerId === current?.freezerId && expected.locationId === current.locationId);
 }
 
@@ -303,6 +322,8 @@ export function matchesStockReferences(expected: StockReferences, intent: Explic
     ?? (fallback && !fallback.position ? locationReference(unique(fallback.locations)) : undefined);
   return (expected.productId === undefined || expected.productId === current.productId)
     && matchesLocation(expected.destination, current.destination)
+    && (!expected.containerDestinations || expected.containerDestinations.every((location, index) =>
+      matchesLocation(location ?? undefined, current.containerDestinations?.[index] ?? undefined)))
     && matchesLocation(expected.sourceLocation, sourceLocation)
     && (!source || matchesPosition(source, current.source))
     && (!expected.correctionCandidates || !current.source || expected.correctionCandidates.some((candidate) => matchesPosition(candidate, current.source)));
@@ -328,6 +349,13 @@ export function acceptsClarification(original: ExplicitInventoryIntent, field: C
   }
   if (original.operation === 'CONSUME' && answer.operation === 'CONSUME'
     && original.requiresIndividualContainer !== answer.requiresIndividualContainer) return false;
+  if (original.operation === 'ADD' && answer.operation === 'ADD') {
+    const before = original.packaging;
+    const after = answer.packaging;
+    if (before?.type !== after?.type || before?.containers.length !== after?.containers.length) return false;
+    if (before && after && before.containers.some(({ value, destination }, index) => value !== after.containers[index].value
+      || (field !== 'containerDestination' && !sameReference(destination, after.containers[index].destination)))) return false;
+  }
   if (original.operation === 'HISTORICAL_CORRECTION' && answer.operation === 'HISTORICAL_CORRECTION'
     && (original.movementOperation !== answer.movementOperation || original.ownMovement !== answer.ownMovement
       || (original.recorded === undefined || answer.recorded === undefined ? original.recorded !== answer.recorded : !equalExactStockQuantity(original.recorded, answer.recorded))
@@ -344,7 +372,8 @@ export function acceptsClarification(original: ExplicitInventoryIntent, field: C
     const after = (answer as Partial<Record<typeof key, InventoryReference>>)[key];
     return sameReference(before, after);
   };
-  if (fields.some((key) => key !== field && !unchanged(key))) return false;
+  const clarifiedReference = field === 'packagingSource' ? 'source' : field;
+  if (fields.some((key) => key !== clarifiedReference && !(field === 'containerDestination' && key === 'destination') && !unchanged(key))) return false;
   if (!('amount' in original) || !('amount' in answer)) return field !== 'unit';
   if (field === 'basis') {
     return original.amount?.kind === 'MISSING_BASIS' && answer.amount?.kind === 'FRACTION'
@@ -398,6 +427,13 @@ function undoMayChangeSource(undo: PlannedStockAction, move: PlannedStockAction,
   ));
 }
 
+function packagingMayChangeSource(addition: PlannedStockAction, source: ReturnType<typeof sourceCandidates>, positionId: string) {
+  if ((addition.type !== 'ADD' && addition.type !== 'ADD_PRIVATE_PRODUCT') || !addition.input.packaging) return false;
+  if (source.position?.positionId === positionId && source.locations.length === 0) return false;
+  return addition.input.packaging.destinations.some(({ freezerId, locationId }) =>
+    source.locations.some(({ freezer, id }) => freezer.id === freezerId && id === locationId));
+}
+
 function competesWithPrivateCreation(candidate: ResolvedIntent, unresolved: UnresolvedIntent) {
   const { action } = candidate;
   const otherName = unresolved.references?.absentProductName;
@@ -423,18 +459,22 @@ export function planRemainingStockActions(
   const newProducts = resolved.flatMap(({ references }) => references?.absentProductName === undefined ? [] : [references.absentProductName]);
   const candidates = resolved.map((candidate): ResolvedIntent | UnresolvedIntent => {
     if ('issue' in candidate) return candidate;
-    const action = candidate.action;
-    const explicitlySelectedPosition = candidate.intent.operation === 'MOVE'
-      && referenceKind(candidate.intent.source) === 'ID' && action.type === 'CHANGE'
-      && referenceValue(candidate.intent.source).toLowerCase() === action.input.positionId.toLowerCase();
-    if (action.type === 'CHANGE' && action.input.operation === 'MOVE'
-      && selections.some((other) => other.slot < candidate.slot && other.productKey === candidate.productKey
-        && ((!explicitlySelectedPosition && undoMayChangeSource(other.action, action, snapshot)) || ((other.action.type === 'ADD' || other.action.type === 'ADD_PRIVATE_PRODUCT')
-          && other.action.input.freezerId === action.input.sourceFreezerId
-          && other.action.input.locationId === action.input.sourceLocationId)))) {
-      return { slot: candidate.slot, intent: candidate.intent, productKeys: [candidate.productKey],
-        issue: { field: 'source', choices: [] }, references: { productId: candidate.references?.productId,
-          destination: candidate.references?.destination } };
+    const { action, intent } = candidate;
+    if (action.type === 'CHANGE' || action.type === 'CORRECT') {
+      const priorActions = selections.filter((other) => other.slot < candidate.slot && other.productKey === candidate.productKey);
+      const source = sourceCandidates(snapshot, locations, 'source' in intent ? intent.source : undefined);
+      const packagingSource = priorActions.some((other) => packagingMayChangeSource(other.action, source, action.input.positionId));
+      const explicitlySelectedPosition = intent.operation === 'MOVE' && referenceKind(intent.source) === 'ID'
+        && referenceValue(intent.source).toLowerCase() === action.input.positionId.toLowerCase();
+      const moveSourceChanged = action.type === 'CHANGE' && action.input.operation === 'MOVE' && priorActions.some(({ action: other }) =>
+        (!explicitlySelectedPosition && undoMayChangeSource(other, action, snapshot))
+        || ((other.type === 'ADD' || other.type === 'ADD_PRIVATE_PRODUCT') && !other.input.packaging
+          && other.input.freezerId === action.input.sourceFreezerId && other.input.locationId === action.input.sourceLocationId));
+      if (packagingSource || moveSourceChanged) {
+        return { slot: candidate.slot, intent, productKeys: [candidate.productKey],
+          issue: { field: packagingSource ? 'packagingSource' : 'source', choices: [] },
+          references: { productId: candidate.references?.productId, destination: candidate.references?.destination } };
+      }
     }
     if (candidate.action.type === 'ADD_PRIVATE_PRODUCT') {
       const { productName } = candidate.action.input;

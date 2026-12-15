@@ -472,6 +472,8 @@ export class Assistant {
             product: 'Quel est le nom exact du produit ? Reformule le récit complet avec son nom entre guillemets français (« … »).',
             quantity: 'Quelle quantité as-tu finalement rangée, et dans quelle unité ?',
             destination: 'Dans quel emplacement les as-tu rangés ? Reformule le récit complet avec son nom entre guillemets français (« … ») ou son identifiant.',
+            distribution: 'Comment la quantité est-elle répartie entre les contenants ? Indique des parts égales ou la quantité dans chaque contenant, avec le récit complet. Tu peux aussi utiliser l’inventaire manuel.',
+            unknownPackaging: 'Quelle quantité de produit as-tu rangée dans les contenants ? Pour déclarer une quantité inconnue, indique le produit et l’emplacement sans demander de suivi des contenants.',
             details: 'Quels produits as-tu déjà rangés ? Indique leur quantité et leur emplacement. Tu peux aussi utiliser l’onglet Inventaire.',
           };
           answer = questions[completedAdditions.field];

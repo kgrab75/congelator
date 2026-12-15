@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { lockActiveSession } from '../../auth/infrastructure/active-session.js';
+import type { ContainerType } from '../../inventory/domain/stock.js';
 import { AssistantUnavailable } from '../application/assistant.js';
 import type { AssistantClarification, AssistantMutationRun, AssistantMutations } from '../application/assistant.js';
 import type { AssistantInteraction } from '../application/run-events.js';
@@ -26,7 +27,9 @@ const conflict = `Un conflit a empêché le traitement. La modification demandé
 const awaitingClarification = 'En attente de précision.';
 const questionLabels: Record<ClarificationField, string> = {
   source: 'Quel emplacement ou quelle position désignes-tu ?',
+  packagingSource: 'Quel lot ou contenant est concerné ? Indique son emplacement exact ou son identifiant s’il est déjà dans l’inventaire. Si l’action concerne un nouveau contenant, abandonne les actions restantes, enregistre l’ajout seul, puis désigne le contenant utilisé.',
   destination: 'Vers quel emplacement ?',
+  containerDestination: 'Dans quels emplacements les contenants sont-ils rangés ? Indique chaque emplacement exact ou son identifiant.',
   product: 'Quel produit désignes-tu ?',
   movementId: 'Quel mouvement de l’historique veux-tu annuler ?',
   unit: 'Quelle unité pour cette quantité ?',
@@ -51,6 +54,27 @@ function referenceLabel(reference: InventoryReference) {
   return reference.kind === 'NAME' ? `« ${reference.value} »` : reference.value;
 }
 
+const containerLabels: Record<ContainerType, [string, string]> = {
+  box: ['boîte', 'boîtes'], bag: ['sachet', 'sachets'], jar: ['bocal', 'bocaux'], packet: ['paquet', 'paquets'],
+  container: ['contenant', 'contenants'], tray: ['barquette', 'barquettes'], pot: ['pot', 'pots'],
+};
+
+function describePackaging(intent: Extract<ExplicitInventoryIntent, { operation: 'ADD' }>) {
+  if (!intent.packaging) return '';
+  const { type, containers } = intent.packaging;
+  const allocations = new Map<string, number>();
+  const unit = 'unit' in intent.amount ? intent.amount.unit : '';
+  const estimate = intent.amount.kind === 'ESTIMATED' ? 'environ ' : '';
+  for (const { value, destination = intent.destination } of containers) {
+    const allocation = `${estimate}${value} ${unit}${destination ? ` dans ${referenceLabel(destination)}` : ''}`.trim();
+    allocations.set(allocation, (allocations.get(allocation) ?? 0) + 1);
+  }
+  const details = [...allocations].map(([allocation, count]) => `${count} × ${allocation}`).join(', ');
+  const count = containers.length;
+  const displayed = details.length > 2000 ? `${details.slice(0, 1999)}…` : details;
+  return ` dans ${count} ${containerLabels[type][count === 1 ? 0 : 1]} (${displayed})`;
+}
+
 function describeIntent(intent: ExplicitInventoryIntent) {
   const product = 'product' in intent ? referenceLabel(intent.product) : undefined;
   const source = 'source' in intent && intent.source ? referenceLabel(intent.source) : undefined;
@@ -59,7 +83,7 @@ function describeIntent(intent: ExplicitInventoryIntent) {
     case 'UNDO': return intent.movementId ? `annuler le mouvement ${intent.movementId}`
       : intent.selection ? `annuler un mouvement de ${referenceLabel(intent.selection.product)}` : 'annuler une opération';
     case 'MOVE': return `déplacer ${intent.unverifiedAmount ? `${intent.unverifiedAmount} de ` : ''}${product} de ${source} vers ${destination}`;
-    case 'ADD': return `ajouter ${product}${destination ? ` dans ${destination}` : ''} (${amountLabel(intent.amount)})`;
+    case 'ADD': return `ajouter ${product}${intent.packaging ? describePackaging(intent) : destination ? ` dans ${destination}` : ''} (${amountLabel(intent.amount)})`;
     case 'CORRECT': return `corriger ${product} (${amountLabel(intent.amount)})${source ? ` dans ${source}` : ''}`;
     case 'HISTORICAL_CORRECTION': return intent.recorded
       ? `rectifier ${product} de ${amountLabel(intent.recorded)} à ${amountLabel(intent.replacement)}`
@@ -74,7 +98,9 @@ function describeReady({ action, intent, movement }: ResolvedIntent, snapshot: S
   if (action.type === 'UNDO' && movement) {
     const name = snapshot.products.find(({ id }) => id === movement.productId)?.name ?? 'Produit indisponible';
     const restored = describeMovementState(movement.before, snapshot);
-    const outcome = movement.children.length ? `regrouper ${movement.children.length} contenants et rétablir ${restored}`
+    const outcome = movement.children.length ? movement.operation === 'ADD'
+      ? `retirer les ${movement.children.length} contenants de cet ajout`
+      : `regrouper ${movement.children.length} contenants et rétablir ${restored}`
       : `${describeMovementState(movement.after, snapshot)} → ${restored}`;
     return `annuler le mouvement ${movement.id} de ${name} (${movement.occurredAt}) : ${outcome}`;
   }
@@ -520,9 +546,15 @@ export class PostgresAssistantMutations implements AssistantMutations {
     const remaining = plan.remaining.map(({ slot, intent, issue, binding, references }): ClarificationProgress['remaining'][number] => {
       const prior = previous.find((entry) => entry.slot === slot);
       const existing = prior?.binding;
-      if (existing) return { slot, intent, binding: existing };
+      // Resolving an earlier packaged addition can introduce other positions
+      // into a source selection that was unique when its binding was saved.
+      if (existing && issue?.field !== 'packagingSource') return { slot, intent, binding: existing };
       if (!binding) {
         const retained = { ...references, ...prior?.references };
+        if (references?.containerDestinations) {
+          retained.containerDestinations = references.containerDestinations.map((location, index) =>
+            prior?.references?.containerDestinations?.[index] ?? location);
+        }
         if (references?.absentProductName !== undefined) retained.absentProductName = references.absentProductName;
         else delete retained.absentProductName;
         // A unit answer preserves the named location. If that location does

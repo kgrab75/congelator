@@ -126,7 +126,8 @@ export class PostgresInventoryStore implements InventoryStore {
           'freezerId', position.freezer_id, 'locationId', position.location_id, 'locationPath', location.path,
           'quantity', CASE WHEN position.quantity_kind = 'UNKNOWN' THEN jsonb_build_object('kind', 'UNKNOWN')
             ELSE jsonb_build_object('kind', position.quantity_kind, 'value', trim_scale(position.quantity_value)::text, 'unit', position.unit) END
-          )) || jsonb_strip_nulls(jsonb_build_object('equivalence', coalesce(position_rule.rule, product_rule.rule)))
+          ) || jsonb_strip_nulls(jsonb_build_object('containerType', container.type)))
+          || jsonb_strip_nulls(jsonb_build_object('equivalence', coalesce(position_rule.rule, product_rule.rule)))
           ORDER BY lot.id, position.id), '[]'::jsonb)
           FROM app.stock_lot lot JOIN app.stock_position position
             ON position.household_id = lot.household_id AND position.lot_id = lot.id
@@ -136,6 +137,8 @@ export class PostgresInventoryStore implements InventoryStore {
             AND position_rule.position_id = position.id
           LEFT JOIN app.stock_equivalence product_rule ON product_rule.household_id = lot.household_id
             AND product_rule.product_id = lot.product_id
+          LEFT JOIN app.stock_container_type container ON (container.household_id, container.lot_id, container.position_id)
+            = (position.household_id, position.lot_id, position.id)
           WHERE lot.household_id = $1) AS stock
         WHERE EXISTS (SELECT 1 FROM app.membership WHERE household_id = $1 AND user_id = $2)
       `, [householdId, actor]);

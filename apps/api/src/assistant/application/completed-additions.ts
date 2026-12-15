@@ -1,11 +1,13 @@
+import { containerQuantities, maximumSplitContainers } from '../../inventory/domain/stock.js';
+import type { ContainerType, KnownQuantity } from '../../inventory/domain/stock.js';
 import { bareLocation, commonFoodNames, parseAmount, parseExplicitInventoryRequest, possiblySameProduct, referenceId } from './explicit-intent.js';
-import type { ExplicitInventoryIntent, InventoryReference } from './explicit-intent.js';
+import type { ExplicitInventoryIntent, InventoryReference, Packaging } from './explicit-intent.js';
 
 type Addition = Extract<ExplicitInventoryIntent, { operation: 'ADD' }>;
 
 export type CompletedAdditions =
   | { kind: 'COMMANDS'; intents: ExplicitInventoryIntent[]; ignoredStatements: boolean; negatedProducts?: InventoryReference[] }
-  | { kind: 'CLARIFICATION'; field: 'product' | 'quantity' | 'destination' | 'details' };
+  | { kind: 'CLARIFICATION'; field: 'product' | 'quantity' | 'destination' | 'distribution' | 'unknownPackaging' | 'details' };
 
 const purchase = /^(?:je viens (?:d'acheter|de prendre|de rapporter)|j'ai (?:acheté|pris|rapporté)) /u;
 const placed = '(?:rangé|mis|placé|congelé|entreposé)';
@@ -57,7 +59,7 @@ const commonIngredients = new Set<string>([
   'riz', 'saumon', 'sel', 'sucre', 'thon', 'thym', 'tomate', 'tomates', 'vanille', 'veau', 'vinaigre',
 ]);
 const foldFoodWord = (word: string) => word.normalize('NFD').replace(/\p{M}/gu, '');
-const foodHead = [...new Set([...commonFoodNames, ...commonIngredients, 'bouillon', 'compote', 'crumble', 'currys', 'flan',
+const foodHead = [...new Set([...commonFoodNames, ...commonIngredients, 'bourguignon', 'bouillon', 'compote', 'crumble', 'currys', 'flan',
   'gratin', 'lasagne', 'lasagnes', 'potage', 'purée', 'quiche', 'ragoût', 'sauce', 'sauces', 'sorbet', 'tarte', 'tartes', 'velouté',
 ].map(foldFoodWord))].join('|');
 const portionShape = '(?:filets?|morceau[x]?|rouleau[x]?)';
@@ -74,11 +76,48 @@ const digits = '(?:0|[1-9][0-9]{0,11})(?:[.,][0-9]{1,6})?';
 const dictatedNumbers = new Map([['deux', '2'], ['trois', '3'], ['quatre', '4'], ['cinq', '5'], ['six', '6'],
   ['sept', '7'], ['huit', '8'], ['neuf', '9'], ['dix', '10']]);
 const number = `(?:${digits}|un|une|${[...dictatedNumbers.keys()].join('|')})`;
+const containerNames = new Map<string, ContainerType>([
+  ['boîte', 'box'], ['boîtes', 'box'], ['boite', 'box'], ['boites', 'box'], ['sachet', 'bag'], ['sachets', 'bag'],
+  ['bocal', 'jar'], ['bocaux', 'jar'], ['paquet', 'packet'], ['paquets', 'packet'],
+  ['contenant', 'container'], ['contenants', 'container'], ['barquette', 'tray'], ['barquettes', 'tray'], ['pot', 'pot'], ['pots', 'pot'],
+]);
+const containerName = [...containerNames.keys()].join('|');
+const containerDeclaration = new RegExp(`^(?<food>.+?) dans (?<count>${number}) (?<type>${containerName})(?<details>$|[ ,:].*)$`, 'u');
+const uncertainContainers = new RegExp(` dans (?:(?!(?:et|ou|mais|puis) )[\\p{L}\\p{Nd}.,-]+ ){0,5}(?:${containerName})(?=$|[ ,:])`, 'u');
+const immediatePackagedAddition = /^(?:ajoute|je congèle) /u;
 const measurement = `(?<value>${number}) *(?<unit>[\\p{L}]+)?`;
 const measuredItem = new RegExp(`^(?<estimate>environ |à peu près )?${measurement} (?:de |d')(?<product>.+)$`, 'u');
 const correction = new RegExp(`^${number} *[\\p{L}]+ *,? *(?:pardon|non pardon|je veux dire) +(?=${number})`, 'u');
 const itemSeparator = new RegExp(`(?:(?<![0-9]), *|, +| et )(?=(?:(?:environ|à peu près) )?${number} *(?:[\\p{L}]+ )?(?:de |d')|(?:j'ai )?(?:rangé|mis|placé|congelé|entreposé|consommé|mangé|utilisé) )`, 'u');
 const unknownQuantityTail = /, *(?:mais )?je ne sais (?:plus|pas) combien$/u;
+const equalDistribution = /^(?:(?:réparti(?:e?s)? )?à parts égales|également réparti(?:e?s)?|réparti(?:e?s)? également|en parts égales)(?=$|[ ,:])/u;
+const partAmount = `(?<value>${number}) *(?<unit>[\\p{L}]+)`;
+const amountPerContainer = new RegExp(`^(?:de |avec )?${partAmount} (?:chacun(?:e)?|par (?<type>${containerName}))(?=$|[ ,:])`, 'u');
+const containerGroup = new RegExp(`^(?:(?<count>${number})(?: (?<type>${containerName}))?|(?<other>l'autre))(?: (?:de |d')${partAmount})?(?: dans (?<destination>.+))?$`, 'u');
+const portionInContainer = new RegExp(`^(?:${number}(?: (?:${containerName}))?|l'autre) (?:de |d')${partAmount}(?=$|[ ,])`, 'u');
+
+function numberValue(value: string) {
+  return value === 'un' || value === 'une' ? '1' : dictatedNumbers.get(value) ?? value;
+}
+
+function containerCount(value: string) {
+  const parsed = Number(numberValue(value));
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= maximumSplitContainers ? parsed : null;
+}
+
+function splitAdditionItems(detail: string) {
+  const parts: string[] = [];
+  let start = 0;
+  for (const boundary of detail.matchAll(new RegExp(itemSeparator, 'gu'))) {
+    const end = boundary.index + boundary[0].length;
+    const currentItem = detail.slice(start, boundary.index);
+    if (containerDeclaration.test(currentItem) && portionInContainer.test(detail.slice(end))) continue;
+    parts.push(currentItem);
+    start = end;
+  }
+  parts.push(detail.slice(start));
+  return parts;
+}
 
 export function readReference(text: string, literals: Map<string, string>, field: 'product' | 'location'): InventoryReference | null {
   const literal = literals.get(text);
@@ -128,7 +167,7 @@ export function readItem(text: string, literals: Map<string, string>, consuming:
   const groups = measuredItem.exec(item.replace(correction, ''))?.groups;
   if (groups) {
     const product = readReference(groups.product, literals, 'product');
-    const value = dictatedNumbers.get(groups.value) ?? groups.value;
+    const value = numberValue(groups.value);
     const amount = parseAmount({ ...groups, value }, true);
     if (!product) return { clarification: 'product' as const };
     if (!amount || (groups.estimate && amount.kind === 'MISSING_UNIT')) return { clarification: 'quantity' as const };
@@ -139,6 +178,73 @@ export function readItem(text: string, literals: Map<string, string>, consuming:
   const product = name && readReference(name, literals, 'product');
   if (name && product) return { product, location, evidence: nameEvidence(name, literals), amount: { kind: 'UNKNOWN' as const } };
   return name ? { clarification: 'product' as const } : null;
+}
+
+function containerAmount(value: string, unit: string): KnownQuantity | null {
+  const parsed = parseAmount({ value: numberValue(value), unit }, true);
+  return parsed?.kind === 'EXACT' ? parsed : null;
+}
+
+function readContainerGroups(details: string, count: number, type: ContainerType, literals: Map<string, string>) {
+  const groups: { destination?: InventoryReference; amount?: KnownQuantity }[] = [];
+  for (const phrase of details.split(/,(?![0-9]) *(?:et )?| et /u)) {
+    const part = containerGroup.exec(phrase)?.groups;
+    if (!part || (part.type && containerNames.get(part.type) !== type)) return null;
+    const copies = part.other ? (groups.length === count - 1 ? 1 : null) : containerCount(part.count);
+    if (copies === null || groups.length + copies > count) return null;
+    const destination = part.destination ? readLocation(part.destination, literals, true) : undefined;
+    const amount = part.value ? containerAmount(part.value, part.unit) : undefined;
+    if (destination === null || amount === null) return null;
+    for (let index = 0; index < copies; index += 1) groups.push({ destination, amount });
+  }
+  return groups.length === count ? groups : null;
+}
+
+function readPackaging(
+  declaration: Record<string, string>, sharedDestination: InventoryReference | null, literals: Map<string, string>, completed: boolean,
+): { intent: Addition; mentionedDestination: boolean } | Extract<CompletedAdditions, { kind: 'CLARIFICATION' }> {
+  const food = readItem(declaration.food, literals, false);
+  if (!food || food.clarification || food.location !== undefined) return { kind: 'CLARIFICATION', field: food?.clarification ?? 'product' };
+  if (food.amount.kind === 'UNKNOWN') return { kind: 'CLARIFICATION', field: 'unknownPackaging' };
+  if (food.amount.kind === 'MISSING_UNIT') return { kind: 'CLARIFICATION', field: 'quantity' };
+
+  const distribution = { kind: 'CLARIFICATION', field: 'distribution' } as const;
+  const count = containerCount(declaration.count);
+  const type = containerNames.get(declaration.type);
+  if (count === null || !type) return distribution;
+  const details = declaration.details.trim();
+  const equal = equalDistribution.exec(details);
+  const explicitEach = amountPerContainer.exec(details);
+  if (explicitEach?.groups?.type && containerNames.get(explicitEach.groups.type) !== type) return distribution;
+  const tail = details.slice((equal ?? explicitEach)?.[0].length ?? 0).trim().replace(/^[,:] */u, '');
+  const shared = /^dans (.+)$/u.exec(tail);
+  const destination = shared ? readLocation(shared[1], literals, true) : sharedDestination ?? '';
+  if (destination === null || (shared && sharedDestination !== null)) return { kind: 'CLARIFICATION', field: 'destination' };
+
+  const groups = tail && !shared ? readContainerGroups(tail, count, type, literals) : [];
+  if (!groups) return distribution;
+  if (sharedDestination !== null && groups.some(({ destination }) => destination !== undefined)) {
+    return { kind: 'CLARIFICATION', field: 'destination' };
+  }
+  const eachAmount = explicitEach?.groups && containerAmount(explicitEach.groups.value, explicitEach.groups.unit);
+  let values: string[] | null = null;
+  if (eachAmount && !groups.some(({ amount }) => amount)) {
+    values = containerQuantities(food.amount, { kind: 'EXPLICIT', amounts: Array.from({ length: count }, () => eachAmount) });
+  } else if (!explicitEach && !equal && groups.length && groups.every(({ amount }) => amount !== undefined)) {
+    values = containerQuantities(food.amount, { kind: 'EXPLICIT', amounts: groups.flatMap(({ amount }) => amount ? [amount] : []) });
+  } else if (!explicitEach && (equal || count === 1) && !groups.some(({ amount }) => amount)) {
+    values = containerQuantities(food.amount, { kind: 'EQUAL', count });
+  }
+  if (!values) return distribution;
+  const packaging: Packaging = { type, containers: values.map((value, index) => {
+    const location = groups[index]?.destination;
+    return { value, ...(location !== undefined && { destination: location }) };
+  }) };
+  return {
+    intent: { operation: 'ADD', product: food.product, amount: food.amount, destination, packaging,
+      ...(completed && { allowPrivateProductCreation: true, productNameEvidence: food.evidence }) },
+    mentionedDestination: shared !== null || sharedDestination !== null || groups.some((group) => group.destination !== undefined),
+  };
 }
 
 export function parseClarificationDestination(text: string): InventoryReference | null {
@@ -163,9 +269,14 @@ export function parseCompletedAdditions(message: string): CompletedAdditions | n
     }).replace(/\p{Zs}+/gu, ' ').trim().replace(shoppingIntro, '');
   const statements = text.split(statementSeparator)
     .map((statement) => statement.trim().replace(/[.!]$/u, '').trimEnd().replace(pastTimePrefix, ''));
-  if (!statements.some((statement) => purchase.test(statement) || placement.test(statement))) return null;
+  const packagedRequest = (statement: string) => immediatePackagedAddition.test(statement) && uncertainContainers.test(statement);
+  if (!statements.some((statement) => purchase.test(statement) || placement.test(statement) || packagedRequest(statement))) return null;
   const clarify: CompletedAdditions = { kind: 'CLARIFICATION', field: 'details' };
-  if (/[?«»]/u.test(text) || simulatedOrQuoted.test(text)) return clarify;
+  // An immediate imperative or present tense cannot establish its own time
+  // when a preceding clause may still govern it (for example after « puis »).
+  if (/[?«»]/u.test(text) || simulatedOrQuoted.test(text) || (statements.length > 1 && statements.some(packagedRequest))) {
+    return clarify;
+  }
 
   const intents: ExplicitInventoryIntent[] = [];
   const negatedProducts: InventoryReference[] = [];
@@ -203,22 +314,28 @@ export function parseCompletedAdditions(message: string): CompletedAdditions | n
       continue;
     }
     const stored = placement.exec(statement);
+    const immediate = packagedRequest(statement) ? immediatePackagedAddition.exec(statement) : null;
     if (purchased !== undefined && !shared) return clarify;
-    if (!stored && !shared) {
+    if (!stored && !shared && !immediate) {
       const explicit = parseExplicitInventoryRequest(statement.replace(/\uE000[0-9]+\uE001/gu, (token) => `«${literals.get(token)}»`));
       if (explicit?.kind !== 'COMMANDS') return clarify;
       intents.push(...explicit.intents);
       continue;
     }
     if (shared && purchased === undefined) return clarify;
-    const detail = purchased ?? statement.slice(stored?.[0].length);
+    const detail = purchased ?? statement.slice((stored ?? immediate)?.[0].length);
     const unknownQuantity = unknownQuantityTail.test(detail);
     const sharedDestination = shared && /^dans (.+)$/u.exec(shared[1]);
-    const destination = sharedDestination ? readLocation(sharedDestination[1], literals, true) : null;
-    if (shared && destination === null) return { kind: 'CLARIFICATION', field: 'destination' };
+    const packagedStorage = shared && uncertainContainers.test(' ' + shared[1]);
+    const destination = sharedDestination && !packagedStorage ? readLocation(sharedDestination[1], literals, true) : null;
+    if (shared && !packagedStorage && destination === null) return { kind: 'CLARIFICATION', field: 'destination' };
     purchased = undefined;
-    // The correction comma belongs to its item, as do decimal commas.
-    const parts = detail.replace(unknownQuantityTail, '').split(itemSeparator);
+    // Amounts within a container distribution are not separate products.
+    const parts = splitAdditionItems(detail.replace(unknownQuantityTail, ''));
+    if (packagedStorage) {
+      if (parts.length !== 1) return { kind: 'CLARIFICATION', field: 'distribution' };
+      parts[0] += ' ' + shared[1];
+    }
     const additions: { intent: Addition; mentionedDestination: boolean }[] = [];
     let afterConsumption = false;
     for (const part of parts) {
@@ -226,7 +343,18 @@ export function parseCompletedAdditions(message: string): CompletedAdditions | n
       const storing = placement.exec(part);
       if (afterConsumption && !consuming && !storing) return clarify;
       afterConsumption = !!consuming;
-      const result = readItem(part.slice(consuming?.[0].length ?? storing?.[0].length ?? 0), literals, !!consuming);
+      const item = part.slice(consuming?.[0].length ?? storing?.[0].length ?? 0);
+      const declaration = !consuming && containerDeclaration.exec(item)?.groups;
+      if (declaration) {
+        const packaged = readPackaging(declaration, destination, literals, !immediate);
+        if ('kind' in packaged) return packaged;
+        if (unknownQuantity) return { kind: 'CLARIFICATION', field: 'quantity' };
+        additions.push(packaged);
+        intents.push(packaged.intent);
+        continue;
+      }
+      if (!consuming && uncertainContainers.test(item)) return { kind: 'CLARIFICATION', field: 'distribution' };
+      const result = readItem(item, literals, !!consuming);
       if (!result) return /\b(?:pardon|je veux dire)\b/u.test(part) ? { kind: 'CLARIFICATION', field: 'quantity' } : clarify;
       if (result.clarification) return { kind: 'CLARIFICATION', field: result.clarification };
       const { product, location, amount, evidence } = result;
@@ -237,7 +365,7 @@ export function parseCompletedAdditions(message: string): CompletedAdditions | n
       } else {
         if (shared && location !== undefined) return clarify;
         const addition: Addition = { operation: 'ADD', product, amount, destination: destination ?? location ?? '',
-          allowPrivateProductCreation: true, ...(evidence && { productNameEvidence: evidence }) };
+          ...(!immediate && { allowPrivateProductCreation: true, ...(evidence && { productNameEvidence: evidence }) }) };
         additions.push({ intent: addition, mentionedDestination: location !== undefined });
         intents.push(addition);
       }

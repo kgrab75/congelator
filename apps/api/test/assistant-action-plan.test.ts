@@ -67,6 +67,43 @@ describe('planning explicit assistant stock actions', () => {
     ], accessible)).toMatchObject({ status: 'clarification', remaining: [{ slot: 1 }, { slot: 2, issue: { field: 'source' } }] });
   });
 
+  it.each(['CONSUME', 'DISCARD'] as const)('clarifies %s when earlier packages add plausible positions', (operation) => {
+    const accessible = { ...snapshot, freezers: [{ ...freezer, locations: [...freezer.locations,
+      { ...freezer.locations[0], id: 'bottom', name: 'Tiroir bas' }] }] };
+    const amount = { kind: 'EXACT' as const, value: '1', unit: 'portion' as const };
+    const addition = { operation: 'ADD' as const, product: 'pois', destination: '',
+      amount: { ...amount, value: '4' }, packaging: { type: 'box' as const, containers: [
+        { value: '2', destination: 'Tiroir bas' }, { value: '2', destination: 'Tiroir haut' },
+      ] } };
+    const withdrawal = { operation, product: product.name, amount };
+    for (const source of [undefined, 'Tiroir haut']) {
+      expect(planStockActions([addition, { ...withdrawal, source }], accessible)).toMatchObject({ status: 'clarification',
+        remaining: [{ slot: 1, binding: { action: { type: 'ADD' } } }, { slot: 2, issue: { field: 'packagingSource' } }],
+      });
+    }
+    const explicit = { ...withdrawal, source: { kind: 'ID' as const, value: stock.positionId } };
+    expect(planStockActions([addition, explicit], accessible)).toMatchObject({ status: 'ready',
+      actions: [{ type: 'ADD' }, { input: { operation, positionId: stock.positionId } }] });
+    expect(planStockActions([{ ...addition, destination: 'Tiroir bas', packaging: {
+      ...addition.packaging, containers: [{ value: '2' }, { value: '2' }],
+    } }, { ...withdrawal, source: 'Tiroir haut' }], accessible)).toMatchObject({ status: 'ready',
+      actions: [{ type: 'ADD' }, { input: { operation, positionId: stock.positionId } }] });
+    expect(planStockActions([{ ...withdrawal, source: 'Tiroir haut' }, addition], accessible)).toMatchObject({ status: 'ready',
+      actions: [{ input: { operation, positionId: stock.positionId } }, { type: 'ADD' }] });
+  });
+
+  it('clarifies a correction when earlier packages create plausible positions', () => {
+    const amount = { kind: 'EXACT' as const, value: '4', unit: 'portion' as const };
+    const addition = { operation: 'ADD' as const, product: 'pois', destination: 'Tiroir haut', amount,
+      packaging: { type: 'box' as const, containers: [{ value: '2' }, { value: '2' }] } };
+    const correction = { operation: 'CORRECT' as const, product: 'pois', source: 'Tiroir haut',
+      amount: { ...amount, value: '5' } };
+    expect(planStockActions([addition, correction], snapshot)).toMatchObject({ status: 'clarification',
+      remaining: [{ slot: 1 }, { slot: 2, issue: { field: 'packagingSource' } }] });
+    expect(planStockActions([addition, { ...correction, source: { kind: 'ID', value: stock.positionId } }], snapshot))
+      .toMatchObject({ remaining: [] });
+  });
+
   it('does not plan an earlier undo and a move of the same product on one snapshot', () => {
     const accessible = { ...snapshot, freezers: [{ ...freezer, locations: [...freezer.locations,
       { ...freezer.locations[0], id: 'bottom', name: 'Tiroir bas' }] }], history: [{

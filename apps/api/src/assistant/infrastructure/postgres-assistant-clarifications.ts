@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
+import { containerTypes, maximumSplitContainers } from '../../inventory/domain/stock.js';
 import type { ExplicitInventoryIntent } from '../application/explicit-intent.js';
 import type { ResolvedIntent } from '../application/plan-stock-action.js';
 import { amount, correctionIntent, encodeIds, isUntypedId, measurement, quantity, reference, source } from './postgres-assistant-correction-intent.js';
@@ -13,7 +14,12 @@ const equivalenceVersion = z.string().regex(/^[0-9]+$/u);
 const intent = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('ADD'), product: reference, destination: z.union([reference, emptyReference]),
     amount: z.union([quantity, amount.extend({ kind: z.literal('ESTIMATED') })]), allowPrivateProductCreation: z.literal(true).optional(),
-    productNameEvidence: z.enum(['SUPPORTED', 'QUOTED', 'UNVERIFIED']).optional() }).strict(),
+    productNameEvidence: z.enum(['SUPPORTED', 'QUOTED', 'UNVERIFIED']).optional(),
+    packaging: z.strictObject({
+      type: z.enum(containerTypes),
+      containers: z.array(z.strictObject({ value: amount.shape.value, destination: z.union([reference, emptyReference]).optional() }))
+        .min(1).max(maximumSplitContainers),
+    }).optional() }).strict(),
   z.object({ operation: z.literal('CONSUME'), ...source, requiresIndividualContainer: z.literal(true).optional(), amount: z.union([measurement,
     z.object({ kind: z.literal('ALL') }).strict(),
     z.object({ kind: z.literal('FRACTION'), basis: z.enum(['INITIAL', 'REMAINING']), numerator: z.number().int().positive(), denominator: z.number().int().positive() }).strict(),
@@ -25,7 +31,7 @@ const intent = z.discriminatedUnion('operation', [
     requiresWholePosition: z.literal(true).optional(), unverifiedAmount: z.string().min(1).max(200).optional(),
     wholeAmount: z.literal(true).optional() }).strict(),
 ]);
-const issue = z.object({ field: z.enum(['product', 'source', 'destination', 'movementId', 'unit', 'basis', 'scope', 'moveAmount', 'historyConflict']), choices: z.array(z.string()) }).strict();
+const issue = z.object({ field: z.enum(['product', 'source', 'packagingSource', 'destination', 'containerDestination', 'movementId', 'unit', 'basis', 'scope', 'moveAmount', 'historyConflict']), choices: z.array(z.string()) }).strict();
 const binding = z.object({
   signature: z.string().regex(/^[0-9a-f]{64}$/u),
   lot: z.object({ id: uuid, version: z.number().int().positive(), equivalenceVersion }).strict().optional(),
@@ -39,6 +45,7 @@ const references = z.object({
   source: position.optional(),
   correctionCandidates: z.array(position).max(9).optional(),
   destination: location.optional(),
+  containerDestinations: z.array(location.nullable()).min(1).max(maximumSplitContainers).optional(),
 }).strict();
 const remainingIntent = z.object({
   slot, intent, issue: issue.optional(), binding: binding.optional(),
@@ -62,7 +69,8 @@ function hasUntypedId(intent: ExplicitInventoryIntent) {
   if (intent.operation === 'UNDO') return isUntypedId(intent.selection?.product) || isUntypedId(intent.selection?.source);
   return isUntypedId(intent.product)
     || ('source' in intent && isUntypedId(intent.source))
-    || ('destination' in intent && isUntypedId(intent.destination));
+    || ('destination' in intent && isUntypedId(intent.destination))
+    || (intent.operation === 'ADD' && intent.packaging?.containers.some(({ destination }) => isUntypedId(destination)));
 }
 
 export function actionSignature({ action, revision, intent, movement }: ResolvedIntent) {

@@ -1,12 +1,20 @@
-import { addStock, changePosition, correctPosition, quantity, reconcileMissingPosition, splitPosition, stockEquivalence, summarizeStock, undoSnapshots, withdrawalAmount } from '../domain/stock.js';
-import type { Equivalence, MovePosition, PositionCommand, PositionQuantityContext, Quantity, StockAdded, StockPosition, StockPositionChanged, UndoSnapshot, WithdrawPosition, WithdrawalAmount } from '../domain/stock.js';
+import { addStock, changePosition, containerTypes, correctPosition, quantity, reconcileMissingPosition, splitPosition, stockEquivalence, summarizeStock, undoSnapshots, withdrawalAmount } from '../domain/stock.js';
+import type { ContainerType, Equivalence, MovePosition, PositionCommand, PositionQuantityContext, Quantity, StockAdded, StockPosition, StockPositionChanged, UndoSnapshot, WithdrawPosition, WithdrawalAmount } from '../domain/stock.js';
 export interface AddStock { productId: string; freezerId: string; locationId: string; quantity: Quantity }
 export interface LocationPathSegment { name: string; ordinal: number | null }
-export interface StockEntry extends AddStock { lotId: string; positionId: string; version: number; individualContainer: boolean; locationPath?: LocationPathSegment[] }
-export interface SplitStock { positionId: string; sourceFreezerId: string; sourceLocationId: string; quantities: string[] }
+export interface StockEntry extends AddStock {
+  lotId: string; positionId: string; version: number; individualContainer: boolean;
+  containerType?: ContainerType; locationPath?: LocationPathSegment[];
+}
+export type StockLocation = Pick<StockPosition, 'freezerId' | 'locationId'>;
+export interface SplitPackaging { type: ContainerType; destinations: StockLocation[] }
+export interface SplitStock {
+  positionId: string; sourceFreezerId: string; sourceLocationId: string; quantities: string[]; packaging?: SplitPackaging;
+  additionCommandId?: string;
+}
 export interface CorrectStock { positionId: string; expectedVersion: number; quantity: Quantity | null }
 export interface ReconcileMissing { movementId: string; expectedVersion: number; freezerId: string; locationId: string; quantity: Quantity; individualContainer: boolean }
-export interface HistoryState { freezerId: string; locationId: string; quantity: Quantity }
+export interface HistoryState extends StockLocation { quantity: Quantity; containerType?: ContainerType }
 export interface HistoryChild extends HistoryState { positionId: string }
 export interface RawHistoryEntry {
   id: string; lotId: string; positionId: string; productId: string; actorId: string; operation: string;
@@ -71,7 +79,8 @@ export class Inventory {
     if (entries === null) return null;
     return entries.map(({ details, ...entry }) => {
       const state = (value: HistoryState | null | undefined): HistoryState | null => value
-        ? { freezerId: value.freezerId, locationId: value.locationId, quantity: value.quantity } : null;
+        ? { freezerId: value.freezerId, locationId: value.locationId, quantity: value.quantity,
+          ...(value.containerType !== undefined && { containerType: value.containerType }) } : null;
       const added = details.quantity && details.freezerId && details.locationId
         ? { freezerId: details.freezerId, locationId: details.locationId, quantity: details.quantity } : null;
       return { ...entry, before: state(details.before), after: state(details.after) ?? added,
@@ -80,9 +89,13 @@ export class Inventory {
         ...(details.amount ? { amount: details.amount } : {}) };
     });
   }
-  split(actor: string, householdId: string, commandId: string, input: SplitStock) {
+  async split(actor: string, householdId: string, commandId: string, input: SplitStock): Promise<ChangeResult> {
+    const { packaging, quantities } = input;
+    if (packaging && (!containerTypes.includes(packaging.type) || packaging.destinations.length !== quantities.length)) {
+      return { status: 'conflict' };
+    }
     return this.store.split(actor, householdId, commandId, input,
-      (source) => splitPosition(source, input.quantities)?.map((part) => part.value) ?? null);
+      (source) => splitPosition(source, quantities, packaging ? 1 : 2)?.map((part) => part.value) ?? null);
   }
   async add(actor: string, householdId: string, commandId: string, input: Omit<AddStock, 'quantity'> & { quantity: unknown }): Promise<AddResult> {
     const event = addStock(input.productId, input.freezerId, input.locationId, input.quantity);

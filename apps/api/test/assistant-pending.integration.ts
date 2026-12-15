@@ -290,22 +290,26 @@ it('deletes pending actions when their conversation is deleted', async () => {
   expect((await bootstrap.query('SELECT 1 FROM app.assistant_clarification WHERE id = $1', [clarificationId])).rowCount).toBe(0);
 });
 
-it('rolls back and reapplies the pending-action, recovery and stream migrations in order', async () => {
+it('rolls back and reapplies the packaging, pending-action, recovery and stream migrations in order', async () => {
   const { Migration20261201001400 } = await import('../database/household-migrations/Migration20261201001400.ts');
   const { Migration20261201001500 } = await import('../database/household-migrations/Migration20261201001500.ts');
   const { Migration20261201001600 } = await import('../database/household-migrations/Migration20261201001600.ts');
   const { Migration20261201001900 } = await import('../database/household-migrations/Migration20261201001900.ts');
+  const { Migration20261201002000 } = await import('../database/household-migrations/Migration20261201002000.ts');
   await using orm = await MikroORM.init({
     ...migrationConnection, user: 'congelator_migrator', dbName: 'congelator',
     entities: [], discovery: { warnWhenNoEntities: false }, extensions: [Migrator],
     migrations: {
       tableName: 'poc_migrations.household_migrations',
-      migrationsList: [Migration20261201001400, Migration20261201001500, Migration20261201001600, Migration20261201001900],
+      migrationsList: [Migration20261201001400, Migration20261201001500, Migration20261201001600, Migration20261201001900,
+        Migration20261201002000],
       disableForeignKeys: false, transactional: true, snapshot: false,
     },
   });
   let reapplied: string[];
   try {
+    expect(await orm.migrator.down({ migrations: [Migration20261201002000.name] }))
+      .toMatchObject([{ name: Migration20261201002000.name }]);
     expect(await orm.migrator.down({ migrations: [Migration20261201001900.name] }))
       .toMatchObject([{ name: Migration20261201001900.name }]);
     expect(await orm.migrator.down({ migrations: [Migration20261201001600.name] }))
@@ -333,7 +337,7 @@ it('rolls back and reapplies the pending-action, recovery and stream migrations 
     reapplied = (await migrateHouseholds(migrationConnection)).map(({ name }) => name);
   }
   expect(reapplied).toEqual([Migration20261201001400.name, Migration20261201001500.name,
-    Migration20261201001600.name, Migration20261201001900.name]);
+    Migration20261201001600.name, Migration20261201001900.name, Migration20261201002000.name]);
 });
 
 registerAssistantRecoveryJournalTests(async () => ({
@@ -1240,6 +1244,289 @@ it('preserves independent stock after a failed addition and rolls back its new c
   expect(await fixture.catalog()).toEqual([{ name: 'crevettes décortiquées', global_product_id: null }]);
   expect(await fixture.storage()).toMatchObject([{ name: 'crevettes décortiquées', location_id: fixture.top, value: '800' }]);
   expect(await assistantMovements(fixture.household)).toMatchObject([{ operation: 'ADD' }]);
+});
+
+const unevenPackaging = 'J’ai congelé 1 kg de soupe dans deux sachets, un de 750 g dans le tiroir du haut et un de 250 g dans le tiroir du bas.';
+
+it('cannot link a packaged split to an addition from an earlier transaction', async () => {
+  const fixture = await completedAdditionsFixture();
+  const productId = await fixture.product('soupe');
+  const { rows: [{ freezer_id: freezerId }] } = await bootstrap.query<{ freezer_id: string }>(
+    'SELECT freezer_id FROM app.storage_location WHERE household_id = $1 AND id = $2', [fixture.household, fixture.top],
+  );
+  const additionCommandId = randomUUID();
+  const { rows: [{ result: added }] } = await withDatabaseActor(runtime, alice, async (client) => {
+    await client.query("SELECT set_config('app.stock_source', 'ASSISTANT', true)");
+    return client.query<{ result: { status: string; stock: { positionId: string } } }>(
+      'SELECT app.add_stock($1, $2, $3::jsonb) AS result', [fixture.household, additionCommandId, JSON.stringify({
+        productId, freezerId, locationId: fixture.top, quantity: { kind: 'EXACT', value: '1', unit: 'kg' },
+      })],
+    );
+  });
+  expect(added.status).toBe('created');
+  const actionId = randomUUID();
+  expect(await prepare(alice, fixture.household, actionId, [additionCommandId])).toMatchObject({ status: 'prepared' });
+  await withDatabaseActor(runtime, alice, async (client) => {
+    expect(await claim(client, fixture.household, actionId)).toMatchObject({ status: 'claimed' });
+    const quantities = ['0.75', '0.25'];
+    const { rows: [{ result }] } = await client.query(
+      'SELECT app.split_stock($1, $2, $3::jsonb, $4::jsonb) AS result',
+      [fixture.household, randomUUID(), JSON.stringify({
+        positionId: added.stock.positionId, sourceFreezerId: freezerId, sourceLocationId: fixture.top, quantities, additionCommandId,
+        packaging: { type: 'bag', destinations: [fixture.top, fixture.bottom].map((locationId) => ({ freezerId, locationId })) },
+      }), JSON.stringify(quantities)],
+    );
+    expect(result).toEqual({ status: 'conflict' });
+    expect(await finish(client, fixture.household, actionId, 'FAILED')).toBe(true);
+  });
+  expect(await fixture.storage()).toMatchObject([{ location_id: fixture.top, value: '1', unit: 'kg' }]);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD']);
+});
+
+it.each(['ADD', 'SPLIT'])('commits typed packages once and compensates the %s movement', async (operation) => {
+  const fixture = await completedAdditionsFixture(bob);
+  const requestId = randomUUID();
+  const receipt = await fixture.ask(unevenPackaging, requestId);
+  expect(receipt).toContain('Enregistré');
+  expect(receipt).toContain('2 sachets');
+  expect(receipt).toContain('0.75 kg dans tiroir du haut');
+  expect(receipt).toContain('0.25 kg dans tiroir du bas');
+  expect(await Promise.all([fixture.ask(unevenPackaging, requestId), fixture.resume(requestId)])).toEqual([receipt, receipt]);
+  const reads = new PostgresAssistantInventory(runtime);
+  const snapshot = await reads.snapshot(bob, fixture.household);
+  assert(snapshot);
+  const quantities = [
+    { locationId: fixture.top, quantity: { kind: 'EXACT', value: '0.75', unit: 'kg' }, containerType: 'bag' },
+    { locationId: fixture.bottom, quantity: { kind: 'EXACT', value: '0.25', unit: 'kg' }, containerType: 'bag' },
+  ];
+  expect(snapshot.stock).toHaveLength(2);
+  expect(new Set(snapshot.stock.map(({ lotId }) => lotId)).size).toBe(1);
+  for (const entry of quantities) {
+    expect(snapshot.stock).toContainEqual(expect.objectContaining({ ...entry, individualContainer: true, version: 2 }));
+  }
+  const movements = await assistantMovements(fixture.household);
+  expect(movements.map(({ operation }) => operation)).toEqual(['ADD', 'SPLIT']);
+  expect(new Set(movements.map(({ command_id }) => command_id)).size).toBe(2);
+  const split = snapshot.history.find(({ operation }) => operation === 'SPLIT');
+  assert(split);
+  expect(split).toMatchObject({ actorId: bob, source: 'ASSISTANT', before: { quantity: { value: '1', unit: 'kg' } }, after: null,
+    children: quantities });
+  const addition = snapshot.history.find(({ operation }) => operation === 'ADD');
+  assert(addition);
+  expect(addition).toMatchObject({ actorId: bob, source: 'ASSISTANT', before: null, after: { quantity: { value: '1', unit: 'kg' } },
+    children: quantities });
+  expect(await withDatabaseActor(runtime, carole, (client) => client.query(
+    'SELECT type FROM app.stock_container_type WHERE household_id = $1', [fixture.household],
+  ))).toMatchObject({ rows: [] });
+  const preview = await fixture.ask(operation === 'ADD' ? 'Annule le dernier ajout de soupe.' : `Annule le mouvement ${split.id}.`);
+  expect(preview).toContain(operation === 'ADD' ? 'retirer les 2 contenants' : 'regrouper 2 contenants');
+  expect(await fixture.ask(`confirme ${locationConfirmation(preview)}`)).toContain('Enregistré');
+  const compensated = await reads.snapshot(bob, fixture.household);
+  assert(compensated);
+  expect(compensated.stock).toMatchObject(operation === 'ADD' ? [] : [
+    { locationId: fixture.top, individualContainer: false, quantity: { value: '1', unit: 'kg' } },
+  ]);
+  expect(compensated.history.find(({ operation }) => operation === 'UNDO'))
+    .toMatchObject({ reverseOf: operation === 'ADD' ? addition.id : split.id,
+      removedChildren: expect.arrayContaining(quantities.map((entry) => expect.objectContaining(entry))) });
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'SPLIT', 'UNDO']);
+  expect(fixture.agent.consult).not.toHaveBeenCalled();
+});
+
+it('serializes the first packaged write with a concurrent removal of its second destination', async () => {
+  const fixture = await completedAdditionsFixture();
+  const { rows: [{ freezer_id: freezerId }] } = await bootstrap.query<{ freezer_id: string }>(
+    'SELECT freezer_id FROM app.storage_location WHERE household_id = $1 AND id = $2', [fixture.household, fixture.bottom],
+  );
+  const aggregateWritten = Promise.withResolvers<number>();
+  const continueAddition = Promise.withResolvers<void>();
+  const pausedPool = {
+    connect: async () => {
+      const client = await runtime.connect();
+      return {
+        release: client.release.bind(client),
+        query: async (sql: string, values?: unknown[]) => {
+          const result = await client.query(sql, values);
+          if (sql.startsWith('SELECT app.add_stock(')) {
+            const { rows: [{ pid }] } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+            aggregateWritten.resolve(pid);
+            await continueAddition.promise;
+          }
+          return result;
+        },
+      };
+    },
+  } as unknown as Pool;
+  const first = fixture.ask(unevenPackaging, randomUUID(), fixture.buildAssistant(pausedPool));
+  const removeSql = 'SELECT app.change_freezer_structure($1, $2, $3, $4, NULL, NULL)';
+  let removal: Promise<unknown> | undefined;
+  try {
+    const pid = await Promise.race([aggregateWritten.promise, first.then(() => {
+      throw new Error('The assistant did not reach the aggregate write');
+    })]);
+    expect(await fixture.storage()).toEqual([]);
+    expect(await assistantMovements(fixture.household)).toEqual([]);
+    removal = withDatabaseActor(runtime, alice, (client) => client.query(removeSql, [fixture.household, freezerId, 'removeLocation', fixture.bottom]));
+    void removal.catch(() => undefined);
+    await expect.poll(async () => (await bootstrap.query<{ blocked: boolean }>(`
+      SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity
+        WHERE query = $1 AND $2 = ANY(pg_catalog.pg_blocking_pids(pid))) AS blocked
+    `, [removeSql, pid])).rows[0].blocked, { timeout: 5000 }).toBe(true);
+  } finally {
+    continueAddition.resolve();
+    await first.catch(() => undefined);
+    await removal?.catch(() => undefined);
+  }
+  expect(await first).toContain('Enregistré');
+  await expect(removal).rejects.toMatchObject({ code: '23503', constraint: 'stock_position_location' });
+  expect(await fixture.storage()).toMatchObject([
+    { location_id: fixture.top, value: '0.75', unit: 'kg' },
+    { location_id: fixture.bottom, value: '0.25', unit: 'kg' },
+  ]);
+  expect((await bootstrap.query(`
+    SELECT count(*)::int AS positions, count(DISTINCT lot_id)::int AS lots, trim_scale(sum(quantity_value))::text AS total
+    FROM app.stock_position WHERE household_id = $1
+  `, [fixture.household])).rows).toEqual([{ positions: 2, lots: 1, total: '1' }]);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'SPLIT']);
+});
+
+it('binds known destinations during clarification and stores equal estimated parts', async () => {
+  const fixture = await completedAdditionsFixture();
+  const message = 'J’ai congelé environ 4 portions de soupe dans deux boîtes à parts égales, une dans le tiroir du haut et une.';
+  const prompt = await fixture.ask(message);
+  const clarification = /précise ([0-9a-f-]{36}) 1 :/u.exec(prompt)?.[1];
+  assert(clarification);
+  expect(prompt).toContain('emplacements les contenants');
+  expect(await fixture.storage()).toEqual([]);
+  const answer = 'J’ai congelé environ 4 portions de soupe dans deux boîtes à parts égales, une dans le tiroir du haut et une dans le tiroir du bas.';
+  expect(await fixture.ask(`précise ${clarification} 1 : ${answer}`)).toContain('Enregistré');
+  expect(await fixture.storage()).toMatchObject([
+    { kind: 'ESTIMATED', value: '2', unit: 'portion', location_id: fixture.top },
+    { kind: 'ESTIMATED', value: '2', unit: 'portion', location_id: fixture.bottom },
+  ]);
+});
+
+it('keeps an unresolved package destination separate from the next product in a list', async () => {
+  const fixture = await completedAdditionsFixture();
+  await bootstrap.query("UPDATE app.storage_location SET name = 'Coffre' WHERE id = $1", [fixture.top]);
+  const reply = await fixture.ask('J’ai congelé 4 portions de soupe dans deux boîtes à parts égales dans le coffre et 500 g de poisson dans le tiroir du bas.');
+  expect(reply).toContain('Enregistré : ajouter poisson');
+  expect(reply).toContain('Dans quels emplacements les contenants sont-ils rangés ?');
+  const clarificationId = /précise ([0-9a-f-]{36}) 1 :/u.exec(reply)?.[1];
+  assert(clarificationId);
+  expect(await fixture.storage()).toMatchObject([{ name: 'poisson', value: '500', location_id: fixture.bottom }]);
+  expect(await fixture.ask(`précise ${clarificationId} 1 : J’ai congelé 4 portions de soupe dans deux boîtes à parts égales dans «Coffre».`))
+    .toContain('Enregistré : ajouter soupe');
+  expect(await fixture.storage()).toMatchObject([
+    { name: 'poisson', value: '500', location_id: fixture.bottom },
+    { name: 'soupe', value: '2', location_id: fixture.top },
+    { name: 'soupe', value: '2', location_id: fixture.top },
+  ]);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'ADD', 'SPLIT']);
+});
+
+it.each([
+  ['le tiroir du bas', ' dans le tiroir du bas'],
+  ['le tiroir du bas', ''],
+  ['le coffre', ' dans le tiroir du bas'],
+])('does not debit an existing lot while a preceding packaged addition could supply the withdrawal (%s, %s)',
+  async (destination, source) => {
+    const fixture = await completedAdditionsFixture();
+    await fixture.ask('J’ai congelé 3 portions de soupe dans le tiroir du bas.');
+    const { rows: [{ id: oldPosition }] } = await bootstrap.query<{ id: string }>(
+      'SELECT id FROM app.stock_position WHERE household_id = $1', [fixture.household],
+    );
+    const addition = 'J’ai congelé 4 portions de soupe dans deux boîtes à parts égales';
+    const originalStock = await fixture.storage();
+    let reply = await fixture.ask(`${addition} dans ${destination} et j’ai mangé une portion de soupe${source}.`);
+    expect(await fixture.storage()).toEqual(originalStock);
+    if (destination === 'le coffre') {
+      const locationId = /précise ([0-9a-f-]{36}) 1 :/u.exec(reply)?.[1];
+      assert(locationId);
+      reply = await fixture.ask(`précise ${locationId} 1 : ${addition} dans le tiroir du bas.`);
+      expect(await fixture.storage()).toEqual(originalStock);
+    }
+    expect(reply).toContain('Quel lot ou contenant est concerné ?');
+    expect(reply).not.toContain('Enregistré');
+    expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD']);
+    const clarificationId = /précise ([0-9a-f-]{36}) 2 :/u.exec(reply)?.[1];
+    assert(clarificationId);
+    const answer = `J’ai mangé 1 portion de soupe dans ${oldPosition}.`;
+    const receipt = await fixture.ask(`précise ${clarificationId} 2 : ${answer}`);
+    expect(receipt).toContain('Enregistré');
+    expect(await fixture.storage()).toMatchObject([
+      { name: 'soupe', value: '2', location_id: fixture.bottom },
+      { name: 'soupe', value: '2', location_id: fixture.bottom },
+      { name: 'soupe', value: '2', location_id: fixture.bottom },
+    ]);
+    expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'ADD', 'SPLIT', 'CONSUME']);
+    const { rows: [{ position_id: consumedPosition }] } = await bootstrap.query<{ position_id: string }>(
+      "SELECT position_id FROM app.stock_movement WHERE household_id = $1 AND operation = 'CONSUME'", [fixture.household],
+    );
+    expect(consumedPosition).toBe(oldPosition);
+  });
+
+it('does not correct an existing lot when a preceding packaged addition makes its source ambiguous', async () => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask('J’ai congelé 3 portions de soupe dans le tiroir du bas.');
+  const original = await fixture.storage();
+  const reply = await fixture.ask('J’ai congelé quatre portions de soupe dans deux boîtes à parts égales dans le tiroir du bas ; corrige soupe à 5 portions dans tiroir du bas.');
+  expect(reply).toContain('Quel lot ou contenant est concerné ?');
+  expect(reply).not.toContain('Enregistré');
+  expect(await fixture.storage()).toEqual(original);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD']);
+});
+
+it('clarifies missing packaging data and records explicitly untracked unknown stock without containers', async () => {
+  const fixture = await completedAdditionsFixture();
+  for (const [message, question] of [
+    ['J’ai congelé 4 portions de soupe dans deux boîtes dans le tiroir du bas.', 'répartie entre les contenants'],
+    ['J’ai congelé de la soupe dans deux boîtes dans le tiroir du bas.', 'Quelle quantité'],
+  ]) {
+    expect(await fixture.ask(message)).toContain(question);
+    expect(await fixture.storage()).toEqual([]);
+    expect(await fixture.catalog()).toEqual([]);
+    expect(await assistantMovements(fixture.household)).toEqual([]);
+  }
+  expect(await fixture.ask('J’ai congelé de la soupe dans le tiroir du bas.')).toContain('quantité inconnue');
+  expect(await fixture.storage()).toMatchObject([{ kind: 'UNKNOWN', value: null, unit: null }]);
+  expect(await assistantMovements(fixture.household)).toMatchObject([{ operation: 'ADD' }]);
+  expect(fixture.agent.consult).not.toHaveBeenCalled();
+});
+
+it('rolls back the packaged lot, audit and new product if its second destination disappears before recovery', async () => {
+  const fixture = await completedAdditionsFixture();
+  const requestId = randomUUID();
+  const message = `${unevenPackaging} J’ai congelé 500 g de poisson dans le tiroir du haut.`;
+  await expect(fixture.ask(message, requestId, fixture.buildAssistant(interruptBeforeAssistantReceipt())))
+    .rejects.toThrow('Interrupted before stock commit');
+  expect(await fixture.storage()).toEqual([]);
+  expect(await fixture.catalog()).toEqual([]);
+  await bootstrap.query('DELETE FROM app.storage_location WHERE id = $1', [fixture.bottom]);
+  const receipt = await fixture.resume(requestId);
+  expect(receipt).toContain('Non appliqué : ajouter soupe');
+  expect(receipt).toContain('Enregistré : ajouter poisson');
+  expect(await Promise.all([fixture.resume(requestId), fixture.ask(message, requestId)])).toEqual([receipt, receipt]);
+  expect(await fixture.storage()).toMatchObject([{ name: 'poisson', value: '500' }]);
+  expect(await fixture.catalog()).toEqual([{ name: 'poisson', global_product_id: null }]);
+  expect(await assistantMovements(fixture.household)).toMatchObject([{ operation: 'ADD' }]);
+  expect((await bootstrap.query('SELECT type FROM app.stock_container_type WHERE household_id = $1', [fixture.household])).rows).toEqual([]);
+});
+
+it.each(['membership', 'session'])('checks %s again before resuming a frozen packaged addition', async (revocation) => {
+  const fixture = await completedAdditionsFixture(bob);
+  const requestId = randomUUID();
+  await expect(fixture.ask(unevenPackaging, requestId, fixture.buildAssistant(interruptBeforeAssistantReceipt())))
+    .rejects.toThrow('Interrupted before stock commit');
+  if (revocation === 'membership') {
+    await bootstrap.query('DELETE FROM app.membership WHERE (household_id, user_id) = ($1, $2)', [fixture.household, bob]);
+  } else {
+    await runtime.query('DELETE FROM auth.session WHERE id = $1', [fixture.sessionId]);
+  }
+  await expect(fixture.resume(requestId)).rejects.toBeInstanceOf(AssistantUnavailable);
+  expect(await fixture.storage()).toEqual([]);
+  expect(await fixture.catalog()).toEqual([]);
+  expect(await assistantMovements(fixture.household)).toEqual([]);
 });
 
 it('preserves estimated and unknown quantities in separate lots of one new private product', async () => {

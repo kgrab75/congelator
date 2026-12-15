@@ -202,10 +202,24 @@ export interface ReconcileMissingInput {
   individualContainer: boolean;
 }
 
+export type StockContainerType = typeof StockContainerType[keyof typeof StockContainerType];
+
+
+export const StockContainerType = {
+  box: 'box',
+  bag: 'bag',
+  jar: 'jar',
+  packet: 'packet',
+  container: 'container',
+  tray: 'tray',
+  pot: 'pot',
+} as const;
+
 export interface StockHistoryState {
   freezerId: string;
   locationId: string;
   quantity: StockQuantity;
+  containerType?: StockContainerType;
 }
 
 export interface StockHistoryChild {
@@ -213,6 +227,7 @@ export interface StockHistoryChild {
   freezerId: string;
   locationId: string;
   quantity: StockQuantity;
+  containerType?: StockContainerType;
 }
 
 export type StockHistoryEntryOperation = typeof StockHistoryEntryOperation[keyof typeof StockHistoryEntryOperation];
@@ -244,6 +259,7 @@ export type StockHistoryEntryBefore = {
   freezerId: string;
   locationId: string;
   quantity: StockQuantity;
+  containerType?: StockContainerType;
 } | null;
 
 /**
@@ -253,6 +269,7 @@ export type StockHistoryEntryAfter = {
   freezerId: string;
   locationId: string;
   quantity: StockQuantity;
+  containerType?: StockContainerType;
 } | null;
 
 export type StockMeasuredWithdrawalKind = typeof StockMeasuredWithdrawalKind[keyof typeof StockMeasuredWithdrawalKind];
@@ -390,6 +407,7 @@ export interface StockEntry {
   individualContainer: boolean;
   /** @minimum 1 */
   version: number;
+  containerType?: StockContainerType;
 }
 
 export interface StockTotal {
