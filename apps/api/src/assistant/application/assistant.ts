@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { parseClarificationDestination, parseCompletedAdditions } from './completed-additions.js';
 import { parseCompletedConsumption } from './completed-consumption.js';
 import { parseCompletedMove } from './completed-move.js';
+import { parseCompletedCorrection } from './completed-correction.js';
 import { parseExplicitInventoryIntent, parseExplicitInventoryRequest } from './explicit-intent.js';
 import type { ExplicitInventoryIntent, ExplicitInventoryRequest, InventoryReference } from './explicit-intent.js';
 import { BufferedAssistantSession } from './conversations.js';
@@ -391,11 +392,12 @@ export class Assistant {
       const completedAdditions = this.mutations && parseCompletedAdditions(message);
       const completedConsumption = this.mutations && parseCompletedConsumption(message);
       const completedMove = this.mutations && parseCompletedMove(message);
+      const completedCorrection = this.mutations && parseCompletedCorrection(message);
       const explicitRequest = parseExplicitInventoryRequest(message);
       const unverifiedMove = (explicitRequest?.kind === 'COMMANDS' && explicitRequest.intents.some(({ operation }) => operation === 'MOVE'))
         || (completedAdditions?.kind === 'COMMANDS' && completedAdditions.intents.some(({ operation }) => operation === 'MOVE'))
         ? { kind: 'CLARIFICATION' as const, field: 'details' as const } : null;
-      const request = completedMove ?? unverifiedMove ?? completedAdditions ?? (explicitRequest?.kind === 'COMMANDS' ? explicitRequest : null)
+      const request = completedCorrection ?? completedMove ?? unverifiedMove ?? completedAdditions ?? (explicitRequest?.kind === 'COMMANDS' ? explicitRequest : null)
         ?? (completedConsumption?.kind === 'COMMANDS' ? completedConsumption : null) ?? explicitRequest ?? completedConsumption;
       const intents = request?.kind === 'COMMANDS' ? request.intents : null;
       const confirmation = /^(confirme|annule action) ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[.!]?$/iu.exec(message);
@@ -434,11 +436,19 @@ export class Assistant {
         preferenceProposal = true;
         answer = declaredHabit ? await this.mutations.proposeHabit(actor, householdId, sessionId, declaredHabit, mutationRun)
           : 'Indique une habitude de rangement liée à un emplacement du congélateur, en 200 caractères maximum.';
-      } else if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference || completedAdditions || completedConsumption || completedMove || unverifiedMove)) {
+      } else if (this.mutations && (intents || confirmation || clarification || requestProposal || ambiguousReference || completedAdditions || completedConsumption || completedMove || completedCorrection || unverifiedMove)) {
         if (!sessionId) throw new AssistantUnavailable();
         const run = mutationRun;
         await ensureAccess();
-        if (request?.kind === 'CLARIFICATION' && (request === completedMove || request === unverifiedMove)) {
+        if (request === completedCorrection && completedCorrection?.kind === 'CLARIFICATION') {
+          const questions = {
+            current: 'Quel produit observes-tu, quelle quantité reste-t-il et à quel emplacement ?',
+            history: 'Quel mouvement veux-tu rectifier ? Précise le produit, la quantité enregistrée et la quantité corrigée.',
+            undo: 'Quel mouvement veux-tu annuler ? Précise l’opération et le produit, ou indique l’identifiant du mouvement.',
+          };
+          answer = `${questions[completedCorrection.field]} Tu peux aussi consulter l’historique dans l’inventaire.`;
+          await publish?.([{ type: 'clarification', payload: { message: answer } }]);
+        } else if (request?.kind === 'CLARIFICATION' && (request === completedMove || request === unverifiedMove)) {
           answer = completedMove?.kind === 'CLARIFICATION' && completedMove.field === 'request'
             ? 'Tu peux déplacer une position entière entre deux emplacements du foyer. Pour effectuer un déplacement, formule une demande directe avec le produit, le départ et la destination. Tu peux aussi utiliser l’onglet Inventaire.'
             : 'Précise le déplacement complet avec le produit, le départ et la destination. Pour déplacer une partie du stock, consulte l’inventaire manuel.';
@@ -477,7 +487,8 @@ export class Assistant {
           const explicitClarification = parseExplicitInventoryRequest(clarification[3]);
           const naturalClarification = parseCompletedConsumption(clarification[3]);
           const moveClarification = parseCompletedMove(clarification[3]);
-          const clarified = moveClarification ?? completedClarification ?? (explicitClarification?.kind === 'COMMANDS' ? explicitClarification : null)
+          const correctionClarification = parseCompletedCorrection(clarification[3]);
+          const clarified = correctionClarification ?? moveClarification ?? completedClarification ?? (explicitClarification?.kind === 'COMMANDS' ? explicitClarification : null)
             ?? (naturalClarification?.kind === 'COMMANDS' ? naturalClarification : null) ?? explicitClarification ?? naturalClarification;
           const includesNegation = completedClarification?.kind === 'COMMANDS' && completedClarification.negatedProducts?.length;
           const destination = parseClarificationDestination(clarification[3]);

@@ -59,14 +59,14 @@ export class PostgresAssistantInventory implements AssistantInventory {
         if (!detail) return null;
         freezers.push(detail);
       }
-      return { products, stock, freezers, history };
+      return { actor, products, stock, freezers, history };
     }
     const [products, stock, freezers, history] = await Promise.all([
       this.catalog.list(actor, householdId, ''), this.inventory.list(actor, householdId),
       this.freezerStructure(actor, householdId), this.inventory.history(actor, householdId),
     ]);
     if (!products || !stock || !freezers || !history || freezers.some((freezer) => freezer === null)) return null;
-    return { products, stock, freezers: freezers.filter((freezer) => freezer !== null), history };
+    return { actor, products, stock, freezers: freezers.filter((freezer) => freezer !== null), history };
   }
   async list(actor: string, householdId: string): Promise<InventoryFact[] | null> {
     const [stock, products] = await Promise.all([

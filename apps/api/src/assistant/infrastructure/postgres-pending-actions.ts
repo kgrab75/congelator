@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { Pool, PoolClient } from 'pg';
 import { lockActiveSession } from '../../auth/infrastructure/active-session.js';
@@ -9,8 +10,9 @@ import { PostgresInventoryStore } from '../../inventory/infrastructure/postgres-
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
 import { referenceKind, referenceValue } from '../application/explicit-intent.js';
 import type { InventoryReference } from '../application/explicit-intent.js';
-import { matchesStockReferences, matchingProducts, plausibleProducts } from '../application/plan-stock-action.js';
+import { matchesStockReferences, matchingProducts, planStockActions, plausibleProducts } from '../application/plan-stock-action.js';
 import type { ExecutableStockPlan, ResolvedIntent } from '../application/plan-stock-action.js';
+import { correctionIntent, encodeIds } from './postgres-assistant-correction-intent.js';
 import { PostgresAssistantInventory } from './postgres-assistant-inventory.js';
 
 const uuid = z.string().uuid();
@@ -44,6 +46,8 @@ const withdrawalSelectionSchema = z.strictObject({
 });
 const moveSelectionSchema = z.strictObject({ product: stockReferenceSchema, productId: uuid,
   source: stockReferenceSchema, destination: stockReferenceSchema });
+const correctionSelectionSchema = z.strictObject({ intent: correctionIntent, movementId: uuid.optional() })
+  .refine(({ intent, movementId }) => intent.operation !== 'HISTORICAL_CORRECTION' || movementId !== undefined);
 const descriptionsSchema = z.array(z.string().min(1).max(4000)).min(1).max(50);
 const payloadSchema = z.object({
   actions: z.array(actionSchema).min(1).max(50),
@@ -52,13 +56,19 @@ const payloadSchema = z.object({
   // Older payloads contain the frozen commands and revisions alone.
   withdrawalSelections: z.array(withdrawalSelectionSchema.nullable()).min(1).max(50).optional(),
   moveSelections: z.array(moveSelectionSchema.nullable()).min(1).max(50).optional(),
+  correctionSelections: z.array(correctionSelectionSchema.nullable()).min(1).max(50).optional(),
 }).strict().refine(({ actions, withdrawalSelections, moveSelections }) => (!withdrawalSelections || (
   withdrawalSelections.length === actions.length && actions.every((action, index) => (
     isWithdrawal(action) === (withdrawalSelections[index] !== null)
   ))
 )) && (!moveSelections || (moveSelections.length === actions.length && actions.every((action, index) => (
   isMove(action) === (moveSelections[index] !== null)
-)))));
+))))).refine(({ actions, correctionSelections }) => !correctionSelections || (
+  correctionSelections.length === actions.length && correctionSelections.every((selector, index) => {
+    const type = actions[index].type;
+    return selector === null || (selector.intent.operation === 'UNDO' ? type === 'UNDO' : type === 'CORRECT');
+  })
+));
 export const stockRevisionsSchema = z.record(uuid, z.strictObject({
   version: z.number().int().positive(),
   equivalenceVersion: z.string().regex(/^[0-9]+$/u),
@@ -88,7 +98,7 @@ const completedResultSchema = z.object({
   descriptions: descriptionsSchema,
 }).strict();
 export type PendingActionOutcome = z.output<typeof outcomeSchema>;
-type PendingActionSelection = Pick<ResolvedIntent, 'revision'> & Partial<Pick<ResolvedIntent, 'intent' | 'references'>>;
+type PendingActionSelection = Pick<ResolvedIntent, 'revision'> & Partial<Pick<ResolvedIntent, 'intent' | 'references' | 'movement'>>;
 export type PendingActionPlan = ExecutableStockPlan & { ready: readonly PendingActionSelection[] };
 type PendingActionDraft = z.output<typeof pendingActionDraftSchema>;
 type Action = z.output<typeof actionSchema>;
@@ -214,6 +224,8 @@ export class PostgresPendingActions {
       ? plan.actions.map((action, index) => isWithdrawal(action) ? withdrawalSelection(plan.ready[index]) : null) : undefined;
     const moveSelections = plan.actions.some(isMove)
       ? plan.actions.map((action, index) => isMove(action) ? moveSelection(plan.ready[index]) : null) : undefined;
+    const corrections = plan.ready.map(({ intent, movement }) => intent && ['CORRECT', 'HISTORICAL_CORRECTION', 'UNDO'].includes(intent.operation)
+      ? { intent: encodeIds(intent), movementId: movement?.id } : null);
     const draft = pendingActionDraftSchema.safeParse({
       actionId: randomUUID(),
       commands: plan.actions.map(() => randomUUID()),
@@ -223,6 +235,7 @@ export class PostgresPendingActions {
         descriptions,
         withdrawalSelections,
         moveSelections,
+        correctionSelections: corrections.some(Boolean) ? corrections : undefined,
       },
       expectedVersions: expected,
     });
@@ -243,7 +256,27 @@ export class PostgresPendingActions {
     if (result.status !== 'prepared') return result;
     if (!await this.matchesWithdrawalSelections(client, actor, householdId, payload, expectedVersions)) throw new RollbackPending('conflict');
     if (!await this.matchesMoveSelections(client, actor, householdId, payload, expectedVersions)) throw new RollbackPending('conflict');
+    if (!await this.matchesCorrectionSelections(client, actor, householdId, payload, expectedVersions)) throw new RollbackPending('conflict');
     return { ...result, actionId };
+  }
+
+  private async matchesCorrectionSelections(
+    client: PoolClient, actor: string, householdId: string, { actions, lotIds, correctionSelections }: PendingActionDraft['payload'],
+    expectedVersions: Record<string, LotRevision>,
+  ) {
+    if (!correctionSelections) return true;
+    const snapshot = await this.reads.snapshot(actor, householdId, client);
+    if (!snapshot) throw new RollbackPending('unavailable');
+    return correctionSelections.every((selector, index) => {
+      if (!selector) return true;
+      const current = planStockActions([selector.intent], snapshot);
+      if (current.status !== 'ready') return false;
+      const lotId = lotIds[index];
+      const revision = current.ready[0].revision;
+      return lotId && revision?.lotId === lotId && revision.version === expectedVersions[lotId]?.version
+        && current.ready[0].movement?.id === selector.movementId
+        && isDeepStrictEqual(current.actions[0], actions[index]);
+    });
   }
 
   private async matchesMoveSelections(
@@ -344,7 +377,8 @@ export class PostgresPendingActions {
       await this.finish(client, householdId, actionId, 'FAILED', { status: 'conflict' });
       return { status: 'conflict' as const };
     }
-    if (!await this.matchesMoveSelections(client, actor, householdId, parsed.data, claim.expectedVersions)) {
+    if (!await this.matchesMoveSelections(client, actor, householdId, parsed.data, claim.expectedVersions)
+      || !await this.matchesCorrectionSelections(client, actor, householdId, parsed.data, claim.expectedVersions)) {
       await this.finish(client, householdId, actionId, 'FAILED', { status: 'conflict' });
       return { status: 'conflict' as const };
     }
