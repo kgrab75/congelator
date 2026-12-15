@@ -1,5 +1,5 @@
 import { InvalidStock, quantity } from '../../inventory/domain/stock.js';
-import type { KnownQuantity, Unit } from '../../inventory/domain/stock.js';
+import type { ContainerType, KnownQuantity, Unit } from '../../inventory/domain/stock.js';
 
 type ExplicitAmount = KnownQuantity & { kind: 'EXACT' };
 type MeasuredAmount = ExplicitAmount | { kind: 'MISSING_UNIT'; value: string };
@@ -7,6 +7,10 @@ export type RelativeAmount = { kind: 'ALL' } | { kind: 'FRACTION'; basis: 'INITI
 export type UnclearFraction = { kind: 'MISSING_BASIS'; numerator: number; denominator: number };
 
 export type InventoryReference = string | { kind: 'NAME' | 'ID'; value: string };
+export interface Packaging {
+  type: ContainerType;
+  containers: { value: string; destination?: InventoryReference }[];
+}
 export type ProductNameEvidence = 'SUPPORTED' | 'QUOTED' | 'UNVERIFIED';
 export const withdrawalMovementOperations = ['CONSUME', 'DISCARD', 'THAW'] as const;
 export const historicalQuantityOperations = ['RECORDED_QUANTITY', 'ADD', ...withdrawalMovementOperations] as const;
@@ -19,7 +23,7 @@ export function isVerifiedProductName(evidence: ProductNameEvidence | undefined)
 export type ExplicitInventoryIntent =
   | { operation: 'ADD'; product: InventoryReference; destination: InventoryReference;
     amount: KnownQuantity | { kind: 'MISSING_UNIT'; value: string } | { kind: 'UNKNOWN' };
-    allowPrivateProductCreation?: true; productNameEvidence?: ProductNameEvidence }
+    allowPrivateProductCreation?: true; productNameEvidence?: ProductNameEvidence; packaging?: Packaging }
   | { operation: 'CONSUME'; product: InventoryReference; amount: MeasuredAmount | RelativeAmount | UnclearFraction; source?: InventoryReference; requiresIndividualContainer?: true }
   | { operation: 'DISCARD'; product: InventoryReference; amount: MeasuredAmount; source?: InventoryReference }
   | { operation: 'CORRECT'; product: InventoryReference; amount: MeasuredAmount | { kind: 'UNKNOWN' } | null; source?: InventoryReference }

@@ -1,7 +1,23 @@
 import type { InventoryStore } from '../src/inventory/application/inventory.js';
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
-const { quantity, InvalidStock, changePosition, fractionOf, summarizeStock, withdrawalAmount } = await import(new URL('../dist/inventory/domain/stock.js', import.meta.url).href) as typeof import('../src/inventory/domain/stock.js');
+const { quantity, InvalidStock, changePosition, containerQuantities, fractionOf, summarizeStock, withdrawalAmount } = await import(new URL('../dist/inventory/domain/stock.js', import.meta.url).href) as typeof import('../src/inventory/domain/stock.js');
+
+describe('container distribution', () => {
+  const total = { kind: 'ESTIMATED', value: '1', unit: 'kg' } as const;
+  it('conserves a known amount across an explicitly equal or uneven distribution', () => {
+    expect(containerQuantities(total, { kind: 'EQUAL', count: 2 })).toEqual(['0.5', '0.5']);
+    expect(containerQuantities(total, { kind: 'EXPLICIT', amounts: [
+      { kind: 'EXACT', value: '750', unit: 'g' }, { kind: 'EXACT', value: '0.25', unit: 'kg' },
+    ] })).toEqual(['0.75', '0.25']);
+  });
+  it('requires a known total and representable allocations that fully account for it', () => {
+    expect(containerQuantities({ kind: 'UNKNOWN' }, { kind: 'EQUAL', count: 2 })).toBeNull();
+    expect(containerQuantities(total, { kind: 'EQUAL', count: 3 })).toBeNull();
+    expect(containerQuantities({ kind: 'EXACT', value: '3', unit: 'piece' }, { kind: 'EQUAL', count: 2 })).toBeNull();
+    expect(containerQuantities(total, { kind: 'EXPLICIT', amounts: [{ kind: 'EXACT', value: '800', unit: 'g' }] })).toBeNull();
+  });
+});
 
 describe('stock quantity', () => {
   it('keeps unknown stock distinct from zero', () => {

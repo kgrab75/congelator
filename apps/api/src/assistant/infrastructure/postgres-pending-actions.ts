@@ -6,6 +6,8 @@ import { lockActiveSession } from '../../auth/infrastructure/active-session.js';
 import { Catalog } from '../../catalog/application/catalog.js';
 import { PostgresCatalogStore } from '../../catalog/infrastructure/postgres-catalog-store.js';
 import { Inventory } from '../../inventory/application/inventory.js';
+import type { AddStock, SplitPackaging } from '../../inventory/application/inventory.js';
+import { containerTypes, maximumSplitContainers } from '../../inventory/domain/stock.js';
 import { PostgresInventoryStore } from '../../inventory/infrastructure/postgres-inventory-store.js';
 import { withDatabaseActor } from '../../persistence/actor-transaction.js';
 import { referenceKind, referenceValue } from '../application/explicit-intent.js';
@@ -25,7 +27,12 @@ const amount = z.union([
   z.object({ kind: z.literal('FRACTION'), basis: z.enum(['INITIAL', 'REMAINING']), numerator: z.number(), denominator: z.number() }).strict(),
 ]);
 const selection = { positionId: uuid, sourceFreezerId: uuid, sourceLocationId: uuid };
-const addition = { freezerId: uuid, locationId: uuid, quantity: z.unknown() };
+const destination = z.strictObject({ freezerId: uuid, locationId: uuid });
+const addition = { ...destination.shape, quantity: z.unknown(), packaging: z.strictObject({
+  type: z.enum(containerTypes),
+  destinations: z.array(destination).min(1).max(maximumSplitContainers),
+  quantities: z.array(exactQuantity.shape.value).min(1).max(maximumSplitContainers),
+}).refine(({ destinations, quantities }) => destinations.length === quantities.length).optional() };
 const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('ADD'), input: z.strictObject({ productId: uuid, ...addition }) }),
   z.strictObject({ type: z.literal('ADD_PRIVATE_PRODUCT'), input: z.strictObject({ productName: z.string().min(1).max(200), ...addition }) }),
@@ -475,7 +482,7 @@ export class PostgresPendingActions {
     let result;
     switch (action.type) {
       case 'ADD':
-        result = await inventory.add(actor, householdId, commandId, action.input);
+        result = await this.applyAddition(inventory, actor, householdId, commandId, action.input);
         break;
       case 'ADD_PRIVATE_PRODUCT': {
         // The household lifecycle lock spans the lookup, catalog write, stock
@@ -503,7 +510,7 @@ export class PostgresPendingActions {
         }
         const product = matches[0] ?? await catalog.create(actor, householdId, productName);
         if (!product) return { status: 'rejected', reason: 'unavailable' };
-        result = await inventory.add(actor, householdId, commandId, { ...input, productId: product.id });
+        result = await this.applyAddition(inventory, actor, householdId, commandId, { ...input, productId: product.id });
         if (result.status === 'created') newProductIds.add(product.id);
         break;
       }
@@ -530,5 +537,21 @@ export class PostgresPendingActions {
     if (result.status === 'created') return { status: 'created', stock: { lotId: result.stock.lotId } };
     if (result.status === 'applied') return { status: 'applied' };
     return { status: 'rejected', reason: result.status };
+  }
+
+  private async applyAddition(inventory: Inventory, actor: string, householdId: string, commandId: string,
+    { packaging, ...input }: Omit<AddStock, 'quantity'> & { quantity: unknown; packaging?: SplitPackaging & { quantities: string[] } },
+  ) {
+    const added = await inventory.add(actor, householdId, commandId, input);
+    if (added.status !== 'created' || !packaging) return added;
+    const { quantities, ...allocation } = packaging;
+    // The pending command is a UUIDv4. Its UUIDv8 counterpart is a distinct,
+    // stable command for the split in the same savepoint.
+    const splitId = commandId.slice(0, 14) + '8' + commandId.slice(15);
+    const { positionId, freezerId: sourceFreezerId, locationId: sourceLocationId } = added.stock;
+    const result = await inventory.split(actor, householdId, splitId, {
+      positionId, sourceFreezerId, sourceLocationId, quantities, packaging: allocation, additionCommandId: commandId,
+    });
+    return result.status === 'applied' ? added : { status: result.status };
   }
 }

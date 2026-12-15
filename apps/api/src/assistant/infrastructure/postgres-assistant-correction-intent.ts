@@ -32,6 +32,13 @@ export function isUntypedId(reference: InventoryReference | undefined): referenc
 
 export function encodeIds(intent: ExplicitInventoryIntent): ExplicitInventoryIntent {
   if (intent.operation === 'UNDO') return !intent.selection ? intent : { ...intent, selection: encodeReferenceIds(intent.selection) };
+  if (intent.operation === 'ADD' && intent.packaging) {
+    return { ...encodeReferenceIds(intent), packaging: { ...intent.packaging,
+      containers: intent.packaging.containers.map(({ destination, ...container }) => ({
+        ...container, destination: isUntypedId(destination) ? { kind: 'ID', value: destination.trim() } : destination,
+      })),
+    } };
+  }
   return encodeReferenceIds(intent);
 }
 

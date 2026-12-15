@@ -1,5 +1,8 @@
 export const units = ['g', 'kg', 'ml', 'cl', 'l', 'piece', 'unit', 'portion', 'packet', 'box', 'bag', 'jar'] as const;
 export type Unit = typeof units[number];
+export const containerTypes = ['box', 'bag', 'jar', 'packet', 'container', 'tray', 'pot'] as const;
+export type ContainerType = typeof containerTypes[number];
+export const maximumSplitContainers = 100;
 export type KnownQuantity = { kind: 'EXACT' | 'ESTIMATED'; value: string; unit: Unit };
 export type Quantity = { kind: 'UNKNOWN' } | KnownQuantity;
 export class InvalidStock extends Error {}
@@ -34,6 +37,7 @@ export interface UndoSnapshot extends StockPosition {
   positionId: string;
   initialQuantity: Quantity;
   individualContainer: boolean;
+  containerType?: ContainerType;
   equivalence?: Equivalence;
 }
 export interface UndoChange<T extends StockPosition> {
@@ -128,8 +132,8 @@ function millionths(value: string) {
   return BigInt(whole + fraction.padEnd(6, '0'));
 }
 
-export function splitPosition(source: Quantity, values: readonly string[]): KnownQuantity[] | null {
-  if (source.kind === 'UNKNOWN' || values.length < 2 || values.length > 100) return null;
+export function splitPosition(source: Quantity, values: readonly string[], minimum = 2): KnownQuantity[] | null {
+  if (source.kind === 'UNKNOWN' || values.length < minimum || values.length > maximumSplitContainers) return null;
   try {
     const parts = values.map((value) => quantity({ ...source, value }) as KnownQuantity);
     return parts.reduce((sum, part) => sum + millionths(part.value), 0n) === millionths(source.value) ? parts : null;
@@ -206,6 +210,25 @@ function convertMillionths(value: string, from: Unit, to: Unit, equivalence?: Eq
   if (source === fromGroup && target === toGroup) return representable(amount * toSize, targetFactor * fromSize, to);
   if (source === toGroup && target === fromGroup) return representable(amount * fromSize, targetFactor * toSize, to);
   return null;
+}
+
+type ContainerDistribution = { kind: 'EQUAL'; count: number } | { kind: 'EXPLICIT'; amounts: readonly KnownQuantity[] };
+
+export function containerQuantities(source: Quantity, distribution: ContainerDistribution): string[] | null {
+  if (source.kind === 'UNKNOWN') return null;
+  if (distribution.kind === 'EQUAL') {
+    if (distribution.count > maximumSplitContainers) return null;
+    const part = fractionOf(source, 1, distribution.count);
+    return part && Array.from({ length: distribution.count }, () => part.value);
+  }
+  if (distribution.amounts.length > maximumSplitContainers) return null;
+  const amounts: string[] = [];
+  for (const amount of distribution.amounts) {
+    const converted = convertMillionths(amount.value, amount.unit, source.unit);
+    if (converted === null) return null;
+    amounts.push(decimal(converted));
+  }
+  return splitPosition(source, amounts, 1)?.map(({ value }) => value) ?? null;
 }
 
 type ExactQuantity = KnownQuantity & { kind: 'EXACT' };

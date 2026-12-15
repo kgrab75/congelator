@@ -1,6 +1,6 @@
 import { arraySchema, objectSchema, schemaRef, textField } from '../../http/public-contract.js';
 import { equivalenceScopes } from '../application/inventory.js';
-import { fractionBases, units, withdrawalOperations } from '../domain/stock.js';
+import { containerTypes, fractionBases, units, withdrawalOperations } from '../domain/stock.js';
 const unknownQuantity = objectSchema({ kind: { type: 'string', enum: ['UNKNOWN'] } });
 const knownQuantity = objectSchema({
   kind: { type: 'string', enum: ['EXACT', 'ESTIMATED'] },
@@ -9,11 +9,14 @@ const knownQuantity = objectSchema({
 });
 const nullableQuantity = { oneOf: [schemaRef('StockUnknownQuantity'), schemaRef('StockKnownQuantity'),
   { type: 'object', nullable: true, enum: [null] }] };
-const nullableHistoryState = { ...objectSchema({ freezerId: textField, locationId: textField, quantity: schemaRef('StockQuantity') }), nullable: true };
+const containerType = schemaRef('StockContainerType');
+const historyState = { freezerId: textField, locationId: textField, quantity: schemaRef('StockQuantity'), containerType };
+const historyRequired: (keyof typeof historyState)[] = ['freezerId', 'locationId', 'quantity'];
+const nullableHistoryState = { ...objectSchema(historyState, historyRequired), nullable: true };
 const stock = objectSchema({
   lotId: textField, positionId: textField, productId: textField, freezerId: textField, locationId: textField,
   locationPath: arraySchema(schemaRef('LocationPathSegment')), quantity: schemaRef('StockQuantity'), individualContainer: { type: 'boolean' },
-  version: { type: 'integer', minimum: 1 },
+  version: { type: 'integer', minimum: 1 }, containerType,
 }, ['lotId', 'positionId', 'productId', 'freezerId', 'locationId', 'quantity', 'individualContainer', 'version']);
 const commandFields = { commandId: textField, positionId: textField, sourceFreezerId: textField, sourceLocationId: textField };
 export const inventorySchemas = {
@@ -28,8 +31,8 @@ export const inventorySchemas = {
   ReconcileMissingInput: objectSchema({ commandId: textField, movementId: textField,
     expectedVersion: { type: 'integer', minimum: 1, maximum: 2147483647 }, freezerId: textField, locationId: textField,
     quantity: schemaRef('StockQuantity'), individualContainer: { type: 'boolean' } }),
-  StockHistoryState: objectSchema({ freezerId: textField, locationId: textField, quantity: schemaRef('StockQuantity') }),
-  StockHistoryChild: objectSchema({ positionId: textField, freezerId: textField, locationId: textField, quantity: schemaRef('StockQuantity') }),
+  StockHistoryState: objectSchema(historyState, historyRequired),
+  StockHistoryChild: objectSchema({ positionId: textField, ...historyState }, ['positionId', ...historyRequired]),
   StockHistoryEntry: objectSchema({
     id: textField, lotId: textField, positionId: textField, productId: textField, actorId: textField,
     operation: { type: 'string', enum: ['ADD', 'CONSUME', 'DISCARD', 'THAW', 'MOVE', 'SPLIT', 'CORRECT', 'UNDO'] },
@@ -59,6 +62,7 @@ export const inventorySchemas = {
   StockUnknownQuantity: unknownQuantity,
   StockKnownQuantity: knownQuantity,
   StockQuantity: { oneOf: [schemaRef('StockUnknownQuantity'), schemaRef('StockKnownQuantity')] },
+  StockContainerType: { type: 'string', enum: [...containerTypes] },
   LocationPathSegment: objectSchema({ name: textField, ordinal: { type: 'integer', nullable: true } }),
   StockEntry: stock,
   StockTotal: objectSchema({

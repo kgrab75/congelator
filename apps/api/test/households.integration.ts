@@ -185,14 +185,6 @@ beforeAll(async () => {
   expect(await migrateHouseholds(migrationConnection, { to: 'Migration20261201001300' })).toEqual([]);
 });
 
-it('refuses unsafe legacy undo but allows an explicit observed correction linked to its removal', async () => {
-  expect((await request(`${legacyRemoval.path}/undo`, ownerCookie, { commandId: crypto.randomUUID(), movementId: legacyRemoval.movementId })).status).toBe(409);
-  expect((await request(`${legacyRemoval.path}/reconcile-missing`, ownerCookie, { commandId: crypto.randomUUID(),
-    movementId: legacyRemoval.movementId, expectedVersion: legacyRemoval.lotVersion, freezerId: legacyRemoval.freezerId,
-    locationId: legacyRemoval.locationId, quantity: { kind: 'UNKNOWN' }, individualContainer: false })).status).toBe(204);
-  expect(await (await request(legacyRemoval.path, ownerCookie)).json()).toEqual([expect.objectContaining({ quantity: { kind: 'UNKNOWN' } })]);
-});
-
 it('forces assistant conversation row security and limits runtime to scoped reads and functions', async () => {
   const { rows } = await bootstrap.query(`
     SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class
@@ -248,9 +240,20 @@ it('rolls back the assistant conversation migration and can reapply it', async (
     expect((await migrateHouseholds(migrationConnection)).map(({ name }) => name)).toEqual([
       'Migration20261201001300', 'Migration20261201001400', 'Migration20261201001500',
       'Migration20261201001600', 'Migration20261201001700', 'Migration20261201001800', 'Migration20261201001900',
+      'Migration20261201002000',
     ]);
   }
   expect(await migrateHouseholds(migrationConnection)).toEqual([]);
+});
+
+it('refuses unsafe legacy undo but allows an explicit observed correction linked to its removal after migration', async () => {
+  expect((await request(`${legacyRemoval.path}/undo`, ownerCookie, { commandId: crypto.randomUUID(), movementId: legacyRemoval.movementId })).status).toBe(409);
+  expect((await request(`${legacyRemoval.path}/reconcile-missing`, ownerCookie, { commandId: crypto.randomUUID(),
+    movementId: legacyRemoval.movementId, expectedVersion: legacyRemoval.lotVersion, freezerId: legacyRemoval.freezerId,
+    locationId: legacyRemoval.locationId, quantity: { kind: 'UNKNOWN' }, individualContainer: false })).status).toBe(204);
+  const stock = await request(legacyRemoval.path, ownerCookie);
+  expect(stock.status).toBe(200);
+  expect(await stock.json()).toEqual([expect.objectContaining({ quantity: { kind: 'UNKNOWN' } })]);
 });
 
 afterAll(async () => {
