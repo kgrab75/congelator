@@ -32,6 +32,8 @@ For moves, bounded completed statements and immediate requests can identify a po
 
 ## AST-017 failure guidance
 
+For conversational corrections, the server distinguishes a currently observed quantity from a rectification of an earlier addition or measured withdrawal and from an undo. It resolves the product, position and movement against authorized household data and requests clarification when a choice is ambiguous. A historical rectification adjusts the current balance by the difference only when one still-active position and its intervening moves or measured withdrawals form a consistent exact-quantity chain; other histories require manual reconciliation. The proposed effect identifies the historical movement and the current position. Pending actions revalidate the selection and revisions under the household lock; existing confirmation, audit and recovery rules apply. Corrections retain the recorded initial quantity baseline. The manual inventory and history remain available.
+
 The assistant distinguishes established quota limits and missing quota configuration from uncertain provider outcomes and other failures. It directs users to the existing request recovery and manual inventory and history when an outcome may be uncertain. Partial action receipts distinguish recorded movements from actions awaiting clarification or confirmation and actions not applied. The server recognizes unsupported recipe requests without calling the provider. Unrecognized wording still follows the existing interpretation and clarification paths. Existing HTTP and version 1 SSE shapes and durable request identities remain in use.
 
 ## Architecture

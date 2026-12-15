@@ -1,8 +1,10 @@
 import type { Product } from '../../catalog/application/catalog.js';
 import type { FreezerDetail } from '../../freezers/application/freezers.js';
 import type { HistoryEntry, StockEntry } from '../../inventory/application/inventory.js';
+import { equalExactStockQuantity } from '../../inventory/domain/stock.js';
 import type { Quantity } from '../../inventory/domain/stock.js';
 import { exactMoveAmount } from './completed-move.js';
+import { historicalCorrectionBalance, matchesHistoricalCorrection, movementLocation } from './historical-correction.js';
 import { classifyStockMutationGroup } from './autonomy-policy.js';
 import type { ValidatedStockMutation } from './autonomy-policy.js';
 import { isVerifiedProductName, possiblySameProduct, referenceKind, referenceValue } from './explicit-intent.js';
@@ -18,17 +20,19 @@ export type PlannedStockAction =
   | { type: 'CORRECT'; input: { positionId: string; expectedVersion: number; quantity: Quantity | null } }
   | { type: 'UNDO'; movementId: string };
 
-export interface StockSnapshot { products: Product[]; freezers: FreezerDetail[]; stock: StockEntry[]; history: HistoryEntry[] }
-export type ClarificationField = 'product' | 'source' | 'destination' | 'movementId' | 'unit' | 'basis' | 'scope' | 'moveAmount';
+export interface StockSnapshot { actor?: string; products: Product[]; freezers: FreezerDetail[]; stock: StockEntry[]; history: HistoryEntry[] }
+export type ClarificationField = 'product' | 'source' | 'destination' | 'movementId' | 'unit' | 'basis' | 'scope' | 'moveAmount' | 'historyConflict';
 interface Issue { field: ClarificationField; choices: readonly string[] }
 const unitIssue: Issue = { field: 'unit', choices: [] };
 export interface SlottedIntent { slot: number; intent: ExplicitInventoryIntent }
 interface LocationReference { freezerId: string; locationId: string }
+interface PositionReference extends LocationReference { positionId: string; lotId: string; version: number }
 export interface StockReferences {
   productId?: string;
   absentProductName?: string;
   sourceLocation?: LocationReference;
-  source?: LocationReference & { positionId: string; lotId: string; version: number };
+  source?: PositionReference;
+  correctionCandidates?: PositionReference[];
   destination?: LocationReference;
 }
 interface RemainingIntent extends SlottedIntent { issue?: Issue; binding?: ResolvedIntent; references?: StockReferences }
@@ -38,6 +42,7 @@ export interface ResolvedIntent extends SlottedIntent {
   productKey: string;
   revision?: { lotId: string; version: number };
   references?: StockReferences;
+  movement?: HistoryEntry;
 }
 export interface ExecutableStockPlan {
   actions: PlannedStockAction[];
@@ -100,7 +105,9 @@ function locationReference(location: { id: string; freezer: { id: string } } | n
   return location ? { freezerId: location.freezer.id, locationId: location.id } : undefined;
 }
 
-function sourceReference(position: StockEntry | undefined): StockReferences['source'] {
+function sourceReference(position: StockEntry): PositionReference;
+function sourceReference(position: StockEntry | undefined): PositionReference | undefined;
+function sourceReference(position: StockEntry | undefined) {
   if (!position) return undefined;
   const { freezerId, locationId, positionId, lotId, version } = position;
   return { freezerId, locationId, positionId, lotId, version };
@@ -114,22 +121,62 @@ function sourceCandidates(snapshot: StockSnapshot, locations: ReturnType<typeof 
   };
 }
 
-function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: ReturnType<typeof stockLocations>): ResolvedIntent | UnresolvedIntent {
+function movementChoice({ id, productId, occurredAt }: HistoryEntry, snapshot: StockSnapshot) {
+  const name = snapshot.products.find((product) => product.id === productId)?.name ?? 'Produit indisponible';
+  return `${name} · ${occurredAt} (${id})`;
+}
+
+function resolveHistory(slot: SlottedIntent & { intent: Extract<ExplicitInventoryIntent, { operation: 'HISTORICAL_CORRECTION' | 'UNDO' }> },
+  snapshot: StockSnapshot, locations: ReturnType<typeof stockLocations>): ResolvedIntent | UnresolvedIntent {
   const { intent } = slot;
+  const selector = intent.operation === 'UNDO' ? intent.selection : intent;
+  const products = selector ? matchingProducts(snapshot.products, selector.product) : [];
+  const product = unique(products);
+  if (selector && !product) {
+    const suggestions = products.length ? products : plausibleProducts(snapshot.products, selector.product, 'FULL_NAME');
+    return { ...slot, issue: { field: 'product', choices: suggestions.map(({ id, name }) => `${name} (${id})`) } };
+  }
+  const source = selector?.source;
+  const sourceIsId = source && referenceKind(source) === 'ID';
+  const sourceLocations = source && !sourceIsId ? candidatesFor(locations, source, ({ name }) => [name]) : [];
+  const references = product ? { productId: product.id } : undefined;
+  if (source && !sourceIsId && sourceLocations.length !== 1) {
+    return { ...slot, references, issue: { field: 'source', choices: sourceLocations.map(({ id, name, freezer }) => `${freezer.name} › ${name} (${id})`) } };
+  }
+  const matching = snapshot.history.filter((entry) => {
+    if (product && entry.productId !== product.id) return false;
+    if (source && movementLocation(entry)?.locationId !== (sourceIsId ? normalized(referenceValue(source)) : sourceLocations[0].id)) return false;
+    if (intent.operation === 'UNDO') return !intent.selection || entry.operation === intent.selection.movementOperation;
+    return (!intent.ownMovement || entry.actorId === snapshot.actor) && matchesHistoricalCorrection(entry, intent);
+  });
+  const eligible = matching.filter(({ id }) => !intent.movementId || intent.movementId === id);
+  const latest = intent.operation === 'UNDO' && intent.selection?.latest && !intent.movementId
+    ? eligible.reduce<string | null>((date, { occurredAt }) => date === null || occurredAt > date ? occurredAt : date, null) : null;
+  const movement = unique(latest ? eligible.filter(({ occurredAt }) => occurredAt === latest) : eligible);
+  if (!movement || (!intent.movementId && !selector)) {
+    return { ...slot, references, issue: { field: 'movementId', choices: matching.slice(0, 3).map((entry) => movementChoice(entry, snapshot)) } };
+  }
+  const { id, productId: productKey, lotId, lotVersion: version } = movement;
+  const resolved = { ...slot, references, productKey, revision: { lotId, version }, movement };
   if (intent.operation === 'UNDO') {
-    const movement = unique(snapshot.history.filter(({ id }) => id === intent.movementId));
-    if (!movement) {
-      const choices = snapshot.history.slice(0, 3).map(({ id, productId, occurredAt }) => {
-        const name = snapshot.products.find((product) => product.id === productId)?.name ?? 'Mouvement';
-        return `${name} · ${occurredAt} (${id})`;
-      });
-      return { ...slot, issue: { field: 'movementId', choices } };
-    }
     const undoEffect = movement.children.length || movement.removedChildren.length
       ? 'UNKNOWN' : effect(movement.after?.quantity ?? null, movement.before?.quantity ?? null);
-    return { ...slot, productKey: movement.productId, action: { type: 'UNDO', movementId: movement.id },
-      policy: { operation: 'UNDO', lotIds: [movement.lotId], stockEffect: undoEffect },
-      revision: { lotId: movement.lotId, version: movement.lotVersion } };
+    return { ...resolved, action: { type: 'UNDO', movementId: id }, policy: { operation: 'UNDO', lotIds: [lotId], stockEffect: undoEffect } };
+  }
+  const position = snapshot.stock.find(({ positionId, lotId: currentLot }) => currentLot === lotId && positionId === movement.positionId);
+  const amount = position && historicalCorrectionBalance(movement, intent, position, snapshot.history);
+  if (!position || amount === undefined) {
+    return { ...slot, references, productKeys: [productKey], issue: { field: 'historyConflict', choices: [] } };
+  }
+  return { ...resolved, references: { ...references, source: sourceReference(position) },
+    action: { type: 'CORRECT', input: { positionId: position.positionId, expectedVersion: version, quantity: amount } },
+    policy: { operation: 'CORRECT', lotIds: [lotId], stockEffect: effect(position.quantity, amount) } };
+}
+
+function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: ReturnType<typeof stockLocations>): ResolvedIntent | UnresolvedIntent {
+  const { intent } = slot;
+  if (intent.operation === 'UNDO' || intent.operation === 'HISTORICAL_CORRECTION') {
+    return resolveHistory({ ...slot, intent }, snapshot, locations);
   }
   const targetText = 'destination' in intent ? intent.destination : undefined;
   const targets = targetText ? candidatesFor(locations, targetText, ({ name }) => [name]) : [];
@@ -144,7 +191,8 @@ function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: Return
   const products = matchingProducts(snapshot.products, intent.product);
   const product = unique(products);
   const canCreate = intent.operation === 'ADD' && intent.allowPrivateProductCreation;
-  const possibleProducts = canCreate && products.length === 0 ? plausibleProducts(snapshot.products, intent.product) : products;
+  const possibleProducts = (canCreate || intent.operation === 'CORRECT') && products.length === 0
+    ? plausibleProducts(snapshot.products, intent.product) : products;
   const newName = canCreate && possibleProducts.length === 0
     && referenceKind(intent.product) === 'NAME' ? referenceValue(intent.product).trim() : undefined;
   const productIssue = { field: 'product' as const, choices: possibleProducts.map(({ id, name }) => `${name} (${id})`) };
@@ -165,16 +213,24 @@ function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: Return
       action: addition.kind === 'existing' ? { type: 'ADD', input: { ...input, productId: addition.productId } }
         : { type: 'ADD_PRIVATE_PRODUCT', input: { ...input, productName: addition.productName } } };
   }
-  if (!product) return { ...slot, issue: productIssue, references: otherReferences };
-  const productSlot = { ...slot, productKey: product.id, references };
+  const correctionCandidates = intent.operation === 'CORRECT' ? possibleProducts.slice(0, 3).flatMap(({ id }) => {
+    const productStock = snapshot.stock.filter(({ productId }) => productId === id);
+    const named = identified?.productId === id && !sharedId ? [identified] : productStock.filter(({ freezerId, locationId }) => (
+      sources.some(({ freezer, id }) => freezer.id === freezerId && id === locationId)
+    ));
+    return (named.length ? named : productStock).slice(0, 3).map((position) => sourceReference(position));
+  }) : undefined;
+  if (!product) return { ...slot, issue: productIssue, references: { ...otherReferences, correctionCandidates } };
+  const stockReferences = { ...references, correctionCandidates };
+  const productSlot = { ...slot, productKey: product.id, references: stockReferences };
   const productKeys = [product.id];
-  if (intent.operation === 'MOVE' && sourceText && referenceKind(sourceText) === 'NAME' && sources.length > 1) {
+  if ((intent.operation === 'MOVE' || intent.operation === 'CORRECT') && sourceText && referenceKind(sourceText) === 'NAME' && sources.length > 1) {
     return { ...productSlot, productKeys, issue: { field: 'source', choices: sources.map(({ name, freezer, id }) => (
       `${freezer.name} › ${name} (${id})`
     )) } };
   }
   const stock = snapshot.stock.filter(({ productId }) => productId === product.id);
-  if (stock.length === 0) return { ...slot, issue: { field: 'product', choices: [] }, references: otherReferences };
+  if (stock.length === 0) return { ...slot, issue: { field: 'product', choices: [] }, references: { ...otherReferences, correctionCandidates } };
   const atLocation = stock.filter(({ freezerId, locationId }) => (
     sources.some(({ freezer, id }) => freezer.id === freezerId && id === locationId)
   ));
@@ -186,16 +242,16 @@ function resolve(slot: SlottedIntent, snapshot: StockSnapshot, locations: Return
   const position = ambiguousSource ? null : unique(positions);
   if (!position || (intent.operation === 'CONSUME' && intent.requiresIndividualContainer && !position.individualContainer)) {
     if (intent.operation !== 'MOVE' && intent.amount?.kind === 'MISSING_UNIT') {
-      return { ...productSlot, productKeys, issue: unitIssue, references: { ...references, sourceLocation } };
+      return { ...productSlot, productKeys, issue: unitIssue, references: { ...stockReferences, sourceLocation } };
     }
     const choices = [...new Set((positions.length && !ambiguousSource ? positions : stock).map((entry) => (
       `${positionLabel(entry) ?? locations.find(({ id }) => id === entry.locationId)?.name ?? entry.locationId} (${entry.positionId})`
     )))];
     return { ...productSlot, productKeys, issue: { field: 'source', choices },
-      references: { ...references, sourceLocation: positions.length ? sourceLocation : undefined } };
+      references: { ...stockReferences, sourceLocation: positions.length ? sourceLocation : undefined } };
   }
   const { lotId, version, positionId, freezerId: sourceFreezerId, locationId: sourceLocationId } = position;
-  const resolved = { ...productSlot, revision: { lotId, version }, references: { ...references, source: sourceReference(position) } };
+  const resolved = { ...productSlot, revision: { lotId, version }, references: { ...stockReferences, source: sourceReference(position) } };
   const selection = { positionId, sourceFreezerId, sourceLocationId };
   if (intent.operation === 'MOVE') {
     if (!target) return { ...resolved, productKeys, issue: destinationIssue };
@@ -244,16 +300,22 @@ export function matchesStockReferences(expected: StockReferences, intent: Explic
   return (expected.productId === undefined || expected.productId === current.productId)
     && matchesLocation(expected.destination, current.destination)
     && matchesLocation(expected.sourceLocation, sourceLocation)
-    && (!source || (matchesLocation(source, current.source) && source.positionId === current.source?.positionId
-      && source.lotId === current.source.lotId && source.version === current.source.version));
+    && (!source || matchesPosition(source, current.source))
+    && (!expected.correctionCandidates || !current.source || expected.correctionCandidates.some((candidate) => matchesPosition(candidate, current.source)));
+}
+
+function matchesPosition(expected: PositionReference, current: PositionReference | undefined) {
+  return current !== undefined && matchesLocation(expected, current) && expected.positionId === current.positionId
+    && expected.lotId === current.lotId && expected.version === current.version;
 }
 
 function referenceField(intent: ExplicitInventoryIntent): ClarificationField {
-  return intent.operation === 'UNDO' ? 'movementId' : 'source';
+  return intent.operation === 'UNDO' || intent.operation === 'HISTORICAL_CORRECTION' ? 'movementId' : 'source';
 }
 
 export function acceptsClarification(original: ExplicitInventoryIntent, field: ClarificationField, answer: ExplicitInventoryIntent) {
   if (original.operation !== answer.operation) return false;
+  if (field === 'historyConflict') return false;
   if (original.operation === 'MOVE' && answer.operation === 'MOVE') {
     if (original.unverifiedAmount !== answer.unverifiedAmount || original.wholeAmount !== answer.wholeAmount || field === 'moveAmount') return false;
     if (field === 'scope') {
@@ -262,13 +324,21 @@ export function acceptsClarification(original: ExplicitInventoryIntent, field: C
   }
   if (original.operation === 'CONSUME' && answer.operation === 'CONSUME'
     && original.requiresIndividualContainer !== answer.requiresIndividualContainer) return false;
+  if (original.operation === 'HISTORICAL_CORRECTION' && answer.operation === 'HISTORICAL_CORRECTION'
+    && (original.movementOperation !== answer.movementOperation || original.ownMovement !== answer.ownMovement
+      || (original.recorded === undefined || answer.recorded === undefined ? original.recorded !== answer.recorded : !equalExactStockQuantity(original.recorded, answer.recorded))
+      || !equalExactStockQuantity(original.replacement, answer.replacement))) return false;
+  if (original.operation === 'UNDO' && answer.operation === 'UNDO') {
+    if (original.selection?.movementOperation !== answer.selection?.movementOperation || original.selection?.latest !== answer.selection?.latest) return false;
+    if (!sameReference(original.selection?.product, answer.selection?.product) && field !== 'product') return false;
+    if (!sameReference(original.selection?.source, answer.selection?.source) && field !== 'source') return false;
+    return field === 'movementId' ? answer.movementId !== '' : original.movementId === answer.movementId;
+  }
   const fields = ['product', 'source', 'destination', 'movementId'] as const;
   const unchanged = (key: typeof fields[number]) => {
     const before = (original as Partial<Record<typeof key, InventoryReference>>)[key];
     const after = (answer as Partial<Record<typeof key, InventoryReference>>)[key];
-    if (before === undefined || after === undefined) return before === after;
-    return referenceKind(before) === referenceKind(after)
-      && normalized(referenceValue(before)) === normalized(referenceValue(after));
+    return sameReference(before, after);
   };
   if (fields.some((key) => key !== field && !unchanged(key))) return false;
   if (!('amount' in original) || !('amount' in answer)) return field !== 'unit';
@@ -297,6 +367,12 @@ export function acceptsClarification(original: ExplicitInventoryIntent, field: C
   }
   return original.amount.kind === 'UNKNOWN' || (answer.amount.kind !== 'UNKNOWN'
     && original.amount.value === answer.amount.value && original.amount.unit === answer.amount.unit);
+}
+
+function sameReference(before: InventoryReference | undefined, after: InventoryReference | undefined) {
+  if (before === undefined || after === undefined) return before === after;
+  return referenceKind(before) === referenceKind(after)
+    && normalized(referenceValue(before)) === normalized(referenceValue(after));
 }
 
 function positionOf(action: PlannedStockAction) {
@@ -371,13 +447,15 @@ export function planRemainingStockActions(
       && (moveChangesSource(candidate.action, other.action) || moveChangesSource(other.action, candidate.action)));
     if (sameProductMove) return { slot: candidate.slot, intent: candidate.intent, productKeys: [candidate.productKey],
       issue: { field: referenceField(candidate.intent), choices: [] },
-      references: { productId: candidate.references?.productId, destination: candidate.references?.destination } };
+      references: { productId: candidate.references?.productId, destination: candidate.references?.destination,
+        correctionCandidates: candidate.references?.correctionCandidates } };
     const sameLot = selections.filter((other) => other.slot !== candidate.slot && other.revision?.lotId === candidate.revision?.lotId);
-    if (!sameLot.some((other) => candidate.action.type === 'UNDO' || other.action.type === 'UNDO'
+    if (!sameLot.some((other) => candidate.movement || other.movement
       || positionOf(other.action) === positionOf(candidate.action))) return candidate;
     return { slot: candidate.slot, intent: candidate.intent, productKeys: [candidate.productKey],
       issue: { field: referenceField(candidate.intent), choices: [] },
-      references: { productId: candidate.references?.productId, destination: candidate.references?.destination } };
+      references: { productId: candidate.references?.productId, destination: candidate.references?.destination,
+        correctionCandidates: candidate.references?.correctionCandidates } };
   });
   const rejected = candidates.flatMap((candidate) => 'issue' in candidate && candidate.issue.field === 'moveAmount'
     ? [{ slot: candidate.slot, intent: candidate.intent }] : []);

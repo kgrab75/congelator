@@ -7,6 +7,7 @@ import type { AssistantClarification, AssistantMutationRun, AssistantMutations }
 import type { AssistantInteraction } from '../application/run-events.js';
 import { isVerifiedProductName, possiblySameProduct, referenceKind } from '../application/explicit-intent.js';
 import type { ExplicitInventoryIntent, InventoryReference } from '../application/explicit-intent.js';
+import { recordedHistoricalAmount } from '../application/historical-correction.js';
 import { acceptsClarification, contradictsCatalogProducts, matchesStockReferences, matchingProducts, planRemainingStockActions, planStockActions, positionLabel } from '../application/plan-stock-action.js';
 import type { ClarificationField, PlannedStockResult, ResolvedIntent, StockSnapshot } from '../application/plan-stock-action.js';
 import { checkStockBeforeRepeating } from '../application/request-guidance.js';
@@ -30,6 +31,7 @@ const questionLabels: Record<ClarificationField, string> = {
   basis: 'Cette fraction porte-t-elle sur la quantité initiale ou sur le restant ?',
   scope: 'As-tu déplacé toute cette position de stock ?',
   moveAmount: 'La quantité indiquée ne peut pas être vérifiée pour ce déplacement. Utilise l’inventaire manuel.',
+  historyConflict: 'Les mouvements enregistrés ou la quantité disponible empêchent de calculer la rectification. Consulte l’historique et vérifie le stock dans l’inventaire.',
 };
 
 function amountLabel(amount: Extract<ExplicitInventoryIntent, { amount: unknown }>['amount']) {
@@ -52,26 +54,53 @@ function describeIntent(intent: ExplicitInventoryIntent) {
   const source = 'source' in intent && intent.source ? referenceLabel(intent.source) : undefined;
   const destination = 'destination' in intent && intent.destination ? referenceLabel(intent.destination) : undefined;
   switch (intent.operation) {
-    case 'UNDO': return intent.movementId ? `annuler le mouvement ${intent.movementId}` : 'annuler une opération';
+    case 'UNDO': return intent.movementId ? `annuler le mouvement ${intent.movementId}`
+      : intent.selection ? `annuler un mouvement de ${referenceLabel(intent.selection.product)}` : 'annuler une opération';
     case 'MOVE': return `déplacer ${intent.unverifiedAmount ? `${intent.unverifiedAmount} de ` : ''}${product} de ${source} vers ${destination}`;
     case 'ADD': return `ajouter ${product}${destination ? ` dans ${destination}` : ''} (${amountLabel(intent.amount)})`;
     case 'CORRECT': return `corriger ${product} (${amountLabel(intent.amount)})${source ? ` dans ${source}` : ''}`;
+    case 'HISTORICAL_CORRECTION': return intent.recorded
+      ? `rectifier ${product} de ${amountLabel(intent.recorded)} à ${amountLabel(intent.replacement)}`
+      : `rectifier la consommation de ${product} à ${amountLabel(intent.replacement)}`;
     case 'CONSUME':
     case 'DISCARD':
       return `${intent.operation === 'DISCARD' ? 'jeter' : 'consommer'} ${amountLabel(intent.amount)} de ${product}${source ? ` dans ${source}` : ''}`;
   }
 }
 
-function describeReady({ action, intent }: ResolvedIntent, snapshot: StockSnapshot) {
+function describeReady({ action, intent, movement }: ResolvedIntent, snapshot: StockSnapshot) {
+  if (action.type === 'UNDO' && movement) {
+    const name = snapshot.products.find(({ id }) => id === movement.productId)?.name ?? 'Produit indisponible';
+    const restored = describeMovementState(movement.before, snapshot);
+    const outcome = movement.children.length ? `regrouper ${movement.children.length} contenants et rétablir ${restored}`
+      : `${describeMovementState(movement.after, snapshot)} → ${restored}`;
+    return `annuler le mouvement ${movement.id} de ${name} (${movement.occurredAt}) : ${outcome}`;
+  }
   if (action.type === 'CHANGE' || action.type === 'CORRECT') {
     const position = snapshot.stock.find(({ positionId }) => positionId === action.input.positionId);
     const path = position && positionLabel(position);
+    if (action.type === 'CORRECT' && position) {
+      const name = snapshot.products.find(({ id }) => id === position.productId)?.name ?? 'Produit indisponible';
+      const balance = `${name}${path ? ` dans ${path}` : ''}, stock actuel : ${amountLabel(position.quantity)} → ${amountLabel(action.input.quantity)}`;
+      if (movement && intent.operation === 'HISTORICAL_CORRECTION') {
+        const recorded = recordedHistoricalAmount(movement, intent);
+        return `${describeIntent({ ...intent, recorded })} (mouvement ${movement.id}, ${movement.occurredAt}). ${balance}`;
+      }
+      return `corriger ${balance}`;
+    }
     if (path && 'source' in intent) return describeIntent({ ...intent, source: path });
     if (path && (intent.operation === 'CONSUME' || intent.operation === 'DISCARD' || intent.operation === 'CORRECT')) {
       return describeIntent({ ...intent, source: path });
     }
   }
   return describeIntent(intent);
+}
+
+function describeMovementState(state: StockSnapshot['history'][number]['before'], snapshot: StockSnapshot) {
+  if (!state) return 'position absente';
+  const freezer = snapshot.freezers.find(({ id }) => id === state.freezerId);
+  const location = freezer?.locations.find(({ id }) => id === state.locationId);
+  return `${amountLabel(state.quantity)} dans ${location && freezer ? `${freezer.name} › ${location.name}` : `l’emplacement ${state.locationId}`}`;
 }
 
 function descriptionsFor(actions: readonly ResolvedIntent[], snapshot: StockSnapshot) {
@@ -106,16 +135,19 @@ function describeQuestion({ field, choices }: { field: ClarificationField; choic
 
 function clarificationQuestions(progress: ClarificationProgress) {
   return progress.remaining.flatMap(({ slot, intent, issue, references }) => issue
-    ? [{ slot, question: `Action ${slot} — ${describeIntent(intent)}. ${describeQuestion(issue)}`,
+    ? [{ slot, question: `Action ${slot} — ${describeIntent(intent)}. ${intent.operation === 'HISTORICAL_CORRECTION' && issue.field === 'movementId'
+      ? describeQuestion(issue).replace('veux-tu annuler', 'veux-tu rectifier') : describeQuestion(issue)}`,
       quoteProduct: issue.field === 'product' && intent.operation === 'ADD'
         && !isVerifiedProductName(intent.productNameEvidence) && references?.absentProductName !== undefined,
+      historicalMovement: intent.operation === 'HISTORICAL_CORRECTION' && issue.field === 'movementId',
       destinationOnly: issue.field === 'destination' && intent.operation === 'ADD' && intent.allowPrivateProductCreation === true }] : []).slice(0, 5);
 }
 
 function clarificationPrompt(id: string, progress: ClarificationProgress) {
-  const lines = clarificationQuestions(progress).map(({ slot, question, destinationOnly, quoteProduct }) => `${question}\n`
+  const lines = clarificationQuestions(progress).map(({ slot, question, destinationOnly, quoteProduct, historicalMovement }) => `${question}\n`
     + `Écris « précise ${id} ${slot} : »${destinationOnly ? ' puis indique le nom de l’emplacement entre guillemets français ou son identifiant.'
       : quoteProduct ? ' suivi de cette seule action, avec le nom exact du produit entre guillemets français.'
+        : historicalMovement ? ' puis reformule la rectification en ajoutant « pour le mouvement » suivi de son identifiant.'
         : ' suivi de cette seule action, avec la référence précisée.'}`);
   return [awaitingClarification, ...lines, `Pour abandonner les actions restantes, écris « annule action ${id} ».`].join('\n');
 }
@@ -198,6 +230,7 @@ const effectSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('REMIND'), current: clarificationBindingSchema, notice: z.string() }),
   z.strictObject({
     type: z.literal('CLARIFY'), current, draft: clarificationDraftSchema, revisions: stockRevisionsSchema, ignoredStatements, rejected: rejectedMoves,
+    feedback: z.literal(questionLabels.historyConflict).optional(),
   }),
   z.strictObject({
     type: z.literal('STOCK'), current, mode: z.enum(['PREPARE', 'APPLY']),
@@ -391,13 +424,15 @@ export class PostgresAssistantMutations implements AssistantMutations {
       if (!current || current.state !== 'OPEN') return reply('Cette clarification n’est plus disponible.');
       if (current.hasAmbiguousStoredReferences) return remind(current);
       const target = current.progress.remaining.find((entry) => entry.slot === slot);
-      const answer = 'wholePosition' in response
+      let answer = 'wholePosition' in response
         ? target?.intent.operation === 'MOVE' && target.issue?.field === 'scope' && target.intent.requiresWholePosition
           ? { ...target.intent, requiresWholePosition: undefined } : undefined
         : 'destination' in response
         ? target?.intent.operation === 'ADD' && target.intent.allowPrivateProductCreation && target.issue?.field === 'destination'
           ? { ...target.intent, destination: response.destination } : undefined
         : response.length === 1 ? response[0] : undefined;
+      if (target?.intent.operation === 'UNDO' && target.issue?.field === 'movementId' && answer?.operation === 'UNDO'
+        && !answer.selection && answer.movementId) answer = { ...answer, selection: target.intent.selection };
       if (!target?.issue || !answer || !acceptsClarification(target.intent, target.issue.field, answer)) {
         return remind(current, 'La précision doit porter sur une seule référence de l’action demandée.');
       }
@@ -490,6 +525,12 @@ export class PostgresAssistantMutations implements AssistantMutations {
     scope: Scope, plan: PlannedStockResult, snapshot: StockSnapshot, existing: Clarification | null, bound: Record<string, LotRevision> = {},
   ): Promise<Effect> {
     const { client, householdId } = scope;
+    if (plan.status === 'clarification' && plan.remaining.length === 1 && plan.remaining[0].issue?.field === 'historyConflict') {
+      const answer = questionLabels.historyConflict;
+      return existing ? { type: 'CLARIFY', current: bind(existing), draft: {
+        id: existing.id, revision: existing.revision, progress: { applied: existing.progress.applied, remaining: [] },
+      }, revisions: bound, feedback: answer } : reply(answer);
+    }
     const { remaining, revisions } = await this.remainingProgress(scope, plan, existing?.progress.remaining ?? []);
     const draft = { id: existing?.id ?? randomUUID(), revision: existing?.revision ?? 0,
       progress: { applied: existing?.progress.applied ?? [], remaining } };
@@ -529,9 +570,9 @@ export class PostgresAssistantMutations implements AssistantMutations {
       }
       case 'CLARIFY': {
         const { id, revision, progress } = effect.draft;
-        const notice = [recordedActions(progress).trim(), formatRejectedMoves(effect.rejected)].filter(Boolean).join('\n');
+        const notice = [recordedActions(progress).trim(), formatRejectedMoves(effect.rejected), effect.feedback].filter(Boolean).join('\n');
         const open = progress.remaining.length > 0;
-        if (!open && (!current || !effect.rejected?.length)) throw new RollbackPending('conflict');
+        if (!open && (!current || (!effect.rejected?.length && !effect.feedback))) throw new RollbackPending('conflict');
         await this.pending.requireRevisions(client, householdId, effect.revisions);
         await saveClarification(client, householdId, id, revision, open ? 'OPEN' : 'CLOSED', progress);
         const answer = open ? [notice, clarificationPrompt(id, progress)].filter(Boolean).join('\n') : notice;

@@ -499,6 +499,251 @@ function interruptBeforeAssistantReceipt(): Pool {
   } as unknown as Pool;
 }
 
+it('rectifies a historical addition after a withdrawal and move, preserving history, baseline and recovery', async () => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask("J’ai rangé 500 g d’agneau dans le tiroir du haut.");
+  await fixture.ask("J’ai consommé 100 g d’agneau dans le tiroir du haut.");
+  await fixture.ask("Déplace tout l’agneau du tiroir du haut vers le tiroir du bas.");
+  const historical = "Finalement, je n’avais pas 500 g d’agneau mais 300 g dans le tiroir du haut.";
+  const before = await assistantMovements(fixture.household);
+  expect(before.map(({ operation }) => operation)).toEqual(['ADD', 'CONSUME', 'MOVE']);
+  const requestId = randomUUID();
+  const proposal = await fixture.ask(historical, requestId);
+  expect(proposal).toContain('400 g → 200 g');
+  expect(proposal).toContain('Tiroir du bas');
+  expect(await fixture.resume(requestId)).toBe(proposal);
+  expect(await fixture.storage()).toMatchObject([{ value: '400', location_id: fixture.bottom }]);
+  const actionId = /confirme ([0-9a-f-]{36})/u.exec(proposal)?.[1];
+  assert(actionId);
+  const secondProposal = await fixture.ask(historical);
+  const secondActionId = /confirme ([0-9a-f-]{36})/u.exec(secondProposal)?.[1];
+  assert(secondActionId && secondActionId !== actionId);
+  const confirmationId = randomUUID();
+  const confirmation = `confirme ${actionId}`;
+  await expect(fixture.ask(confirmation, confirmationId, fixture.buildAssistant(interruptBeforeAssistantReceipt())))
+    .rejects.toThrow('Interrupted before stock commit');
+  expect(await assistantMovements(fixture.household)).toEqual(before);
+  expect(await fixture.storage()).toMatchObject([{ value: '400', location_id: fixture.bottom }]);
+  const receipt = await fixture.resume(confirmationId);
+  expect(receipt).toContain('Enregistré');
+  expect(await fixture.resume(confirmationId)).toBe(receipt);
+  expect(await fixture.ask(confirmation, confirmationId)).toBe(receipt);
+  expect(await fixture.ask(`confirme ${secondActionId}`)).toContain('conflit');
+  expect(await fixture.ask(historical)).toContain('empêchent de calculer la rectification');
+  expect(await fixture.storage()).toMatchObject([{ value: '200', location_id: fixture.bottom }]);
+  const after = await assistantMovements(fixture.household);
+  expect(after.slice(0, before.length)).toEqual(before);
+  expect(after.slice(before.length)).toMatchObject([{ operation: 'CORRECT', lot_id: before[0].lot_id }]);
+  const { rows } = await bootstrap.query(`SELECT details->'before'->'quantity'->>'value' AS before,
+      details->'after'->'quantity'->>'value' AS after, details->'after'->'initialQuantity'->>'value' AS initial
+    FROM app.stock_movement WHERE household_id = $1 AND operation = 'CORRECT'`, [fixture.household]);
+  expect(rows).toEqual([{ before: '400', after: '200', initial: '500' }]);
+  expect(fixture.agent.consult).not.toHaveBeenCalled();
+});
+
+it('requires a consistent historical movement choice and honors a refusal', async () => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask("J’ai rangé 500 g d’agneau dans le tiroir du haut.");
+  await fixture.ask("J’ai rangé 500 g d’agneau dans le tiroir du bas.");
+  const other = await completedAdditionsFixture();
+  await other.ask("J’ai rangé 500 g d’agneau dans le tiroir du haut.");
+  const movementIdAt = async (household: string, location: string) => {
+    const { rows: [{ id }] } = await bootstrap.query<{ id: string }>(`SELECT m.id FROM app.stock_movement m
+      JOIN app.stock_position p ON (m.household_id, m.position_id) = (p.household_id, p.id)
+      WHERE m.household_id = $1 AND p.location_id = $2 AND m.operation = 'ADD'`, [household, location]);
+    return id;
+  };
+  const movementId = await movementIdAt(fixture.household, fixture.top);
+  const otherId = await movementIdAt(other.household, other.top);
+  const historical = "Finalement, je n’avais pas 500 g d’agneau mais 300 g";
+  const question = await fixture.ask(historical);
+  expect(question).toContain('Quel mouvement de l’historique veux-tu rectifier');
+  expect(question).toContain(movementId);
+  expect(question).not.toContain(otherId);
+  const clarificationId = /précise ([0-9a-f-]{36}) 1/u.exec(question)?.[1];
+  assert(clarificationId);
+  const prefix = `précise ${clarificationId} 1 : `;
+  expect(await fixture.ask(`${prefix}${historical.replace('300 g', '200 g')} pour le mouvement ${movementId}`))
+    .toContain('une seule référence');
+  expect(await fixture.ask(`${prefix}${historical} pour le mouvement ${otherId}`)).toContain('Quel mouvement');
+  const proposal = await fixture.ask(`${prefix}${historical} pour le mouvement ${movementId}`);
+  expect(proposal).toContain('Tiroir du haut');
+  const actionId = /confirme ([0-9a-f-]{36})/u.exec(proposal)?.[1];
+  assert(actionId);
+  expect(await fixture.ask(`annule action ${actionId}`)).toContain('annulées');
+  await expect(fixture.ask(`confirme ${actionId}`)).rejects.toThrow(AssistantUnavailable);
+  const { rows: [{ state }] } = await bootstrap.query('SELECT state FROM app.assistant_pending_action WHERE id = $1', [actionId]);
+  expect(state).toBe('CANCELLED');
+  expect((await fixture.storage()).map(({ value }) => value)).toEqual(['500', '500']);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'ADD']);
+  expect((await other.storage()).map(({ value }) => value)).toEqual(['500']);
+});
+
+it('uses an observed current quantity and performs a named compensating undo with confirmation', async () => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask("J’ai rangé 500 g d’agneau dans le tiroir du haut.");
+  const correction = await fixture.ask("Il reste maintenant 300 g d’agneau dans le tiroir du haut.");
+  expect(correction).toContain('500 g → 300 g');
+  const correctionId = /confirme ([0-9a-f-]{36})/u.exec(correction)?.[1];
+  assert(correctionId);
+  await fixture.ask(`annule action ${correctionId}`);
+  const undo = await fixture.ask('Annule le dernier ajout d’agneau dans le tiroir du haut.');
+  expect(undo).toContain('→ position absente');
+  expect(await fixture.storage()).toMatchObject([{ value: '500' }]);
+  const actionId = /confirme ([0-9a-f-]{36})/u.exec(undo)?.[1];
+  assert(actionId);
+  expect(await fixture.ask(`confirme ${actionId}`)).toContain('Enregistré');
+  expect(await fixture.storage()).toEqual([]);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'UNDO']);
+});
+
+it('blocks a pending historical correction for a member whose access has been revoked', async () => {
+  const fixture = await completedAdditionsFixture(bob);
+  await fixture.ask("J’ai rangé 500 g d’agneau dans le tiroir du haut.");
+  const correction = await fixture.ask("En fait, je n’ai pas ajouté 500 g d’agneau mais 300 g.");
+  const actionId = /confirme ([0-9a-f-]{36})/u.exec(correction)?.[1];
+  assert(actionId);
+  await bootstrap.query('DELETE FROM app.membership WHERE (household_id, user_id) = ($1, $2)', [fixture.household, bob]);
+  await expect(fixture.ask(`confirme ${actionId}`)).rejects.toThrow(AssistantUnavailable);
+  expect(await fixture.storage()).toMatchObject([{ value: '500' }]);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD']);
+});
+
+it('does not rebase a clarified stock observation onto an intervening withdrawal', async () => {
+  const fixture = await completedAdditionsFixture(bob);
+  await fixture.ask("J’ai rangé 500 g d’agneau dans le tiroir du haut.");
+  await fixture.ask("J’ai rangé 500 g d’agneau dans le tiroir du bas.");
+  const question = await fixture.ask('Il reste maintenant 600 g d’agneau.');
+  const clarificationId = /précise ([0-9a-f-]{36}) 1/u.exec(question)?.[1];
+  assert(clarificationId);
+  const { rows: [{ id }] } = await bootstrap.query<{ id: string }>(
+    'SELECT id FROM app.stock_position WHERE household_id = $1 AND location_id = $2', [fixture.household, fixture.top],
+  );
+  const aliceSession = await createSession(alice);
+  const aliceConversation = await new PostgresAssistantRecovery(runtime).generation(alice, fixture.household, aliceSession);
+  assert(aliceConversation);
+  const withdrawal = await fixture.buildAssistant().ask(alice, fixture.household, 'Consomme 100 g d’agneau dans tiroir du haut',
+    async () => true, aliceSession, { conversationId: aliceConversation, requestId: randomUUID() });
+  expect(withdrawal).toContain('Enregistré');
+  const selection = `précise ${clarificationId} 1 : Il reste maintenant 600 g d’agneau dans ${id}`;
+  expect(await fixture.ask(selection)).toContain('conflit');
+  expect(await fixture.storage()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ location_id: fixture.top, value: '400' }),
+    expect.objectContaining({ location_id: fixture.bottom, value: '500' }),
+  ]));
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'ADD', 'CONSUME']);
+});
+
+it('allows a current correction to clarify a plausible catalog reference without changing its observation', async () => {
+  const fixture = await completedAdditionsFixture();
+  const productId = await fixture.product('Agneau haché');
+  await fixture.ask("J’ai rangé 500 g d’agneau haché dans le tiroir du haut.");
+  const question = await fixture.ask('Il reste maintenant 600 g d’agneau.');
+  expect(question).toContain(`Agneau haché (${productId})`);
+  const clarificationId = /précise ([0-9a-f-]{36}) 1/u.exec(question)?.[1];
+  assert(clarificationId);
+  expect(await fixture.storage()).toMatchObject([{ product_id: productId, value: '500' }]);
+  const receipt = await fixture.ask(`précise ${clarificationId} 1 : Il reste maintenant 600 g de ${productId}.`);
+  expect(receipt).toContain('Enregistré');
+  expect(await fixture.storage()).toMatchObject([{ product_id: productId, value: '600' }]);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'CORRECT']);
+  expect(fixture.agent.consult).not.toHaveBeenCalled();
+});
+
+it('does not replace the historical movement shown in a confirmation after locations are renamed', async () => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask("J’ai rangé 1 kg d’agneau dans le tiroir du haut.");
+  await fixture.ask("J’ai consommé 100 g d’agneau dans le tiroir du haut.");
+  await fixture.ask("Déplace tout l’agneau du tiroir du haut vers le tiroir du bas.");
+  await fixture.ask("J’ai consommé 100 g d’agneau dans le tiroir du bas.");
+  const proposal = await fixture.ask("Finalement, je n’ai pas consommé 100 g d’agneau mais 200 g dans le tiroir du haut.");
+  const actionId = /confirme ([0-9a-f-]{36})/u.exec(proposal)?.[1];
+  assert(actionId);
+  expect(proposal).toContain('0.8 kg → 0.7 kg');
+  await bootstrap.query(`UPDATE app.storage_location SET name = CASE WHEN id = $1 THEN 'Tiroir du bas' ELSE 'Tiroir du haut' END
+    WHERE household_id = $2 AND id IN ($1, $3)`, [fixture.top, fixture.household, fixture.bottom]);
+  expect(await fixture.ask(`confirme ${actionId}`)).toContain('conflit');
+  expect(await fixture.storage()).toMatchObject([{ value: '0.8', location_id: fixture.bottom }]);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'CONSUME', 'MOVE', 'CONSUME']);
+});
+
+it('clarifies which previous consumption of ice cream to correct and retains the other withdrawal', async () => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask("J’ai rangé 6 pièces de glace dans le tiroir du haut.");
+  await fixture.ask("J’ai mangé 2 pièces de glace dans le tiroir du haut.");
+  await fixture.ask("J’ai mangé 2 pièces de glace dans le tiroir du haut.");
+  const { rows: [{ id }] } = await bootstrap.query<{ id: string }>(`SELECT id FROM app.stock_movement
+    WHERE household_id = $1 AND operation = 'CONSUME' ORDER BY id`, [fixture.household]);
+  const message = 'Finalement, je n’ai mangé qu’une glace';
+  const question = await fixture.ask(message);
+  expect(question).toContain('Quel mouvement de l’historique veux-tu rectifier');
+  const clarificationId = /précise ([0-9a-f-]{36}) 1/u.exec(question)?.[1];
+  assert(clarificationId);
+  expect(await fixture.storage()).toMatchObject([{ value: '2', unit: 'piece' }]);
+  const receipt = await fixture.ask(`précise ${clarificationId} 1 : ${message} pour le mouvement ${id}`);
+  expect(receipt).toContain('Enregistré');
+  expect(await fixture.storage()).toMatchObject([{ value: '3', unit: 'piece' }]);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'CONSUME', 'CONSUME', 'CORRECT']);
+  expect(fixture.agent.consult).not.toHaveBeenCalled();
+});
+
+it.each([
+  { original: 'Finalement, je n’ai mangé qu’une glace', initial: 6, remaining: '3' },
+  { original: 'Finalement, je n’ai pas consommé 2 pièces de glace mais 1 pièce', initial: 4, remaining: '2' },
+])('does not choose a measured withdrawal over a plausible fractional withdrawal: $original', async ({ original, initial, remaining }) => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask("J’ai rangé 6 pièces de glace dans le tiroir du haut.");
+  await fixture.ask(`J’ai rangé ${initial} pièces de glace dans le tiroir du bas.`);
+  await fixture.ask("J’ai mangé 2 pièces de glace dans le tiroir du haut.");
+  await fixture.ask("J’ai consommé la moitié du restant de glace dans le tiroir du bas.");
+  const { rows: [measured, fractional] } = await bootstrap.query<{ id: string; kind: string }>(`SELECT id, details->'amount'->>'kind' AS kind
+    FROM app.stock_movement WHERE household_id = $1 AND operation = 'CONSUME' ORDER BY id`, [fixture.household]);
+  expect(measured.kind).toBe('MEASURED');
+  expect(fractional.kind).toBe('FRACTION');
+  const question = await fixture.ask(original);
+  expect(question).toContain(measured.id);
+  expect(question).toContain(fractional.id);
+  const clarificationId = /précise ([0-9a-f-]{36}) 1/u.exec(question)?.[1];
+  assert(clarificationId);
+  const before = await fixture.storage();
+  expect(before).toEqual(expect.arrayContaining([
+    expect.objectContaining({ location_id: fixture.top, value: '4' }),
+    expect.objectContaining({ location_id: fixture.bottom, value: remaining }),
+  ]));
+  const receipt = await fixture.ask(`précise ${clarificationId} 1 : ${original} pour le mouvement ${fractional.id}`);
+  expect(receipt).toContain('empêchent de calculer la rectification');
+  expect(await fixture.storage()).toEqual(before);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'ADD', 'CONSUME', 'CONSUME']);
+});
+
+it.each([
+  { addition: 'J’ai rangé environ 500 g d’agneau dans le tiroir du bas.', kind: 'ESTIMATED', value: '500' },
+  { addition: 'J’ai mis de l’agneau dans le tiroir du bas, mais je ne sais plus combien.', kind: 'UNKNOWN', value: null },
+])('does not choose an exact addition over a plausible $kind addition', async ({ addition, kind, value }) => {
+  const fixture = await completedAdditionsFixture();
+  await fixture.ask('J’ai rangé 500 g d’agneau dans le tiroir du haut.');
+  await fixture.ask(addition);
+  const { rows: [exact, uncertain] } = await bootstrap.query<{ id: string; kind: string }>(`SELECT id, details->'quantity'->>'kind' AS kind
+    FROM app.stock_movement WHERE household_id = $1 AND operation = 'ADD' ORDER BY id`, [fixture.household]);
+  expect(exact.kind).toBe('EXACT');
+  expect(uncertain.kind).toBe(kind);
+  const original = 'Finalement, je n’ai pas ajouté 500 g d’agneau mais 600 g';
+  const question = await fixture.ask(original);
+  expect(question).toContain(exact.id);
+  expect(question).toContain(uncertain.id);
+  const clarificationId = /précise ([0-9a-f-]{36}) 1/u.exec(question)?.[1];
+  assert(clarificationId);
+  const before = await fixture.storage();
+  expect(before).toEqual(expect.arrayContaining([
+    expect.objectContaining({ location_id: fixture.top, kind: 'EXACT', value: '500' }),
+    expect.objectContaining({ location_id: fixture.bottom, kind, value }),
+  ]));
+  const receipt = await fixture.ask(`précise ${clarificationId} 1 : ${original} pour le mouvement ${uncertain.id}`);
+  expect(receipt).toContain('empêchent de calculer la rectification');
+  expect(await fixture.storage()).toEqual(before);
+  expect((await assistantMovements(fixture.household)).map(({ operation }) => operation)).toEqual(['ADD', 'ADD']);
+});
+
 it('records relative consumption once and replays its committed receipt', async () => {
   const fixture = await completedAdditionsFixture();
   await fixture.ask("J'ai rangé 800g de crevettes décortiquées et 500g de rouleaux d'agneau dans le tiroir du bas.");

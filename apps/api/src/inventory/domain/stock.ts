@@ -175,6 +175,10 @@ function baseUnit(unit: Unit): readonly [Unit, bigint] {
   return unitFactors[unit] ?? [unit, 1n];
 }
 
+export function stockUnitsCompatible(left: Unit, right: Unit) {
+  return baseUnit(left)[0] === baseUnit(right)[0];
+}
+
 export interface Equivalence { fromUnit: Unit; toUnit: Unit; value: string }
 
 export function stockEquivalence(input: unknown): Equivalence {
@@ -202,6 +206,46 @@ function convertMillionths(value: string, from: Unit, to: Unit, equivalence?: Eq
   if (source === fromGroup && target === toGroup) return representable(amount * toSize, targetFactor * fromSize, to);
   if (source === toGroup && target === fromGroup) return representable(amount * fromSize, targetFactor * toSize, to);
   return null;
+}
+
+type ExactQuantity = KnownQuantity & { kind: 'EXACT' };
+
+export function equalExactStockQuantity(left: Quantity, right: Quantity): boolean {
+  return compareExactStockQuantity(left, right) === true;
+}
+
+/** Estimates, unknown amounts and units without a common base do not prove a mismatch. */
+export function compareExactStockQuantity(left: Quantity, right: Quantity): boolean | undefined {
+  if (left.kind !== 'EXACT' || right.kind !== 'EXACT') return undefined;
+  const [leftUnit, leftFactor] = baseUnit(left.unit);
+  const [rightUnit, rightFactor] = baseUnit(right.unit);
+  return leftUnit !== rightUnit ? undefined : millionths(left.value) * leftFactor === millionths(right.value) * rightFactor;
+}
+
+/** Applies an exact historical difference to a known balance using compatible units. */
+export function adjustExactStockQuantity(current: Quantity, added: ExactQuantity, removed: ExactQuantity): ExactQuantity | null | undefined {
+  if (current.kind !== 'EXACT') return undefined;
+  const increase = convertMillionths(added.value, added.unit, current.unit);
+  const decrease = convertMillionths(removed.value, removed.unit, current.unit);
+  if (increase === null || decrease === null) return undefined;
+  const result = millionths(current.value) + increase - decrease;
+  if (result === 0n) return null;
+  if (result < 0n) return undefined;
+  try {
+    const adjusted = quantity({ ...current, value: decimal(result) });
+    return adjusted.kind === 'EXACT' ? { ...adjusted, kind: 'EXACT' } : undefined;
+  } catch (error) {
+    if (error instanceof InvalidStock) return undefined;
+    throw error;
+  }
+}
+
+/** A missing comparison means the snapshots cannot establish the exact effect. */
+export function compareExactStockWithdrawal(before: Quantity, after: Quantity | null, withdrawn: ExactQuantity): boolean | undefined {
+  if (before.kind !== 'EXACT' || (after !== null && after.kind !== 'EXACT')) return undefined;
+  const remainder = after ? convertMillionths(after.value, after.unit, before.unit) : 0n;
+  const removed = convertMillionths(withdrawn.value, withdrawn.unit, before.unit);
+  return remainder === null || removed === null ? undefined : millionths(before.value) - remainder === removed;
 }
 
 export interface PositionQuantityContext { initialQuantity?: Quantity; equivalence?: Equivalence }
